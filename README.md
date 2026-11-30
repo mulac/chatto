@@ -8,6 +8,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `kafka/` - Kafka cluster configuration
   - `kafka-operator/` - Kafka Operator via Strimzi
   - `clickhouse/` - ClickHouse deployment via HyperDX
+  - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
@@ -47,6 +48,13 @@ Both ingresses use the tailnet tag `tag:k8s-funnel`, which must be in the tailne
 Secrets are created out-of-band, never in Git (see the header of each manifest).
 The Pocket ID ingress was tailnet-only until the first admin passkey existed; it is now on Funnel.
 The whoami-test OIDC client secret expires after 30 days by default: rotate it in Pocket ID and update Secret `auth-test/oauth2-proxy`.
+
+## Local LLM (Qwen3.8-Flash-Next)
+
+vLLM serves `nvidia/Qwen3.8-Flash-Next-NVFP4` in namespace `llm` on thor, pinned to the GPU.
+The OpenAI-compatible API is tailnet-only at `https://llm.tail1bf2c0.ts.net` (no Funnel).
+Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band, never in Git).
+The host power mode stays at nvpmodel 120W; this app does not change it.
 
 ## Deployment Model
 
