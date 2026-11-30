@@ -1,0 +1,16 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: auth-test
+  namespace: flux-system
+spec:
+  path: ./apps/auth-test
+  prune: true
+  interval: 10m
+  wait: true
+  dependsOn:
+    - name: tailscale-operator
+    - name: pocket-id
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
