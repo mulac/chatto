@@ -1,0 +1,213 @@
+# Qwen3.8-Flash-Next (official NVIDIA NVFP4) on thor via vLLM.
+# Secrets are created out-of-band, never in Git:
+#   llm-api-key (required, key: api-key)
+#   llm-hf-token (optional, key: token) — only if Hugging Face requires a login
+#     to download nvidia/Qwen3.8-Flash-Next-NVFP4.
+# Leave nvpmodel at 120W (mode 1); do not change the host power mode for this app.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+---
+# local-path binds to the node that first schedules the pod. The Deployment is
+# pinned to thor, so the cache stays on thor's NVMe.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vllm-hf-cache
+  namespace: llm
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 150Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: llm
+  labels:
+    app: vllm
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one GPU, one large unified-memory footprint
+  selector:
+    matchLabels:
+      app: vllm
+  template:
+    metadata:
+      labels:
+        app: vllm
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: thor
+        nvidia.com/gpu.present: "true"
+      automountServiceAccountToken: false
+      # Entrypoint of this image is already "vllm serve". Command is set
+      # explicitly so a later image change cannot silently alter the argv.
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.34.0-aarch64@sha256:e40eb98263fa13418dda684147d73e8ec4a2b0e056a37e955dc189cd1b11dd16
+          imagePullPolicy: IfNotPresent
+          command: ["vllm", "serve"]
+          args:
+            # Official model id: https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4
+            - nvidia/Qwen3.8-Flash-Next-NVFP4
+            # Official card uses --tensor-parallel-size 8 (eight GPUs). Thor has one GPU.
+            - --tensor-parallel-size
+            - "1"
+            - --quantization
+            - modelopt
+            # Official sample uses 262144; that KV budget does not leave room for
+            # Kafka/ClickHouse on 128Gi unified memory. Raise later if measured headroom allows.
+            - --max-model-len
+            - "32768"
+            - --max-num-seqs
+            - "2"
+            # Assumes vLLM sees the full ~122Gi unified memory (it may ignore the
+            # cgroup limit). 0.63 * 122Gi ≈ 77Gi for weights + KV. Pod limit is 88Gi.
+            - --gpu-memory-utilization
+            - "0.63"
+            # Required on unified memory: PLE n-gram tables stay in the checkpoint
+            # on NVMe instead of pinned host RAM. Official vLLM Engram docs:
+            # https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/engram.md
+            # Landed in vLLM #59958 (30 Oct 2026); present in v0.34.0, not in v0.33.0
+            # and not in ghcr.io/nvidia-ai-iot/vllm:latest-jetson-thor (still v0.19.0).
+            - --engram-config
+            - '{"disk_offload": true}'
+            - --reasoning-parser
+            - qwen3
+            - --trust-remote-code
+            - --enable-prefix-caching
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+            - --served-model-name
+            - qwen3.8-flash-next
+          env:
+            - name: HF_HOME
+              value: /data/hf
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-api-key
+                  key: api-key
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: llm-hf-token
+                  key: token
+                  optional: true
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: llm-hf-token
+                  key: token
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /data/hf
+            - name: shm
+              mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
+          # First start may pull ~11Gi of image and ~80Gi+ of weights onto the PVC.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 180 # 90 minutes
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "4"
+              memory: 76Gi
+              nvidia.com/gpu: "1"
+            limits:
+              memory: 88Gi
+              nvidia.com/gpu: "1"
+      volumes:
+        - name: hf-cache
+          persistentVolumeClaim:
+            claimName: vllm-hf-cache
+        # 8Gi not 16Gi: /dev/shm is also unified memory and must stay inside the 88Gi limit.
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 8Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm
+  namespace: llm
+spec:
+  selector:
+    app: vllm
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach vLLM in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vllm-from-tailscale
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: vllm
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8000
+---
+# https://llm.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel
+# or tag:k8s-funnel; this endpoint must not be on Funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: llm
+  namespace: llm
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: vllm
+      port:
+        name: http
+  tls:
+    - hosts:
+        - llm

@@ -8,4 +8,5 @@ resources:
   - telepresence.yaml
   - pocket-id.yaml
   - auth-test.yaml
+  - llm.yaml
   - ../../sources
