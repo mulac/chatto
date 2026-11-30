@@ -1,6 +1,6 @@
 # Small end-to-end test of Pocket ID: traefik/whoami behind oauth2-proxy (OIDC = Pocket ID),
 # public at https://whoami-test.tail1bf2c0.ts.net. Safe to delete once real apps use Pocket ID.
-# oauth2-proxy stays at replicas: 0 until Secret oauth2-proxy exists (created out-of-band, never in Git):
+# oauth2-proxy needs Secret oauth2-proxy (created out-of-band, never in Git):
 #   kubectl -n auth-test create secret generic oauth2-proxy \
 #     --from-literal=client-id=<from Pocket ID> --from-file=client-secret=<file> \
 #     --from-literal=cookie-secret="$(openssl rand -base64 32 | tr -- '+/' '-_')"
@@ -72,7 +72,7 @@ metadata:
   labels:
     app: oauth2-proxy
 spec:
-  replicas: 0 # scale to 1 once Secret oauth2-proxy exists (see header)
+  replicas: 1 # needs Secret oauth2-proxy (see header)
   selector:
     matchLabels:
       app: oauth2-proxy
