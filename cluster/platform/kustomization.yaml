@@ -5,4 +5,5 @@ resources:
   - kafka-operator.yaml
   - redis-operator.yaml
   - tailscale-operator.yaml
+  - telepresence.yaml
   - ../../sources

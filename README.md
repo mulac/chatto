@@ -31,6 +31,14 @@ This automatically:
 3. Configures kubeconfig with `tailscale configure kubeconfig k8s-operator`
 4. Checks access with `kubectl get nodes`
 
+## Telepresence
+
+The traffic manager is installed in the `ambassador` namespace, which is the Telepresence client default. Install client version 2.34.0 so it matches the chart, then connect:
+
+```bash
+telepresence connect
+```
+
 ## Deployment Model
 
 All changes follow GitOps workflow:
