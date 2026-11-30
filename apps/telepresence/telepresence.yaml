@@ -30,3 +30,12 @@ spec:
         namespace: flux-system
   install:
     createNamespace: false
+  # Tailscale's identity-aware API proxy has no bearer token (kubeconfig from
+  # `tailscale configure kubeconfig k8s-operator`). Telepresence 2.34 defaults
+  # to enforcing and rejects those clients. The traffic manager is still only
+  # reachable through the kube API, which the proxy authenticates via tailnet
+  # identity and RBAC.
+  values:
+    security:
+      authentication:
+        mode: permissive
