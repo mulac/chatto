@@ -73,10 +73,19 @@ if ($LastExitCode -ne 0) {
 }
 
 
-Write-Host "[+] Installing kubeconfig..."
-$dir="$env:USERPROFILE\.kube"
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-iwr http://100.120.68.88:8000/k3s.yaml -OutFile "$dir\config"
+Write-Host "[+] Configuring kubeconfig for the Tailscale API server proxy..."
+& $tailscalePath configure kubeconfig k8s-operator
+if ($LastExitCode -ne 0) {
+    Write-Host "Error: 'tailscale configure kubeconfig k8s-operator' failed." -ForegroundColor Red
+    exit 1
+}
 
-Write-Host "`n✅ Done! Run: kubectl get nodes"
+Write-Host "[+] Checking cluster access..."
+kubectl get nodes
+if ($LastExitCode -ne 0) {
+    Write-Host "Error: 'kubectl get nodes' failed." -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "`n✅ Done."
 

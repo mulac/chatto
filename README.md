@@ -15,6 +15,8 @@ GitOps-managed kubernetes cluster for with app kustomizations.
 
 ## Getting Started
 
+Cluster access goes through the Tailscale operator's identity-aware API server proxy. The operator's tailnet hostname is `k8s-operator`. kubectl uses your tailnet login; the proxy impersonates that login as the Kubernetes user. These scripts do not download a kubeconfig.
+
 ```bash
 # Linux/macOS
 curl -fsSL mulac.github.io/chatto/join.sh | sh
@@ -24,9 +26,10 @@ iwr mulac.github.io/chatto/join.ps1 | iex
 ```
 
 This automatically:
-1. Installs Tailscale for network access (you must use the chatto tailnet)
-2. Installs kubectl if not already
-3. Sets up kubeconfig for cluster acces
+1. Installs Tailscale and brings it up (you must use the chatto tailnet)
+2. Installs kubectl if it is not already present
+3. Configures kubeconfig with `tailscale configure kubeconfig k8s-operator`
+4. Checks access with `kubectl get nodes`
 
 ## Deployment Model
 

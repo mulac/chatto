@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 echo "[+] Ensuring tailscale..."
 if ! command -v tailscale >/dev/null; then
@@ -18,8 +18,10 @@ if ! command -v kubectl >/dev/null; then
   sudo mv kubectl /usr/local/bin/
 fi
 
-echo "[+] Fetching shared kubeconfig..."
-mkdir -p ~/.kube
-curl -fsSL http://100.120.68.88:8000/k3s.yaml -o ~/.kube/config
+echo "[+] Configuring kubeconfig for the Tailscale API server proxy..."
+tailscale configure kubeconfig k8s-operator
 
-echo "✅ Done. Try: kubectl get nodes"
+echo "[+] Checking cluster access..."
+kubectl get nodes
+
+echo "✅ Done."

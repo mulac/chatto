@@ -23,3 +23,10 @@ spec:
     crds: CreateReplace
   upgrade:
     crds: CreateReplace
+  values:
+    # Auth mode. The in-process proxy impersonates the caller's tailnet identity.
+    apiServerProxyConfig:
+      mode: "true"
+    # Fresh MagicDNS name, distinct from a stale tailscale-operator device.
+    operatorConfig:
+      hostname: "k8s-operator"
