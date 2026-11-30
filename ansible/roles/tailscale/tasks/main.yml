@@ -1,0 +1,92 @@
+- name: Tailscale apt key
+  ansible.builtin.copy:
+    src: tailscale-archive-keyring.gpg
+    dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+    mode: "0644"
+
+- name: Tailscale apt source
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/tailscale.list
+    mode: "0644"
+    content: |
+      # Tailscale packages for ubuntu noble
+      deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main
+  register: ts_repo
+
+- name: Tailscale package (auto-update keeps it current)
+  ansible.builtin.apt:
+    name: [tailscale, tailscale-archive-keyring]
+    state: present
+    update_cache: "{{ ts_repo is changed }}"
+
+- name: tailscaled running
+  ansible.builtin.systemd_service:
+    name: tailscaled
+    enabled: true
+    state: started
+
+- name: Read Tailscale state
+  ansible.builtin.command: tailscale status --json --peers=false
+  register: ts_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Log in with a one-off auth key from TS_AUTHKEY (never stored)
+  ansible.builtin.command: tailscale up --ssh --auth-key={{ lookup('env', 'TS_AUTHKEY') }}
+  no_log: true
+  when:
+    - (ts_status.stdout | default('{}') | from_json).BackendState | default('') != 'Running'
+    - lookup('env', 'TS_AUTHKEY') | length > 0
+
+- name: Stop if not logged in
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }} is not logged in to Tailscale. Run `sudo tailscale up --ssh`
+      on it and sign in as the tailnet admin, or re-run with TS_AUTHKEY set.
+  when:
+    - (ts_status.stdout | default('{}') | from_json).BackendState | default('') != 'Running'
+    - lookup('env', 'TS_AUTHKEY') | length == 0
+    - not ansible_check_mode
+
+- name: Read Tailscale prefs
+  ansible.builtin.command: tailscale debug prefs
+  register: ts_prefs_raw
+  changed_when: false
+  check_mode: false
+
+- name: Tailscale settings (--ssh, --operator, --auto-update)
+  vars:
+    p: "{{ ts_prefs_raw.stdout | from_json }}"
+  ansible.builtin.command: >-
+    tailscale set --ssh={{ tailscale_ssh | lower }}
+    --operator={{ tailscale_operator }}
+    --auto-update={{ tailscale_auto_update | lower }}
+  when: >-
+    p.RunSSH != tailscale_ssh or
+    (p.OperatorUser | default('')) != tailscale_operator or
+    (p.AutoUpdate.Apply | default(false)) != tailscale_auto_update
+
+- name: Funnel needs a tailnet suffix
+  ansible.builtin.assert:
+    that: tailnet_suffix | length > 0
+    fail_msg: Set tailnet_suffix in the private host vars (see host_vars.example).
+  when: tailscale_funnel_target is defined
+
+- name: Funnel (public HTTPS on 443 only)
+  when: tailscale_funnel_target is defined
+  block:
+    - name: Read serve/funnel config
+      ansible.builtin.command: tailscale serve status --json
+      register: ts_serve
+      changed_when: false
+      check_mode: false
+
+    - name: Funnel 443 -> {{ tailscale_funnel_target }}
+      vars:
+        s: "{{ ts_serve.stdout | from_json }}"
+        fqdn: "{{ inventory_hostname }}.{{ tailnet_suffix }}:443"
+      ansible.builtin.command: tailscale funnel --bg --https=443 {{ tailscale_funnel_target }}
+      when: >-
+        not (s.AllowFunnel | default({})).get(fqdn, false) or
+        ((s.Web | default({})).get(fqdn, {}).Handlers | default({})).get('/', {}).Proxy | default('') != tailscale_funnel_target

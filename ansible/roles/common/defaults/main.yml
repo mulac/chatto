@@ -1,0 +1,10 @@
+timezone: UTC
+common_packages:
+  - curl
+  - git
+  - vim
+  - xz-utils
+host_packages: []
+admin_user: ""
+admin_groups:
+  - sudo

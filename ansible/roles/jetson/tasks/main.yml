@@ -1,0 +1,24 @@
+- name: Quiet fan profile (nvfancontrol)
+  ansible.builtin.copy:
+    src: nvfancontrol.conf
+    dest: /etc/nvfancontrol.conf
+    mode: "0644"
+    backup: true
+  notify: restart nvfancontrol
+
+- name: Docker knows the nvidia runtime
+  ansible.builtin.copy:
+    src: docker-daemon.json
+    dest: /etc/docker/daemon.json
+    mode: "0644"
+  notify: restart docker
+
+- name: Read power mode
+  ansible.builtin.command: nvpmodel -q
+  register: pm
+  changed_when: false
+  check_mode: false
+
+- name: Power mode {{ nvpmodel_mode }}
+  ansible.builtin.command: nvpmodel -m {{ nvpmodel_mode }}
+  when: (pm.stdout_lines | last | trim) != (nvpmodel_mode | string)

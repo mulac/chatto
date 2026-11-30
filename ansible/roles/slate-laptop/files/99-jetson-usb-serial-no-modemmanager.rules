@@ -1,0 +1,2 @@
+# Stop ModemManager probing a Jetson device-mode USB serial console. Remove this file to revert.
+ATTRS{idVendor}=="0955", ATTRS{idProduct}=="7020", ENV{ID_MM_DEVICE_IGNORE}="1"

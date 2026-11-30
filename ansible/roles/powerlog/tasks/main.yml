@@ -1,0 +1,27 @@
+- name: powerlog scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/sbin/{{ item }}
+    mode: "0755"
+  loop: [powerlog, powerlog-today]
+
+- name: powerlog units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: "0644"
+  loop: [powerlog.service, powerlog.timer]
+  notify: reload systemd
+
+- name: Log directory (90 days kept by the collector)
+  ansible.builtin.file:
+    path: /var/lib/powerlog
+    state: directory
+    mode: "0755"
+
+- name: powerlog timer on
+  ansible.builtin.systemd_service:
+    name: powerlog.timer
+    enabled: true
+    state: started
+    daemon_reload: true

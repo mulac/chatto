@@ -1,0 +1,7 @@
+*.retry
+*.log
+.env
+*secret*
+*token*
+inventory.yml
+host_vars/

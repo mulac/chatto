@@ -1,0 +1,22 @@
+# Rebuild lab hosts. Run order matters: tailscale before k3s.
+# Inventory and host vars come from ../homelab-private (see README.md).
+#   ansible-playbook site.yml --check --diff
+#   ansible-playbook site.yml
+- name: Lab hosts
+  hosts: lab
+  roles:
+    - common
+    - tailscale
+    - powerlog
+
+- name: Jetson k3s server
+  hosts: thor
+  roles:
+    - jetson
+    - k3s
+
+- name: Laptop k3s agent
+  hosts: slate
+  roles:
+    - slate-laptop
+    - k3s

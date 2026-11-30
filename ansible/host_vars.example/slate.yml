@@ -1,0 +1,14 @@
+# Copy to ../homelab-private/host_vars/slate.yml and replace the placeholders.
+admin_user: "<admin-user>"
+admin_groups: [sudo, adm]
+host_packages: []
+timezone: "<Region/City>"
+tailscale_operator: "<local-user>"
+tailnet_suffix: "<tailnet>.ts.net"
+# Optional. Leave unset to skip Funnel.
+# tailscale_funnel_target: "http://127.0.0.1:<port>"
+k3s_role: agent
+k3s_unit: k3s-agent.service
+k3s_server_url: "https://<k3s-server-lan-ip>:6443"
+k3s_node_ip: "<lan-ip>"
+k3s_flannel_iface: "<iface>"

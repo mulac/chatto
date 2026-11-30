@@ -1,0 +1,8 @@
+k3s_version: v1.37.2+k3s1
+k3s_role: server
+k3s_unit: k3s.service
+k3s_node_ip: ""
+k3s_tls_sans: []
+k3s_server_url: ""
+k3s_flannel_iface: ""
+k3s_token_path: /root/k3s-join-token

@@ -1,0 +1,14 @@
+# Example only. Copy to ../homelab-private/inventory.yml and replace the placeholders.
+# ansible.cfg loads the private file, not this one.
+all:
+  children:
+    lab:
+      hosts:
+        thor:
+          ansible_host: "<tailnet-or-lan-hostname>"
+          ansible_user: root
+          ansible_ssh_common_args: "-F {{ lookup('env', 'HOME') }}/.ssh/{{ inventory_hostname }}-root.conf -o BatchMode=yes"
+        slate:
+          ansible_host: "<tailnet-or-lan-hostname>"
+          ansible_user: root
+          ansible_ssh_common_args: "-F {{ lookup('env', 'HOME') }}/.ssh/{{ inventory_hostname }}-root.conf -o BatchMode=yes"

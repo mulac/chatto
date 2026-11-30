@@ -1,0 +1,8 @@
+# nvfancontrol caches its profile in /var/lib/nvfancontrol/status; clear it so the new default applies.
+- name: restart nvfancontrol
+  ansible.builtin.shell: systemctl stop nvfancontrol && rm -f /var/lib/nvfancontrol/status && systemctl start nvfancontrol
+
+- name: restart docker
+  ansible.builtin.systemd_service:
+    name: docker
+    state: restarted

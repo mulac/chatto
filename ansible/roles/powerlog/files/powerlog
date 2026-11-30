@@ -1,0 +1,270 @@
+#!/bin/bash
+# Sample board/package power sensors once and append a CSV row.
+# Discovers sensors by name/label (not hwmon index). Safe to run on thor or slate.
+set -euo pipefail
+
+DIR=/var/lib/powerlog
+STATE=$DIR/state
+LOCK=$DIR/.lock
+RETENTION_DAYS=90
+
+mkdir -p "$DIR"
+chmod 0755 "$DIR"
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+# Drop daily files last written more than RETENTION_DAYS ago.
+find "$DIR" -maxdepth 1 -type f -name 'power-*.csv' -mtime +"$RETENTION_DAYS" -delete || true
+
+# File name uses local time (Europe/London on these hosts); timestamps in the
+# file are UTC.
+DAY=$(date +%Y-%m-%d)
+TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+OUT="$DIR/power-$DAY.csv"
+
+read_num() {
+    local f=$1
+    [[ -r "$f" ]] || { echo ""; return 0; }
+    local v
+    v=$(tr -d ' \t\r\n' <"$f" 2>/dev/null) || { echo ""; return 0; }
+    case "$v" in
+        ''|*[!0-9.-]*) echo "" ;;
+        *) echo "$v" ;;
+    esac
+}
+
+watts_vi() {
+    # millivolts * milliamps -> watts
+    awk -v v="$1" -v i="$2" 'BEGIN {
+        if (v == "" || i == "") { print ""; exit }
+        printf "%.3f", (v * i) / 1000000.0
+    }'
+}
+
+uwatts_to_w() {
+    awk -v u="$1" 'BEGIN {
+        if (u == "") { print ""; exit }
+        printf "%.3f", u / 1000000.0
+    }'
+}
+
+uwh_to_wh() {
+    awk -v u="$1" 'BEGIN {
+        if (u == "") { print ""; exit }
+        printf "%.3f", u / 1000000.0
+    }'
+}
+
+find_hwmon() {
+    # Usage: find_hwmon <device-name> [optional-label]
+    local want_name=$1 want_label=${2-} d name lab
+    for d in /sys/class/hwmon/hwmon*; do
+        [[ -e "$d/name" ]] || continue
+        name=$(tr -d '\n' <"$d/name" 2>/dev/null || true)
+        if [[ "$name" != "$want_name" ]]; then
+            continue
+        fi
+        if [[ -n "$want_label" ]]; then
+            [[ -e "$d/label" ]] || continue
+            lab=$(tr -d '\n' <"$d/label" 2>/dev/null || true)
+            [[ "$lab" == "$want_label" ]] || continue
+        fi
+        printf '%s\n' "$d"
+        return 0
+    done
+    return 1
+}
+
+ina3221_watts() {
+    # Usage: ina3221_watts <hwmon-dir> <rail-label>
+    local base=$1 want=$2 ch label
+    [[ -n "$base" && -d "$base" ]] || { echo ""; return 0; }
+    for ch in 1 2 3 4 5 6; do
+        [[ -e "$base/in${ch}_label" ]] || continue
+        label=$(tr -d '\n' <"$base/in${ch}_label" 2>/dev/null || true)
+        if [[ "$label" == "$want" ]]; then
+            watts_vi "$(read_num "$base/in${ch}_input")" "$(read_num "$base/curr${ch}_input")"
+            return 0
+        fi
+    done
+    echo ""
+}
+
+ensure_header() {
+    local header=$1
+    if [[ ! -s "$OUT" ]]; then
+        printf '%s\n' "$header" >"$OUT"
+        chmod 0644 "$OUT"
+    fi
+}
+
+# ---------- thor: INA238 VIN (board input) + INA3221 rails ----------
+log_thor() {
+    local vin_hw ina_hw vin_w gpu_w cpu_w sys5_w
+    vin_hw=$(find_hwmon ina238 VIN || true)
+    ina_hw=$(find_hwmon ina3221 || true)
+    if [[ -z "$vin_hw" && -z "$ina_hw" ]]; then
+        return 1
+    fi
+    vin_w=$(uwatts_to_w "$(read_num "$vin_hw/power1_input")")
+    gpu_w=$(ina3221_watts "$ina_hw" VDD_GPU)
+    cpu_w=$(ina3221_watts "$ina_hw" VDD_CPU_SOC_MSS)
+    sys5_w=$(ina3221_watts "$ina_hw" VIN_SYS_5V0)
+    ensure_header "timestamp,vin_w,vdd_gpu_w,vdd_cpu_soc_mss_w,vin_sys_5v0_w"
+    printf '%s\n' "$TS,$vin_w,$gpu_w,$cpu_w,$sys5_w" >>"$OUT"
+    return 0
+}
+
+# ---------- slate: battery + RAPL ----------
+# Watts are the average over the interval since the last sample (from energy
+# counters, including wrap). On first run, reboot, or a gap over 10 minutes,
+# measure for 1 second so the row still has a reading.
+
+rapl_snapshot() {
+    # Prints: name energy_uj max_energy_range_uj
+    # Uses the MSR intel-rapl tree, not the duplicate intel-rapl-mmio copy.
+    local d name energy maxn
+    for d in /sys/class/powercap/intel-rapl:*; do
+        [[ -e "$d/name" && -e "$d/energy_uj" ]] || continue
+        name=$(tr -d '\n' <"$d/name" 2>/dev/null || true)
+        energy=$(read_num "$d/energy_uj")
+        maxn=$(read_num "$d/max_energy_range_uj")
+        [[ -n "$name" && -n "$energy" ]] || continue
+        case "$name" in
+            package-*) name=package ;;
+        esac
+        case "$name" in
+            package|psys|dram|core|uncore)
+                printf '%s %s %s\n' "$name" "$energy" "$maxn"
+                ;;
+        esac
+    done
+}
+
+rapl_power() {
+    # Average watts from two energy snapshots and elapsed seconds. Handles wrap.
+    awk -v e0="$1" -v e1="$2" -v mx="$3" -v dt="$4" 'BEGIN {
+        if (e0 == "" || e1 == "" || dt == "" || dt <= 0) { print ""; exit }
+        de = e1 - e0
+        if (de < 0) {
+            if (mx == "" || mx <= 0) { print ""; exit }
+            de = (mx - e0) + e1
+        }
+        printf "%.3f", de / (dt * 1000000.0)
+    }'
+}
+
+state_get() {
+    local key=$1
+    [[ -f "$STATE" ]] || { echo ""; return 0; }
+    awk -F= -v k="$key" '$1==k { print $2; exit }' "$STATE"
+}
+
+# Sets cur_<name>_e and cur_<name>_m from a rapl_snapshot stream on stdin.
+load_current_snapshot() {
+    local name energy maxn
+    cur_psys_e=; cur_psys_m=
+    cur_package_e=; cur_package_m=
+    cur_dram_e=; cur_dram_m=
+    cur_core_e=; cur_core_m=
+    cur_uncore_e=; cur_uncore_m=
+    while read -r name energy maxn; do
+        case "$name" in
+            psys)     cur_psys_e=$energy;     cur_psys_m=$maxn ;;
+            package)  cur_package_e=$energy;  cur_package_m=$maxn ;;
+            dram)     cur_dram_e=$energy;     cur_dram_m=$maxn ;;
+            core)     cur_core_e=$energy;     cur_core_m=$maxn ;;
+            uncore)   cur_uncore_e=$energy;   cur_uncore_m=$maxn ;;
+        esac
+    done
+}
+
+log_slate() {
+    local ac status batt_w batt_wh now boot prev_boot prev_ts dt t0 use_interval=0
+    local psys_w pkg_w dram_w core_w uncore_w
+    local cur_psys_e cur_psys_m cur_package_e cur_package_m
+    local cur_dram_e cur_dram_m cur_core_e cur_core_m cur_uncore_e cur_uncore_m
+    local prev_psys_e prev_package_e prev_dram_e prev_core_e prev_uncore_e
+    local tmp
+
+    load_current_snapshot < <(rapl_snapshot)
+    if [[ -z "${cur_package_e}" && -z "${cur_psys_e}" ]]; then
+        return 1
+    fi
+
+    ac=$(read_num /sys/class/power_supply/AC/online)
+    if [[ -z "$ac" && -e /sys/class/power_supply/ACAD/online ]]; then
+        ac=$(read_num /sys/class/power_supply/ACAD/online)
+    fi
+    status=""
+    if [[ -r /sys/class/power_supply/BAT0/status ]]; then
+        status=$(tr -d '\n' </sys/class/power_supply/BAT0/status 2>/dev/null || true)
+    fi
+    batt_w=$(uwatts_to_w "$(read_num /sys/class/power_supply/BAT0/power_now)")
+    batt_wh=$(uwh_to_wh "$(read_num /sys/class/power_supply/BAT0/energy_now)")
+
+    now=$(date +%s.%N)
+    boot=$(tr -d '\n' </proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    prev_boot=$(state_get boot_id)
+    prev_ts=$(state_get timestamp)
+
+    if [[ -n "$prev_ts" && -n "$prev_boot" && "$prev_boot" == "$boot" ]]; then
+        dt=$(awk -v a="$prev_ts" -v b="$now" 'BEGIN { printf "%.6f", b-a }')
+        if awk -v d="$dt" 'BEGIN { exit (d >= 0.5 && d <= 600) ? 0 : 1 }'; then
+            use_interval=1
+        fi
+    fi
+
+    if [[ "$use_interval" -eq 1 ]]; then
+        prev_psys_e=$(state_get energy_psys)
+        prev_package_e=$(state_get energy_package)
+        prev_dram_e=$(state_get energy_dram)
+        prev_core_e=$(state_get energy_core)
+        prev_uncore_e=$(state_get energy_uncore)
+    else
+        t0=$now
+        prev_psys_e=$cur_psys_e
+        prev_package_e=$cur_package_e
+        prev_dram_e=$cur_dram_e
+        prev_core_e=$cur_core_e
+        prev_uncore_e=$cur_uncore_e
+        sleep 1
+        now=$(date +%s.%N)
+        dt=$(awk -v a="$t0" -v b="$now" 'BEGIN { printf "%.6f", b-a }')
+        load_current_snapshot < <(rapl_snapshot)
+    fi
+
+    psys_w=$(rapl_power "$prev_psys_e" "$cur_psys_e" "$cur_psys_m" "$dt")
+    pkg_w=$(rapl_power "$prev_package_e" "$cur_package_e" "$cur_package_m" "$dt")
+    dram_w=$(rapl_power "$prev_dram_e" "$cur_dram_e" "$cur_dram_m" "$dt")
+    core_w=$(rapl_power "$prev_core_e" "$cur_core_e" "$cur_core_m" "$dt")
+    uncore_w=$(rapl_power "$prev_uncore_e" "$cur_uncore_e" "$cur_uncore_m" "$dt")
+
+    tmp=$(mktemp "$DIR/state.XXXXXX")
+    {
+        printf 'boot_id=%s\n' "$boot"
+        printf 'timestamp=%s\n' "$now"
+        printf 'energy_psys=%s\n' "$cur_psys_e"
+        printf 'energy_package=%s\n' "$cur_package_e"
+        printf 'energy_dram=%s\n' "$cur_dram_e"
+        printf 'energy_core=%s\n' "$cur_core_e"
+        printf 'energy_uncore=%s\n' "$cur_uncore_e"
+    } >"$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$STATE"
+
+    ensure_header "timestamp,ac_online,battery_status,battery_power_w,battery_energy_wh,rapl_psys_w,rapl_package_w,rapl_dram_w,rapl_core_w,rapl_uncore_w"
+    printf '%s\n' "$TS,$ac,$status,$batt_w,$batt_wh,$psys_w,$pkg_w,$dram_w,$core_w,$uncore_w" >>"$OUT"
+    return 0
+}
+
+if log_thor; then
+    exit 0
+fi
+if log_slate; then
+    exit 0
+fi
+
+echo "powerlog: no known power sensors found" >&2
+exit 1

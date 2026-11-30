@@ -1,0 +1,27 @@
+- name: Hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+    use: systemd
+
+- name: Read timezone
+  ansible.builtin.command: timedatectl show -p Timezone --value
+  register: tz_now
+  changed_when: false
+  check_mode: false
+
+- name: Timezone
+  ansible.builtin.command: timedatectl set-timezone {{ timezone }}
+  when: tz_now.stdout != timezone
+
+- name: Packages
+  ansible.builtin.apt:
+    name: "{{ common_packages + host_packages }}"
+    state: present
+    install_recommends: false
+
+- name: Admin user groups (no password is ever set here)
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: "{{ admin_groups }}"
+    append: true
+  when: admin_user | length > 0

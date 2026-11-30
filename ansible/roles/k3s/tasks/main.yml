@@ -1,0 +1,75 @@
+- name: Required k3s settings
+  ansible.builtin.assert:
+    that:
+      - k3s_node_ip | length > 0
+      - k3s_role != 'agent' or k3s_server_url | length > 0
+    fail_msg: >-
+      Set k3s_node_ip (and k3s_server_url on agents) in the private host vars.
+      See host_vars.example/.
+
+- name: Read installed k3s version
+  ansible.builtin.command: /usr/local/bin/k3s --version
+  register: k3s_ver
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Join token for agents (from K3S_TOKEN, never stored in Git)
+  when: k3s_role == 'agent'
+  block:
+    - name: Write the join token
+      ansible.builtin.copy:
+        content: "{{ lookup('env', 'K3S_TOKEN') }}\n"
+        dest: "{{ k3s_token_path }}"
+        mode: "0600"
+      no_log: true
+      when: lookup('env', 'K3S_TOKEN') | length > 0
+
+    - name: Check token file
+      ansible.builtin.stat:
+        path: "{{ k3s_token_path }}"
+      register: tok
+
+    - name: Stop if no token
+      ansible.builtin.fail:
+        msg: >-
+          No join token at {{ k3s_token_path }}. Re-run with K3S_TOKEN set
+          (the server's /var/lib/rancher/k3s/server/node-token).
+      when: not tok.stat.exists and lookup('env', 'K3S_TOKEN') | length == 0
+
+- name: Install k3s {{ k3s_version }} (binary only; unit comes from this repo)
+  when: k3s_version not in (k3s_ver.stdout | default(''))
+  block:
+    - name: Fetch installer
+      ansible.builtin.get_url:
+        url: https://get.k3s.io
+        dest: /root/k3s-install.sh
+        mode: "0700"
+    - name: Run installer
+      ansible.builtin.command: /root/k3s-install.sh {{ k3s_role }}
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_version }}"
+        INSTALL_K3S_SKIP_ENABLE: "true"
+        INSTALL_K3S_SKIP_START: "true"
+        K3S_URL: "{{ k3s_server_url | default('') }}"
+        K3S_TOKEN_FILE: "{{ k3s_token_path if k3s_role == 'agent' else '' }}"
+
+- name: Unit file
+  ansible.builtin.template:
+    src: "{{ 'k3s-agent.service.j2' if k3s_role == 'agent' else 'k3s-server.service.j2' }}"
+    dest: /etc/systemd/system/{{ k3s_unit }}
+    mode: "0644"
+  notify: restart k3s
+
+- name: Empty env file the unit expects
+  ansible.builtin.copy:
+    content: ""
+    dest: /etc/systemd/system/{{ k3s_unit }}.env
+    mode: "0600"
+
+- name: k3s running
+  ansible.builtin.systemd_service:
+    name: "{{ k3s_unit }}"
+    enabled: true
+    state: started
+    daemon_reload: true

@@ -12,6 +12,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
 - `sources/` - External resource definitions (external Helm & Git repos)
+- `ansible/` - Playbooks to rebuild the thor and slate hosts. Site-specific values live in a private repo; see [ansible/README.md](ansible/README.md).
 
 ## Getting Started
 

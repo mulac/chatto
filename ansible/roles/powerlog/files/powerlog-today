@@ -1,0 +1,166 @@
+#!/usr/bin/python3
+"""Summarise a day's power log: kWh (trapezoid), average W, peak W."""
+from __future__ import annotations
+
+import csv
+import os
+import socket
+import sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+DIR = "/var/lib/powerlog"
+TZ = ZoneInfo("Europe/London")
+
+# Primary rails first, then supporting ones. Descriptions are for the report.
+THOR_COLS = [
+    ("vin_w", "VIN (board input)"),
+    ("vdd_gpu_w", "VDD_GPU"),
+    ("vdd_cpu_soc_mss_w", "VDD_CPU_SOC_MSS"),
+    ("vin_sys_5v0_w", "VIN_SYS_5V0"),
+]
+SLATE_COLS = [
+    ("rapl_psys_w", "RAPL psys (platform)"),
+    ("rapl_package_w", "RAPL package (CPU)"),
+    ("rapl_dram_w", "RAPL dram"),
+    ("rapl_core_w", "RAPL core"),
+    ("rapl_uncore_w", "RAPL uncore (iGPU)"),
+    ("battery_power_w", "Battery power_now"),
+]
+
+
+def local_today() -> str:
+    return datetime.now(TZ).date().isoformat()
+
+
+def parse_ts(value: str) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def to_float(value: str) -> float | None:
+    value = (value or "").strip()
+    if value == "":
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def trapezoid(times: list[datetime], values: list[float | None]) -> tuple[float | None, float | None, float | None, int]:
+    """Return (kWh, avg_w, peak_w, n_used) using trapezoid integration."""
+    pts: list[tuple[datetime, float]] = [
+        (t, v) for t, v in zip(times, values) if v is not None
+    ]
+    if not pts:
+        return None, None, None, 0
+    peak = max(v for _, v in pts)
+    if len(pts) == 1:
+        return None, pts[0][1], peak, 1
+    joules = 0.0
+    for (t0, p0), (t1, p1) in zip(pts, pts[1:]):
+        dt = (t1 - t0).total_seconds()
+        if dt <= 0:
+            continue
+        joules += (p0 + p1) / 2.0 * dt
+    span = (pts[-1][0] - pts[0][0]).total_seconds()
+    kwh = joules / 3_600_000.0
+    avg = joules / span if span > 0 else None
+    return kwh, avg, peak, len(pts)
+
+
+def fmt(n: float | None, width: int = 8, digits: int = 3) -> str:
+    if n is None:
+        return "   n/a  "
+    return f"{n:{width}.{digits}f}"
+
+
+def load_rows(path: str) -> tuple[list[str], list[dict[str, str]]]:
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        fields = list(reader.fieldnames or [])
+        return fields, list(reader)
+
+
+def main() -> int:
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help")):
+        print("Usage: powerlog-today [YYYY-MM-DD]", file=sys.stderr)
+        return 2
+    day = sys.argv[1] if len(sys.argv) == 2 else local_today()
+    path = os.path.join(DIR, f"power-{day}.csv")
+    host = socket.gethostname()
+
+    print(f"{host}  {day}  (Europe/London)")
+    if not os.path.isfile(path):
+        print(f"  no log file at {path}")
+        return 1
+
+    fields, rows = load_rows(path)
+    times: list[datetime] = []
+    kept: list[dict[str, str]] = []
+    for row in rows:
+        ts = parse_ts(row.get("timestamp", ""))
+        if ts is None:
+            continue
+        times.append(ts)
+        kept.append(row)
+
+    if not kept:
+        print(f"  {path} has no samples yet")
+        return 1
+
+    span_s = (times[-1] - times[0]).total_seconds() if len(times) > 1 else 0.0
+    span_h = span_s / 3600.0
+    print(f"  samples: {len(kept)}  span: {span_h:.2f} h  file: {path}")
+
+    if "vin_w" in fields:
+        cols = THOR_COLS
+        notes = [
+            "VIN is board input (INA238, same rail tegrastats calls VIN), not wall draw.",
+            "The AC adapter's losses are not included, so wall use is a bit higher.",
+        ]
+    else:
+        cols = SLATE_COLS
+        notes = [
+            "No wall or board input sensor on this machine.",
+            "RAPL psys is a platform estimate; RAPL package is CPU-package only.",
+            "Neither includes the discrete GPU or AC adapter losses.",
+            "battery power_now is usually 0 when the machine is on AC.",
+        ]
+
+    print(f"  {'rail':<28} {'kWh':>8} {'avg W':>8} {'peak W':>8}")
+    for key, label in cols:
+        if key not in fields:
+            continue
+        values = [to_float(r.get(key, "")) for r in kept]
+        kwh, avg, peak, n = trapezoid(times, values)
+        if n == 0:
+            continue
+        print(f"  {label:<28} {fmt(kwh, 8, 4)} {fmt(avg, 8, 2)} {fmt(peak, 8, 2)}")
+
+    if "ac_online" in fields:
+        ac_vals = {r.get("ac_online", "") for r in kept}
+        statuses = {r.get("battery_status", "") for r in kept}
+        ac_txt = ", ".join(sorted(v for v in ac_vals if v != ""))
+        st_txt = ", ".join(sorted(v for v in statuses if v != ""))
+        if ac_txt or st_txt:
+            print(f"  AC online: {ac_txt or '?'}    battery status: {st_txt or '?'}")
+
+    for note in notes:
+        print(f"  note: {note}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

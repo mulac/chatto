@@ -1,0 +1,16 @@
+# Copy to ../homelab-private/host_vars/thor.yml and replace the placeholders.
+admin_user: "<admin-user>"
+admin_groups: [sudo, adm]
+host_packages: []
+timezone: "<Region/City>"
+tailscale_operator: ""
+tailnet_suffix: "<tailnet>.ts.net"
+k3s_role: server
+k3s_unit: k3s.service
+k3s_node_ip: "<lan-ip>"
+k3s_tls_sans:
+  - "<hostname>"
+  - "<hostname>.<tailnet>.ts.net"
+  - "<tailnet-ip>"
+  - "<lan-ip>"
+nvpmodel_mode: 1

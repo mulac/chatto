@@ -1,0 +1,5 @@
+- name: reload logind
+  ansible.builtin.command: systemctl kill -s HUP systemd-logind
+
+- name: reload udev
+  ansible.builtin.shell: udevadm control --reload && udevadm trigger --subsystem-match=pci --action=add
