@@ -100,7 +100,11 @@ spec:
             - --scope=openid email profile groups
             - --code-challenge-method=S256
             - --email-domain=*
+            # Pocket ID sends email_verified=false unless email verification is on (it is off: no SMTP).
+            # Access is controlled in Pocket ID instead (signups off, client restricted to group family).
+            - --insecure-oidc-allow-unverified-email=true
             - --reverse-proxy=true
+            - --trusted-proxy-ip=10.42.0.0/16 # k3s pod CIDR: only the in-cluster Tailscale proxy sets X-Forwarded-*
             - --cookie-secure=true
             - --skip-provider-button=true
             - --set-xauthrequest=true
