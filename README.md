@@ -39,6 +39,14 @@ The traffic manager is installed in the `ambassador` namespace, which is the Tel
 telepresence connect
 ```
 
+## Pocket ID (family sign-in)
+
+Pocket ID (passkey-only OIDC) runs in namespace `auth` on thor at `https://id.tail1bf2c0.ts.net`.
+`auth-test` is a small test: whoami behind oauth2-proxy at `https://whoami-test.tail1bf2c0.ts.net`.
+Both ingresses use the tailnet tag `tag:k8s-funnel`, which must be in the tailnet policy.
+Secrets are created out-of-band, never in Git (see the header of each manifest).
+The Pocket ID ingress stays tailnet-only until the first admin passkey exists; then add `tailscale.com/funnel: "true"`.
+
 ## Deployment Model
 
 All changes follow GitOps workflow:

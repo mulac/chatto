@@ -1,0 +1,159 @@
+# Pocket ID: passkey-only OIDC provider for the lab (family sign-in).
+# Secret pocket-id-secrets (key: encryption-key) is created out-of-band, never in Git:
+#   openssl rand -base64 32 | tr -d '\n' | kubectl -n auth create secret generic pocket-id-secrets --from-file=encryption-key=/dev/stdin
+# Back that key up with the data volume: without it the encrypted data is unreadable.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: auth
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pocket-id-data
+  namespace: auth
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pocket-id
+  namespace: auth
+  labels:
+    app: pocket-id
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # SQLite on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: pocket-id
+  template:
+    metadata:
+      labels:
+        app: pocket-id
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pocket-id
+          image: ghcr.io/pocket-id/pocket-id:v2.19.3 # multi-arch (amd64/arm64)
+          ports:
+            - name: http
+              containerPort: 1411
+          env:
+            - name: APP_URL
+              value: https://id.tail1bf2c0.ts.net
+            - name: ENCRYPTION_KEY_FILE
+              value: /secrets/encryption-key
+            - name: TRUST_PROXY
+              value: "true" # only the Tailscale ingress proxy fronts it
+            - name: ANALYTICS_DISABLED
+              value: "true"
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pocket-id-data
+        - name: secrets
+          secret:
+            secretName: pocket-id-secrets
+            defaultMode: 0400
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pocket-id
+  namespace: auth
+spec:
+  selector:
+    app: pocket-id
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach Pocket ID in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pocket-id-ingress
+  namespace: auth
+spec:
+  podSelector:
+    matchLabels:
+      app: pocket-id
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 1411
+---
+# https://id.tail1bf2c0.ts.net
+# Stage 1 (now): tailnet-only, so only Calum's devices can open /setup and register the first admin.
+# Stage 2 (after the admin passkey exists): add  tailscale.com/funnel: "true"  to go public.
+# tag:k8s-funnel must exist in the tailnet policy before this proxy can join (tags are fixed at first join).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pocket-id
+  namespace: auth
+  annotations:
+    tailscale.com/tags: tag:k8s-funnel
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: pocket-id
+      port:
+        name: http
+  tls:
+    - hosts:
+        - id

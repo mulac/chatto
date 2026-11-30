@@ -6,4 +6,6 @@ resources:
   - redis-operator.yaml
   - tailscale-operator.yaml
   - telepresence.yaml
+  - pocket-id.yaml
+  - auth-test.yaml
   - ../../sources
