@@ -16,3 +16,16 @@ spec:
   postBuild:
     substitute:
       ENV_NAME: "dev"
+  patches:
+    - patch: |-
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: unused
+        spec:
+          template:
+            spec:
+              nodeSelector:
+                kubernetes.io/arch: amd64
+      target:
+        kind: Deployment
