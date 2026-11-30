@@ -136,10 +136,8 @@ spec:
       ports:
         - port: 1411
 ---
-# https://id.tail1bf2c0.ts.net
-# Stage 1 (now): tailnet-only, so only Calum's devices can open /setup and register the first admin.
-# Stage 2 (after the admin passkey exists): add  tailscale.com/funnel: "true"  to go public.
-# tag:k8s-funnel must exist in the tailnet policy before this proxy can join (tags are fixed at first join).
+# https://id.tail1bf2c0.ts.net (Funnel, public). Initial admin setup was done tailnet-only first;
+# /setup is now closed (setup_not_available). tag:k8s-funnel is fixed at first join; don't change it.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -147,6 +145,7 @@ metadata:
   namespace: auth
   annotations:
     tailscale.com/tags: tag:k8s-funnel
+    tailscale.com/funnel: "true"
 spec:
   ingressClassName: tailscale
   defaultBackend:
