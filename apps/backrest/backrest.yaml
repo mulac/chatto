@@ -74,7 +74,7 @@ data:
             "RESTIC_PASSWORD_FILE=/secrets/restic-password"
           ],
           "flags": [
-            "-o sftp.command=ssh -F /secrets/ssh_config -oBatchMode=yes slate-backup -s sftp"
+            "-o sftp.args=-F/secrets/ssh_config"
           ],
           "prunePolicy": { "schedule": { "disabled": true } },
           "checkPolicy": { "schedule": { "disabled": true } },
