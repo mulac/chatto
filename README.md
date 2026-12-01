@@ -10,6 +10,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `clickhouse/` - ClickHouse deployment via HyperDX
   - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
   - `openwebui/` - Open WebUI chat for the local LLM, tailnet-only, Pocket ID sign-in
+  - `vaultwarden/` - Vaultwarden (Bitwarden-compatible), tailnet-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
@@ -59,6 +60,12 @@ Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi K
 Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, tailnet-only). Sign-in is Pocket ID only (client "Open WebUI", group `homelab-admins`, who are also Open WebUI admins).
 Secrets `openwebui/openwebui-oidc` (client-id, client-secret, webui-secret-key) and `openwebui/openwebui-llm` (api-key, a copy of `llm-api-key`) are created out-of-band, never in Git.
 Settings come from the manifest env on every start (`ENABLE_PERSISTENT_CONFIG=false`). A nightly CronJob snapshots `webui.db` into `backups/` on the same volume (newest 14).
+
+## Vaultwarden
+
+Vaultwarden runs in namespace `vaultwarden` on thor at `https://vault.tail1bf2c0.ts.net` (tailnet-only, no Funnel).
+Sign-ups are open for the first account; they will be turned off in a follow-up once that account exists.
+The `/admin` panel is disabled (no `ADMIN_TOKEN`). No SMTP. No passwords or tokens belong in this repo.
 
 ## Deployment Model
 
