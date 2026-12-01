@@ -1,0 +1,16 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: health
+  namespace: flux-system
+spec:
+  path: ./apps/health
+  prune: false # never let a Git mistake delete the namespace or the data volume
+  interval: 10m
+  wait: true
+  timeout: 5m
+  dependsOn:
+    - name: tailscale-operator
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

@@ -9,4 +9,5 @@ resources:
   - pocket-id.yaml
   - auth-test.yaml
   - llm.yaml
+  - health.yaml
   - ../../sources
