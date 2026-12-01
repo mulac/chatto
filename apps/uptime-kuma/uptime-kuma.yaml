@@ -1,0 +1,161 @@
+# Uptime Kuma 2.5.13 (slim-rootless, pinned by digest) at https://status.tail1bf2c0.ts.net
+# Tailnet only: do not add tailscale.com/funnel or tag:k8s-funnel.
+# First-run admin setup is left for Calum in the UI; no password or API token in Git.
+# Slim has no Chromium, so "real browser" monitors are unavailable. HTTP, TCP, DNS and
+# keyword monitors work. ICMP ping may fail in this rootless image without NET_RAW.
+# enableServiceLinks is off so Kubernetes does not overwrite UPTIME_KUMA_PORT.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: uptime
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: uptime-kuma-data
+  namespace: uptime
+  annotations:
+    lab.mulac/accepted: local-path RWO on thor so the host backup script can snapshot kuma.db
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uptime-kuma
+  namespace: uptime
+  labels:
+    app: uptime-kuma
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path volume and the backup script live there
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # SQLite on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: uptime-kuma
+  template:
+    metadata:
+      labels:
+        app: uptime-kuma
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # image USER node
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: uptime-kuma
+          image: docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:fcd08ebd043fbd3ab05a5d58d908d64fe72d05afab67aa0616aa7e623c4bd227
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3001
+          env:
+            - name: DATA_DIR
+              value: /app/data
+            - name: HOST
+              value: "0.0.0.0"
+            # Do not set PORT or UPTIME_KUMA_PORT; default is 3001.
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36 # first start can run migrations (~3 min)
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: uptime-kuma-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uptime-kuma
+  namespace: uptime
+spec:
+  selector:
+    app: uptime-kuma
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach Uptime Kuma in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uptime-kuma-ingress
+  namespace: uptime
+spec:
+  podSelector:
+    matchLabels:
+      app: uptime-kuma
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 3001
+---
+# https://status.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: uptime-kuma
+  namespace: uptime
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: uptime-kuma
+      port:
+        name: http
+  tls:
+    - hosts:
+        - status
