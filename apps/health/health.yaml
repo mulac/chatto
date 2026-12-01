@@ -1,0 +1,264 @@
+# Household health log (github.com/mulac/health-log, private) on thor, SQLite on a local-path volume.
+# Image: built on thor and imported into containerd (no registry yet):
+#   docker build -t health-log:<sha> . && docker save health-log:<sha> | sudo k3s ctr -n k8s.io images import -
+# Secret health-log-secrets is created out-of-band, never in Git. Keys:
+#   session-secret (>= 32 chars, generated in-cluster), oidc-client-id, oidc-client-secret (Pocket ID client "Health log"),
+#   optional patient-name, patient-dob (shown only to signed-in users).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: health
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: health-data
+  namespace: health
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: health-log
+  namespace: health
+  labels:
+    app: health-log
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # SQLite on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: health-log
+  template:
+    metadata:
+      labels:
+        app: health-log
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: health-log
+          image: docker.io/library/health-log:02a5fba # mulac/health-log@02a5fba, imported on thor
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8787
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: "8787"
+            - name: DATA_DIR
+              value: /data
+            - name: TRUST_PROXY
+              value: "true" # only the Tailscale ingress proxy fronts it
+            - name: COOKIE_SECURE
+              value: "true"
+            - name: OIDC_ISSUER
+              value: https://id.tail1bf2c0.ts.net
+            - name: OIDC_REDIRECT_URI
+              value: https://health.tail1bf2c0.ts.net/api/auth/oidc/callback
+            - name: OIDC_REQUIRED_GROUP
+              value: family
+            - name: OIDC_LABEL
+              value: Pocket ID
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef: { name: health-log-secrets, key: session-secret }
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef: { name: health-log-secrets, key: oidc-client-id }
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: health-log-secrets, key: oidc-client-secret }
+            - name: PATIENT_NAME
+              valueFrom:
+                secretKeyRef: { name: health-log-secrets, key: patient-name, optional: true }
+            - name: PATIENT_DOB
+              valueFrom:
+                secretKeyRef: { name: health-log-secrets, key: patient-dob, optional: true }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 20m
+              memory: 96Mi
+            limits:
+              memory: 384Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: health-data
+        - name: tmp
+          emptyDir: {}
+---
+# Nightly consistent SQLite snapshot into /data/backups (same volume), keep the newest 14.
+# Off-node encrypted copies (restic) are a separate, required next step.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: health-log-backup
+  namespace: health
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: health-log-backup
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: thor # same node as the RWO local-path volume
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: docker.io/library/health-log:02a5fba
+              imagePullPolicy: Never
+              command: ["/bin/sh", "-c"]
+              args:
+                - >-
+                  node dist/server/cli.js backup &&
+                  ls -1t /data/backups/*.sqlite | tail -n +15 | xargs -r rm -f -- &&
+                  echo "backups kept: $(ls -1 /data/backups/*.sqlite | wc -l)"
+              env:
+                - name: DATA_DIR
+                  value: /data
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: health-data
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: health-log
+  namespace: health
+spec:
+  selector:
+    app: health-log
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach the app in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: health-log-ingress
+  namespace: health
+spec:
+  podSelector:
+    matchLabels:
+      app: health-log
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8787
+---
+# The backup job needs no inbound traffic at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: health-log-backup-deny-ingress
+  namespace: health
+spec:
+  podSelector:
+    matchLabels:
+      app: health-log-backup
+  policyTypes: ["Ingress"]
+---
+# https://health.tail1bf2c0.ts.net. Stage A: tailnet-only (no funnel annotation) while testing.
+# tag:k8s-funnel is set now because tags are fixed at the proxy's first join; Stage B (cutover, approved
+# separately) only adds tailscale.com/funnel: "true".
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: health-log
+  namespace: health
+  annotations:
+    tailscale.com/tags: tag:k8s-funnel
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: health-log
+      port:
+        name: http
+  tls:
+    - hosts:
+        - health
