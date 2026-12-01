@@ -11,4 +11,5 @@ resources:
   - llm.yaml
   - openwebui.yaml
   - health.yaml
+  - vaultwarden.yaml
   - ../../sources
