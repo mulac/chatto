@@ -13,4 +13,5 @@ resources:
   - health.yaml
   - vaultwarden.yaml
   - uptime-kuma.yaml
+  - backrest.yaml
   - ../../sources

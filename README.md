@@ -12,6 +12,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `openwebui/` - Open WebUI chat for the local LLM, tailnet-only, Pocket ID sign-in
   - `vaultwarden/` - Vaultwarden (Bitwarden-compatible), tailnet-only
   - `uptime-kuma/` - Uptime Kuma status dashboard, tailnet-only
+  - `backrest/` - Backrest (restic web UI), tailnet-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
@@ -76,6 +77,14 @@ The `/admin` panel is disabled (no `ADMIN_TOKEN`). No SMTP. No passwords or toke
 Uptime Kuma runs in namespace `uptime` on thor at `https://status.tail1bf2c0.ts.net` (tailnet-only, no Funnel).
 The first visit is the admin setup page; create the admin account there. No password or API token belongs in this repo.
 Suggested monitors (HTTP/TCP only; nothing that needs credentials) are listed in the lab notes, not in Git.
+
+## Backrest
+
+Backrest runs in namespace `backrest` on thor at `https://backups.tail1bf2c0.ts.net` (tailnet-only, no Funnel).
+It is a web UI for the existing restic repos on slate and R2. It does not schedule backups, forget or prune; `lab-backup` on thor owns those.
+The first visit opens Backrest's own setup dialog (Backrest has no OIDC yet, and this cluster has no oauth2-proxy). Create a user there and leave authentication enabled. Do not put a password in this repo.
+Restores must go to `/restore` on Backrest's own volume. Live app paths are not mounted.
+Secret `backrest/backrest` is created out-of-band, never in Git.
 
 ## Deployment Model
 
