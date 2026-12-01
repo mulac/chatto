@@ -10,5 +10,6 @@ resources:
   - pocket-id.yaml
   - auth-test.yaml
   - llm.yaml
+  - openwebui.yaml
   - health.yaml
   - ../../sources

@@ -198,7 +198,7 @@ spec:
       port: 80
       targetPort: http
 ---
-# Only the Tailscale ingress proxies may reach vLLM in-cluster.
+# Only the Tailscale ingress proxies and the Open WebUI pod (apps/openwebui) may reach vLLM in-cluster.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -214,6 +214,15 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
       ports:
         - port: 8000
 ---
