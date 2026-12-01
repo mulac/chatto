@@ -1,4 +1,4 @@
-# Flux Operator Web UI at https://flux.tail1bf2c0.ts.net: tailnet-only (no Funnel), Pocket ID
+# Flux Operator Web UI at https://flux.tail1bf2c0.ts.net: Funnel (public, HTTPS 443 only), Pocket ID
 # sign-in, read-only. Docs: https://fluxoperator.dev/docs/web-ui/standalone-install/ and
 # https://fluxoperator.dev/docs/web-ui/user-management/
 #
@@ -6,7 +6,7 @@
 #   cluster-admin flux-operator pod (that release has web.enabled: false).
 # - Sign-in: Pocket ID OIDC client "Flux" (id bcb5be30-08e2-4d0e-8f79-b843b09abe0a; confidential, PKCE),
 #   restricted in Pocket ID to the group `homelab-admins`; the UI also rejects anyone without that group.
-#   Callback: https://flux.tail1bf2c0.ts.net/oauth2/callback
+#   Callback: https://flux.tail1bf2c0.ts.net/oauth2/callback (unchanged; same hostname on Funnel).
 # - Secret flux-system/flux-web-client (keys client-id, client-secret) is created out-of-band, never in Git.
 #   The client id above is also stored in that Secret; the client secret is not in this repo.
 # - Users are impersonated as user `pocketid:homelab-admin` + group `pocketid:homelab-admins`,
@@ -193,12 +193,17 @@ spec:
         - port: 9080
           protocol: TCP
 ---
-# Tailnet-only: no tailscale.com/funnel annotation and the default proxy tag (not tag:k8s-funnel).
+# https://flux.tail1bf2c0.ts.net (Funnel, public; HTTPS 443 only). Sign-in is Pocket ID
+# only (group `homelab-admins`), read-only. tag:k8s-funnel is fixed at first join.
+# Pocket ID callback stays https://flux.tail1bf2c0.ts.net/oauth2/callback (same hostname).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: flux-web
   namespace: flux-system
+  annotations:
+    tailscale.com/tags: tag:k8s-funnel
+    tailscale.com/funnel: "true"
 spec:
   ingressClassName: tailscale
   defaultBackend:
