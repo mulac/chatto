@@ -9,6 +9,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `kafka-operator/` - Kafka Operator via Strimzi
   - `clickhouse/` - ClickHouse deployment via HyperDX
   - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
+  - `openwebui/` - Open WebUI chat for the local LLM, tailnet-only, Pocket ID sign-in
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
@@ -56,6 +57,10 @@ The OpenAI-compatible API is tailnet-only at `https://llm.tail1bf2c0.ts.net` (no
 Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band, never in Git).
 The host power mode stays at nvpmodel 120W; this app does not change it.
 Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi KV-cache cap (request 90Gi, limit 102Gi) so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
+
+Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, tailnet-only). Sign-in is Pocket ID only (client "Open WebUI", group `homelab-admins`, who are also Open WebUI admins).
+Secrets `openwebui/openwebui-oidc` (client-id, client-secret, webui-secret-key) and `openwebui/openwebui-llm` (api-key, a copy of `llm-api-key`) are created out-of-band, never in Git.
+Settings come from the manifest env on every start (`ENABLE_PERSISTENT_CONFIG=false`). A nightly CronJob snapshots `webui.db` into `backups/` on the same volume (newest 14).
 
 ## Deployment Model
 

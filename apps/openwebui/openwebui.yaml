@@ -1,0 +1,334 @@
+# Open WebUI at https://chat.tail1bf2c0.ts.net: chat UI for the local LLM (apps/llm). Tailnet-only (no Funnel).
+# Image: the official slim build (no bundled embedding or Whisper models), multi-arch, pinned by digest.
+# Sign-in: Pocket ID OIDC client "Open WebUI" (id ca5020ce-2cde-4da2-9c45-c99c3d1ae38b; confidential, PKCE S256),
+#   restricted in Pocket ID to the group `homelab-admins`; Open WebUI also requires that group (role management).
+#   Callback: https://chat.tail1bf2c0.ts.net/oauth/oidc/callback. No password form, no local sign-up.
+# Secrets are created out-of-band, never in Git:
+#   openwebui-oidc (keys client-id, client-secret, webui-secret-key)
+#   openwebui-llm  (key api-key: a copy of llm/llm-api-key; re-copy it if that key is rotated)
+# Settings come from the env below on every start (ENABLE_PERSISTENT_CONFIG=false): Git is the source of truth,
+# changes made in the admin panel are lost on restart.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openwebui
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openwebui-data
+  namespace: openwebui
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openwebui
+  namespace: openwebui
+  labels:
+    app: openwebui
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # SQLite on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: openwebui
+  template:
+    metadata:
+      labels:
+        app: openwebui
+    spec:
+      # Prefer thor (next to vLLM, always on). local-path then binds the volume to that node,
+      # and later pods (and the backup job) follow the volume's node affinity.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["thor"]
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The upstream image runs as root and rewrites its bundled static assets under /app at start,
+      # so it keeps its default user; it gets no Linux capabilities and cannot escalate.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: openwebui
+          image: ghcr.io/open-webui/open-webui:v0.13.5-slim@sha256:f5c36d2d6c39fa6dac100ef6907d741b9571ab3d7be2368a06fa6fc13c35e25f
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: DATA_DIR
+              value: /app/backend/data
+            - name: WEBUI_URL
+              value: https://chat.tail1bf2c0.ts.net
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: openwebui-oidc, key: webui-secret-key }
+            - name: WEBUI_SESSION_COOKIE_SECURE
+              value: "true"
+            - name: ENABLE_PERSISTENT_CONFIG
+              value: "false"
+            # Model: vLLM in namespace llm (served model name qwen3.8-flash-next).
+            - name: ENABLE_OPENAI_API
+              value: "true"
+            - name: OPENAI_API_BASE_URL
+              value: http://vllm.llm.svc.cluster.local:80/v1
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef: { name: openwebui-llm, key: api-key }
+            - name: DEFAULT_MODELS
+              value: qwen3.8-flash-next
+            - name: ENABLE_OLLAMA_API
+              value: "false"
+            # Sign-in: Pocket ID only.
+            - name: ENABLE_LOGIN_FORM
+              value: "false"
+            - name: ENABLE_SIGNUP
+              value: "false"
+            - name: ENABLE_OAUTH_SIGNUP
+              value: "true"
+            - name: OAUTH_MERGE_ACCOUNTS_BY_EMAIL
+              value: "true"
+            - name: OAUTH_PROVIDER_NAME
+              value: Pocket ID
+            - name: OPENID_PROVIDER_URL
+              value: https://id.tail1bf2c0.ts.net/.well-known/openid-configuration
+            - name: OPENID_REDIRECT_URI
+              value: https://chat.tail1bf2c0.ts.net/oauth/oidc/callback
+            - name: OAUTH_CLIENT_ID
+              valueFrom:
+                secretKeyRef: { name: openwebui-oidc, key: client-id }
+            - name: OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: openwebui-oidc, key: client-secret }
+            - name: OAUTH_CODE_CHALLENGE_METHOD
+              value: S256
+            - name: OAUTH_SCOPES
+              value: openid email profile groups
+            - name: DEFAULT_USER_ROLE
+              value: user
+            # homelab-admins is both the only allowed group and the admin group.
+            - name: ENABLE_OAUTH_ROLE_MANAGEMENT
+              value: "true"
+            - name: OAUTH_ROLES_CLAIM
+              value: groups
+            - name: OAUTH_ALLOWED_ROLES
+              value: homelab-admins
+            - name: OAUTH_ADMIN_ROLES
+              value: homelab-admins
+            # Power and memory: no local embedding, speech, image or web-search models; nothing phones home.
+            - name: OFFLINE_MODE
+              value: "true"
+            - name: RAG_EMBEDDING_ENGINE
+              value: openai # no local sentence-transformers model
+            - name: BYPASS_EMBEDDING_AND_RETRIEVAL
+              value: "true" # attached files go straight into the prompt; no embedding calls
+            - name: RAG_EMBEDDING_MODEL_AUTO_UPDATE
+              value: "false"
+            - name: AUDIO_STT_ENGINE
+              value: web # browser speech recognition, no Whisper download (speech output defaults to the browser too)
+            - name: WHISPER_MODEL_AUTO_UPDATE
+              value: "false"
+            - name: ENABLE_IMAGE_GENERATION
+              value: "false"
+            - name: ENABLE_WEB_SEARCH
+              value: "false"
+            - name: ENABLE_COMMUNITY_SHARING
+              value: "false"
+            - name: ENABLE_VERSION_UPDATE_CHECK
+              value: "false"
+            # Fewer background LLM calls (vLLM runs --max-num-seqs 2); chat titles stay on.
+            - name: ENABLE_TAGS_GENERATION
+              value: "false"
+            - name: ENABLE_FOLLOW_UP_GENERATION
+              value: "false"
+            - name: ENABLE_AUTOCOMPLETE_GENERATION
+              value: "false"
+            - name: SCARF_NO_ANALYTICS
+              value: "true"
+            - name: DO_NOT_TRACK
+              value: "true"
+            - name: ANONYMIZED_TELEMETRY
+              value: "false"
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30 # first start runs database migrations
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 1536Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: openwebui-data
+---
+# Nightly consistent SQLite snapshot of webui.db into /app/backend/data/backups (same volume), keep the newest 14.
+# Uploaded files live in /app/backend/data/uploads and are not copied. Off-node copies (restic) are a separate step.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openwebui-backup
+  namespace: openwebui
+spec:
+  schedule: "15 3 * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: openwebui-backup
+        spec:
+          restartPolicy: OnFailure
+          # No node pin: the local-path volume's node affinity puts this pod on the app's node.
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/open-webui/open-webui:v0.13.5-slim@sha256:f5c36d2d6c39fa6dac100ef6907d741b9571ab3d7be2368a06fa6fc13c35e25f
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-c"]
+              args:
+                - |
+                  import datetime, pathlib, sqlite3
+                  data = pathlib.Path("/app/backend/data")
+                  src = data / "webui.db"
+                  if not src.exists():
+                      raise SystemExit("no webui.db yet; nothing to back up")
+                  out = data / "backups"
+                  out.mkdir(exist_ok=True)
+                  dst = out / datetime.datetime.now().strftime("webui-%Y%m%d-%H%M%S.db")
+                  with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as s, sqlite3.connect(dst) as d:
+                      s.backup(d)
+                  kept = sorted(out.glob("webui-*.db"), reverse=True)
+                  for old in kept[14:]:
+                      old.unlink()
+                  print(f"backup {dst.name} ({dst.stat().st_size} bytes); kept {min(len(kept), 14)}")
+              volumeMounts:
+                - name: data
+                  mountPath: /app/backend/data
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 256Mi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: openwebui-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openwebui
+  namespace: openwebui
+spec:
+  selector:
+    app: openwebui
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach the app in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openwebui-from-tailscale
+  namespace: openwebui
+spec:
+  podSelector:
+    matchLabels:
+      app: openwebui
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8080
+---
+# The backup job needs no inbound traffic at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openwebui-backup-deny-ingress
+  namespace: openwebui
+spec:
+  podSelector:
+    matchLabels:
+      app: openwebui-backup
+  policyTypes: ["Ingress"]
+---
+# https://chat.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openwebui
+  namespace: openwebui
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: openwebui
+      port:
+        name: http
+  tls:
+    - hosts:
+        - chat
