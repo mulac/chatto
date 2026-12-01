@@ -21,7 +21,7 @@ Other functions: `render`, `conform`, `policy`. Each stage is a Dagger function;
 
 ## What it does
 
-1. **Render** — `flux build kustomization --dry-run --recursive --local-sources` for every Flux Kustomization whose source is this repo, then `helm template` for HelmReleases whose charts are public. The root `flux-system` Kustomization is built without `--recursive` so the walk does not try to fetch the private ARQ repo; every other Kustomization still uses `--recursive`.
+1. **Render** — `flux build kustomization --dry-run --recursive --local-sources` for every Flux Kustomization whose source is this repo, then `helm template` for public HelmReleases. An `OCIRepository` `chartRef` is templated from that repository URL; a digest pin wins over the tag. The root `flux-system` Kustomization is built without `--recursive` so the walk does not try to fetch the private ARQ repo; every other Kustomization still uses `--recursive`. A file that holds several Flux Kustomizations is split so each build sees only its own object.
 2. **kubeconform** — strict schema checks against Kubernetes **1.37.2** (the live cluster version, read on 1 Dec 2026 from the cluster, Europe/London) plus [datreeio/CRDs-catalog](https://github.com/datreeio/CRDs-catalog) at commit `b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa`. Unknown CRDs are skipped, not failed.
 3. **Kyverno CLI** — Audit policies in `/policies` (warn only). The markdown table is built by the pipeline script so an acknowledgement annotation is visible.
 4. **Report** — gotchas table and a Mermaid graph of Kustomizations, sources and `dependsOn`.

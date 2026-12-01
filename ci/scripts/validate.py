@@ -149,11 +149,15 @@ def discover_sources(repo: Path) -> dict[str, dict[str, Any]]:
             continue
         kind, ns, name = meta_name(obj)
         key = ref_key(kind, ns or "flux-system", name)
+        spec = obj.get("spec") or {}
+        ref = spec.get("ref") or {}
         sources[key] = {
             "kind": kind,
             "namespace": ns or "flux-system",
             "name": name,
-            "url": (obj.get("spec") or {}).get("url"),
+            "url": spec.get("url"),
+            "tag": ref.get("tag") if isinstance(ref, dict) else None,
+            "digest": ref.get("digest") if isinstance(ref, dict) else None,
             "file": str(path.relative_to(repo)),
         }
     return sources
@@ -243,10 +247,22 @@ def render(repo: Path, out: Path) -> dict[str, Any]:
         tmp: Path | None = None
         if len(docs) != 1 or len(flux_docs) != 1:
             tmp = out / "kustomizations" / f"_file_{ks['namespace']}_{ks['name']}.yaml"
-            if not flux_docs:
-                errors.append(f"{ks['file']}: no Flux Kustomization document")
+            matched = [
+                d
+                for d in flux_docs
+                if (d.get("metadata") or {}).get("name") == ks["name"]
+                and (
+                    (d.get("metadata") or {}).get("namespace") or ks["namespace"]
+                )
+                == ks["namespace"]
+            ]
+            if len(matched) != 1:
+                errors.append(
+                    f"{ks['file']}: expected one Flux Kustomization "
+                    f"{ks['namespace']}/{ks['name']}, found {len(matched)}"
+                )
                 continue
-            write_single_doc(tmp, flux_docs[0])
+            write_single_doc(tmp, matched[0])
             file_for_build = tmp
 
         dest = out / "kustomizations" / f"{ks['namespace']}_{ks['name']}.yaml"
@@ -273,35 +289,51 @@ def render(repo: Path, out: Path) -> dict[str, Any]:
         if recursive:
             cmd.append("--recursive")
         proc = run(cmd, cwd=repo)
-        dest.write_text(proc.stdout or "", encoding="utf-8")
         if proc.returncode != 0:
             errors.append(
                 f"flux build kustomization {ks['namespace']}/{ks['name']} "
                 f"failed (exit {proc.returncode}):\n{proc.stdout}"
             )
             continue
+        dest.write_text(proc.stdout or "", encoding="utf-8")
         built.append(f"{ks['namespace']}/{ks['name']}")
 
     # HelmReleases from the built manifests (so targetNamespace is applied).
-    helm_repos: dict[str, str] = {}
-    for key, info in sources.items():
-        if info["kind"] == "HelmRepository" and info.get("url"):
-            helm_repos[key] = info["url"]
-        # also index by name for cluster-local refs
-        if info["kind"] == "HelmRepository" and info.get("url"):
-            helm_repos[info["name"]] = info["url"]
+    # OCIRepository chartRef (flux-operator) is a chart URL, not a HelmRepository.
+    chart_sources: dict[str, dict[str, Any]] = {}
 
-    # Discover HelmRepos from rendered output too (telepresence defines one in-app).
+    def remember_chart_source(info: dict[str, Any]) -> None:
+        if info.get("kind") not in {"HelmRepository", "OCIRepository"} or not info.get("url"):
+            return
+        chart_sources[ref_key(info["kind"], info.get("namespace") or "flux-system", info["name"])] = info
+        chart_sources[info["name"]] = info
+
+    for info in sources.values():
+        remember_chart_source(info)
+
+    # Discover chart sources from rendered output too (telepresence defines one in-app).
     for path in sorted((out / "kustomizations").glob("*.yaml")):
         try:
             for _, obj in load_docs(path):
                 api = str(obj.get("apiVersion") or "")
-                if obj.get("kind") == "HelmRepository" and api.startswith(SOURCE_API_PREFIX):
-                    kind, ns, name = meta_name(obj)
-                    url = (obj.get("spec") or {}).get("url")
-                    if url:
-                        helm_repos[ref_key(kind, ns or "flux-system", name)] = url
-                        helm_repos[name] = url
+                if obj.get("kind") not in {"HelmRepository", "OCIRepository"} or not api.startswith(SOURCE_API_PREFIX):
+                    continue
+                kind, ns, name = meta_name(obj)
+                spec = obj.get("spec") or {}
+                ref = spec.get("ref") or {}
+                url = spec.get("url")
+                if not url:
+                    continue
+                remember_chart_source(
+                    {
+                        "kind": kind,
+                        "namespace": ns or "flux-system",
+                        "name": name,
+                        "url": url,
+                        "tag": ref.get("tag") if isinstance(ref, dict) else None,
+                        "digest": ref.get("digest") if isinstance(ref, dict) else None,
+                    }
+                )
         except yaml.YAMLError as exc:
             errors.append(f"parse {path.name}: {exc}")
 
@@ -321,7 +353,7 @@ def render(repo: Path, out: Path) -> dict[str, Any]:
                 continue
             helm_done.add(hr_id)
             try:
-                rendered, note = helm_template(obj, helm_repos, out)
+                rendered, note = helm_template(obj, chart_sources, out)
             except Exception as exc:  # noqa: BLE001 — surface as a render error
                 errors.append(f"helm template {hr_id}: {exc}")
                 continue
@@ -367,7 +399,7 @@ def render(repo: Path, out: Path) -> dict[str, Any]:
     return summary
 
 
-def helm_template(obj: dict[str, Any], helm_repos: dict[str, str], out: Path) -> tuple[str, str | None]:
+def helm_template(obj: dict[str, Any], chart_sources: dict[str, dict[str, Any]], out: Path) -> tuple[str, str | None]:
     meta = obj.get("metadata") or {}
     spec = obj.get("spec") or {}
     name = meta.get("name") or "release"
@@ -379,10 +411,17 @@ def helm_template(obj: dict[str, Any], helm_repos: dict[str, str], out: Path) ->
     src = chart_spec.get("sourceRef") or chart_ref
     if not chart or not src:
         raise RuntimeError("HelmRelease is missing chart/sourceRef")
-    src_key = ref_key(src.get("kind") or "HelmRepository", src.get("namespace") or "flux-system", src["name"])
-    url = helm_repos.get(src_key) or helm_repos.get(src["name"])
+    src_kind = src.get("kind") or "HelmRepository"
+    src_key = ref_key(src_kind, src.get("namespace") or "flux-system", src["name"])
+    info = chart_sources.get(src_key) or chart_sources.get(src["name"]) or {}
+    url = info.get("url")
     if not url:
-        raise RuntimeError(f"no HelmRepository URL for {src_key}")
+        raise RuntimeError(f"no chart source URL for {src_key}")
+    if not version and info.get("tag"):
+        version = info.get("tag")
+    # chartRef points at an OCIRepository whose URL is already the chart.
+    chart_ref_only = bool(chart_ref.get("kind")) and not chart_spec.get("chart")
+    digest = info.get("digest") if info.get("kind") == "OCIRepository" else None
 
     values = spec.get("values") or {}
     values_file = out / "values" / f"{ns}_{name}.yaml"
@@ -390,8 +429,20 @@ def helm_template(obj: dict[str, Any], helm_repos: dict[str, str], out: Path) ->
 
     note = None
     cmd = ["helm", "template", name]
+    version_arg = version
     if url.startswith("oci://"):
-        oci = url.rstrip("/") + "/" + chart
+        base = url.rstrip("/")
+        if chart_ref_only or base.endswith("/" + str(chart)):
+            oci = base
+        else:
+            oci = f"{base}/{chart}"
+        if digest:
+            digest_val = str(digest)
+            if not digest_val.startswith("sha256:"):
+                digest_val = "sha256:" + digest_val
+            # Digest wins over the tag, same as Flux OCIRepository.
+            oci = f"{oci}@{digest_val}"
+            version_arg = None
         cmd.append(oci)
     else:
         repo_name = f"ci{re.sub(r'[^a-zA-Z0-9]', '', src['name'])}"
@@ -400,9 +451,9 @@ def helm_template(obj: dict[str, Any], helm_repos: dict[str, str], out: Path) ->
             raise RuntimeError(f"helm repo add {url} failed:\n{add.stdout}")
         run(["helm", "repo", "update", repo_name])
         cmd.append(f"{repo_name}/{chart}")
-    if version:
-        cmd.extend(["--version", str(version)])
-    else:
+    if version_arg:
+        cmd.extend(["--version", str(version_arg)])
+    elif not digest:
         note = (
             f"HelmRelease {ns}/{name} does not pin chart version; "
             "CI templates the latest chart in the repository"
@@ -431,7 +482,8 @@ def helm_template(obj: dict[str, Any], helm_repos: dict[str, str], out: Path) ->
         for line in (proc.stdout or "").splitlines()
         if not line.startswith(("Pulled:", "Digest:"))
     )
-    header = f"# helm template {ns}/{name} chart={chart} version={version or 'latest'} source={url}\n"
+    shown_version = digest or version_arg or version or "latest"
+    header = f"# helm template {ns}/{name} chart={chart} version={shown_version} source={url}\n"
     return header + body + "\n", note
 
 
@@ -568,6 +620,10 @@ def find_gotchas(obj: dict[str, Any]) -> list[tuple[str, str]]:
     if funnel is not None and str(funnel).lower() not in {"", "false", "0"}:
         found.append(("funnel", f"tailscale.com/funnel={funnel}"))
 
+    if kind == "FluxInstance":
+        for detail in flux_instance_node_pins(obj):
+            found.append(("node pin", detail))
+
     if kind == "PersistentVolumeClaim":
         spec = obj.get("spec") or {}
         sc = spec.get("storageClassName")
@@ -612,6 +668,30 @@ def find_gotchas(obj: dict[str, Any]) -> list[tuple[str, str]]:
                     found.append(("local-path/RWO PVC", f"volumeClaimTemplate {tname}: {', '.join(bits)}"))
 
     return found
+
+
+def flux_instance_node_pins(obj: dict[str, Any]) -> list[str]:
+    """Hostname/arch pins live in FluxInstance kustomize patches, not a Pod spec."""
+    patches = (((obj.get("spec") or {}).get("kustomize") or {}).get("patches")) or []
+    pins: list[str] = []
+    for entry in patches:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("patch")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            patch = yaml.safe_load(raw)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(patch, dict):
+            continue
+        if patch.get("kind"):
+            spec = pod_spec(patch)
+        else:
+            spec = ((patch.get("spec") or {}).get("template") or {}).get("spec") or {}
+        pins.extend(node_pins(spec))
+    return pins
 
 
 def node_pins(spec: dict[str, Any]) -> list[str]:
