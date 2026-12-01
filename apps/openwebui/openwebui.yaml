@@ -175,6 +175,16 @@ spec:
             # Cap for the fetch_url tool (characters). Private and link-local addresses stay blocked (ENABLE_LOCAL_WEB_FETCH off).
             - name: WEB_FETCH_MAX_CONTENT_LENGTH
               value: "8000"
+            # Auto-summarise long chats before they hit vLLM's 16384-token window.
+            # Upstream default threshold is 80000, which would never fire here.
+            - name: ENABLE_CONTEXT_COMPACTION
+              value: "true"
+            - name: CONTEXT_COMPACTION_TOKEN_THRESHOLD
+              value: "10000"
+            - name: CONTEXT_COMPACTION_TOKEN_CAP
+              value: "10000"
+            - name: CONTEXT_COMPACTION_RETENTION_PERCENTAGE
+              value: "40"
             # Read-only Kubernetes tool (apps/k8s-mcp, containers/kubernetes-mcp-server, in-cluster only).
             # ADMIN-ONLY: a connection with empty config.access_grants is visible to and usable by admins
             # (homelab-admins) only. Open WebUI v0.13.5 checks this in has_connection_access for the tool list,
