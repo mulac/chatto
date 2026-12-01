@@ -54,7 +54,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: health-log
-          image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+          image: ghcr.io/mulac/health-log:sha-0fa5405@sha256:05237ed6951ab655642df9c4e43f4cace044c79a4aa8be0687f550c890f93abc
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -166,7 +166,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+              image: ghcr.io/mulac/health-log:sha-0fa5405@sha256:05237ed6951ab655642df9c4e43f4cace044c79a4aa8be0687f550c890f93abc
               imagePullPolicy: IfNotPresent
               command: ["/bin/sh", "-c"]
               args:
