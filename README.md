@@ -9,7 +9,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `kafka-operator/` - Kafka Operator via Strimzi
   - `clickhouse/` - ClickHouse deployment via HyperDX
   - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
-  - `openwebui/` - Open WebUI chat for the local LLM, tailnet-only, Pocket ID sign-in
+  - `openwebui/` - Open WebUI chat for the local LLM, Funnel, Pocket ID sign-in
   - `vaultwarden/` - Vaultwarden (Bitwarden-compatible), tailnet-only
   - `uptime-kuma/` - Uptime Kuma status dashboard, tailnet-only
   - `autokuma/` - AutoKuma, declarative Uptime Kuma monitors from this repo
@@ -61,7 +61,7 @@ Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band,
 The host power mode stays at nvpmodel 120W; this app does not change it.
 Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi KV-cache cap (request 90Gi, limit 102Gi) so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
 
-Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, tailnet-only). Sign-in is Pocket ID only (client "Open WebUI", group `homelab-admins`, who are also Open WebUI admins).
+Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, Funnel, public; HTTPS 443 only). Sign-in is Pocket ID only (client "Open WebUI", group `homelab-admins`, who are also Open WebUI admins): the password form and sign-up are off, and API keys are disabled. The vLLM ingress stays tailnet-only. The Pocket ID callback remains `https://chat.tail1bf2c0.ts.net/oauth/oidc/callback`.
 Secrets `openwebui/openwebui-oidc` (client-id, client-secret, webui-secret-key) and `openwebui/openwebui-llm` (api-key, a copy of `llm-api-key`) are created out-of-band, never in Git.
 Settings come from the manifest env on every start (`ENABLE_PERSISTENT_CONFIG=false`). A nightly CronJob snapshots `webui.db` into `backups/` on the same volume (newest 14).
 

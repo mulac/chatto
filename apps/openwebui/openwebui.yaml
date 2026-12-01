@@ -131,6 +131,9 @@ spec:
               value: homelab-admins
             - name: OAUTH_ADMIN_ROLES
               value: homelab-admins
+            # API keys off. Conduit uses a session JWT, not sk- keys; none are in use.
+            - name: ENABLE_API_KEY
+              value: "false"
             # Power and memory: no local embedding, speech, image or web-search models; nothing phones home.
             - name: OFFLINE_MODE
               value: "true"
@@ -316,12 +319,17 @@ spec:
       app: openwebui-backup
   policyTypes: ["Ingress"]
 ---
-# https://chat.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
+# https://chat.tail1bf2c0.ts.net (Funnel, public; HTTPS 443 only). Sign-in is Pocket ID
+# only (group homelab-admins). Leave the llm ingress private. tag:k8s-funnel is fixed at first join.
+# Pocket ID callback stays https://chat.tail1bf2c0.ts.net/oauth/oidc/callback (same hostname).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: openwebui
   namespace: openwebui
+  annotations:
+    tailscale.com/tags: tag:k8s-funnel
+    tailscale.com/funnel: "true"
 spec:
   ingressClassName: tailscale
   defaultBackend:
