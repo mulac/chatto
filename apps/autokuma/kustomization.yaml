@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - autokuma.yaml
+configMapGenerator:
+  - name: autokuma-monitors
+    namespace: uptime
+    files:
+      - monitors/health-log.json
+      - monitors/pocket-id.json
+      - monitors/open-webui.json
+      - monitors/vllm.json
+      - monitors/flux-ui.json
+      - monitors/backrest.json
+      - monitors/thor-k3s-api.json
+      - monitors/slate-ssh.json

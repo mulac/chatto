@@ -1,0 +1,7 @@
+{
+  "type": "port",
+  "name": "thor k3s API",
+  "hostname": "192.168.4.26",
+  "port": 6443,
+  "interval": 60
+}

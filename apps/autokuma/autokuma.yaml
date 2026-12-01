@@ -1,0 +1,161 @@
+# AutoKuma 2.1.0-rc.2 (pinned by digest) keeps Uptime Kuma monitors in sync
+# with JSON files in this directory (mounted from a ConfigMap).
+# Talks to Uptime Kuma in-cluster at http://uptime-kuma.uptime.svc.cluster.local/.
+# Secret uptime/autokuma (keys: username, password) is created out-of-band
+# by /usr/local/sbin/lab-autokuma-apply; never put a password in Git.
+# Docker and Kubernetes sources are off. Follow ConfigMap symlinks.
+# HTTP monitors use the tailnet HTTPS URLs; they need the coredns-custom
+# stub that forwards ts.net to MagicDNS (100.100.100.100). Without it,
+# CoreDNS forwards to 8.8.8.8 and most of these names do not resolve
+# from the cluster (k3s cannot use the host's 127.0.0.53 stub).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: autokuma-data
+  namespace: uptime
+  annotations:
+    lab.mulac/accepted: local-path RWO on thor so AutoKuma can remember which monitors it already created
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autokuma
+  namespace: uptime
+  labels:
+    app: autokuma
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path volume lives there
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # small SQLite/sled state on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: autokuma
+  template:
+    metadata:
+      labels:
+        app: autokuma
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532 # distroless nonroot; the image defaults to USER 0
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: autokuma
+          image: ghcr.io/bigboot/autokuma:2.1.0-rc.2@sha256:12ed0e5085feeac65db760c1a3e3d4fa3acea0e7dc4c0e601e2ea64d82485a45
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: health
+              containerPort: 8090
+          env:
+            - name: AUTOKUMA__KUMA__URL
+              value: http://uptime-kuma.uptime.svc.cluster.local/
+            # @/path is read by AutoKuma 2.1.x from the file (newline stripped).
+            - name: AUTOKUMA__KUMA__USERNAME
+              value: "@/secrets/username"
+            - name: AUTOKUMA__KUMA__PASSWORD
+              value: "@/secrets/password"
+            - name: AUTOKUMA__DOCKER__ENABLED
+              value: "false"
+            - name: AUTOKUMA__KUBERNETES__ENABLED
+              value: "false"
+            - name: AUTOKUMA__FILES__ENABLED
+              value: "true"
+            - name: AUTOKUMA__FILES__FOLLOW_SYMLINKS
+              value: "true"
+            - name: AUTOKUMA__STATIC_MONITORS
+              value: /config/monitors
+            - name: AUTOKUMA__DATA_PATH
+              value: /data
+            - name: AUTOKUMA__ON_DELETE
+              value: delete
+            - name: AUTOKUMA__DELETE_GRACE_PERIOD
+              value: "60"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: monitors
+              mountPath: /config/monitors
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: autokuma-data
+        - name: monitors
+          configMap:
+            name: autokuma-monitors
+        - name: secrets
+          secret:
+            secretName: autokuma
+        - name: tmp
+          emptyDir: {}
+---
+# AutoKuma in this namespace may reach Uptime Kuma (the existing policy
+# only allows the Tailscale ingress proxies). Policies are additive.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uptime-kuma-from-autokuma
+  namespace: uptime
+spec:
+  podSelector:
+    matchLabels:
+      app: uptime-kuma
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: autokuma
+      ports:
+        - port: 3001

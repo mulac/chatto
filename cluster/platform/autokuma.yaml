@@ -1,0 +1,17 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: autokuma
+  namespace: flux-system
+spec:
+  path: ./apps/autokuma
+  prune: false # never let a Git mistake delete the volume or the managed monitors' mapping
+  interval: 10m
+  wait: false # stays unready until Secret uptime/autokuma exists; do not block other apps
+  timeout: 10m
+  dependsOn:
+    - name: uptime-kuma
+    - name: coredns-custom
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

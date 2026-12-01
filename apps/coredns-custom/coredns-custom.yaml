@@ -1,0 +1,24 @@
+# k3s already mounts ConfigMap coredns-custom (optional) at /etc/coredns/custom
+# and the Corefile imports *.server. This stub makes *.ts.net resolve via
+# Tailscale MagicDNS from every pod.
+#
+# Why: the host uses systemd-resolved on 127.0.0.53, which k3s will not give
+# to CoreDNS, so CoreDNS falls back to forwarding to 8.8.8.8 / 4.4.4.4.
+# Public DNS does not serve tailnet-only MagicDNS names (chat, llm, flux,
+# backups, status, …). The Uptime Kuma pod can already reach 100.100.100.100.
+#
+# The first time this ConfigMap appears, CoreDNS may need one restart for the
+# optional volume to show the new file (kubectl -n kube-system rollout restart
+# deploy/coredns). After that, updates reload in place.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  tsnet.server: |
+    ts.net:53 {
+        errors
+        cache 15
+        forward . 100.100.100.100
+    }
