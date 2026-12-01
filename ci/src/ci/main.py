@@ -8,6 +8,7 @@ Same entrypoint locally and in GitHub Actions:
 Functions: render, conform, policy, report, check.
 """
 
+import shlex
 from pathlib import Path
 
 import dagger
@@ -41,26 +42,45 @@ def _verify_extract(archive: str, sha256: str, extract_cmd: str) -> str:
     )
 
 
+def _curl_pinned(url: str, dest: str) -> str:
+    """Download one pinned file with curl.
+
+    dag.http fails the whole function on GitHub's intermittent status 618
+    and does not retry. Checksums below still reject a bad body.
+    """
+    qurl = shlex.quote(url)
+    qdest = shlex.quote(dest)
+    return (
+        "for attempt in 1 2 3 4; do "
+        f"curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o {qdest} {qurl} && break; "
+        "rc=$?; "
+        'echo "download attempt $attempt failed (exit $rc)" >&2; '
+        f"rm -f {qdest}; "
+        'if [ "$attempt" -eq 4 ]; then exit "$rc"; fi; '
+        "sleep $((attempt * 3)); "
+        "done"
+    )
+
+
 @object_type
 class Ci:
     def tools(self) -> dagger.Container:
         """Pinned Python image plus flux, helm, kubeconform, kyverno and PyYAML."""
-        flux = dag.http(FLUX_URL)
-        helm = dag.http(HELM_URL)
-        kubeconform = dag.http(KUBECONFORM_URL)
-        kyverno = dag.http(KYVERNO_URL)
-        pyyaml = dag.http(PYYAML_URL)
-        catalog = dag.http(CRDS_CATALOG_URL)
+        fetch = " && ".join(
+            [
+                _curl_pinned(FLUX_URL, "/tmp/flux.tar.gz"),
+                _curl_pinned(HELM_URL, "/tmp/helm.tar.gz"),
+                _curl_pinned(KUBECONFORM_URL, "/tmp/kubeconform.tar.gz"),
+                _curl_pinned(KYVERNO_URL, "/tmp/kyverno.tar.gz"),
+                _curl_pinned(PYYAML_URL, f"/tmp/{PYYAML_WHEEL}"),
+                _curl_pinned(CRDS_CATALOG_URL, "/opt/crds-catalog.tar.gz"),
+            ]
+        )
         return (
             dag.container()
             .from_(PYTHON_IMAGE)
             .with_exec(["bash", "-lc", "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar gzip && rm -rf /var/lib/apt/lists/*"])
-            .with_file("/tmp/flux.tar.gz", flux)
-            .with_file("/tmp/helm.tar.gz", helm)
-            .with_file("/tmp/kubeconform.tar.gz", kubeconform)
-            .with_file("/tmp/kyverno.tar.gz", kyverno)
-            .with_file(f"/tmp/{PYYAML_WHEEL}", pyyaml)
-            .with_file("/opt/crds-catalog.tar.gz", catalog)
+            .with_exec(["bash", "-lc", "set -euo pipefail; " + fetch])
             .with_exec(
                 [
                     "bash",
