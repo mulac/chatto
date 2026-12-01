@@ -55,6 +55,7 @@ vLLM serves `nvidia/Qwen3.8-Flash-Next-NVFP4` in namespace `llm` on thor, pinned
 The OpenAI-compatible API is tailnet-only at `https://llm.tail1bf2c0.ts.net` (no Funnel).
 Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band, never in Git).
 The host power mode stays at nvpmodel 120W; this app does not change it.
+Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi KV-cache cap (request 90Gi, limit 102Gi) so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
 
 ## Deployment Model
 
