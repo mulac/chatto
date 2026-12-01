@@ -47,6 +47,10 @@ spec:
         kubernetes.io/hostname: thor
         nvidia.com/gpu.present: "true"
       automountServiceAccountToken: false
+      # Kubernetes service links inject VLLM_PORT=tcp://<cluster-ip>:80 from
+      # Service "vllm", and vLLM 0.34 treats VLLM_PORT as its listen port and
+      # crashes after engine init. We already pass --host/--port in args.
+      enableServiceLinks: false
       # Entrypoint of this image is already "vllm serve". Command is set
       # explicitly so a later image change cannot silently alter the argv.
       containers:
@@ -62,16 +66,33 @@ spec:
             - "1"
             - --quantization
             - modelopt
-            # Official sample uses 262144; that KV budget does not leave room for
-            # Kafka/ClickHouse on 128Gi unified memory. Raise later if measured headroom allows.
+            # Official sample uses 262144. 32768 at utilization 0.63 left a
+            # negative KV budget (model loaded 73.74Gi, KV -1.54Gi) and OOM'd.
+            # 16384 halves the KV reservation; raise later if measured headroom allows.
             - --max-model-len
-            - "32768"
+            - "16384"
             - --max-num-seqs
             - "2"
-            # Assumes vLLM sees the full ~122Gi unified memory (it may ignore the
-            # cgroup limit). 0.63 * 122Gi ≈ 77Gi for weights + KV. Pod limit is 88Gi.
+            # Assumes vLLM sees the full ~122.8Gi unified memory (it may ignore
+            # the cgroup limit). 0.75 * 122.8Gi ≈ 92.1Gi for weights + KV.
+            # After the 73.74Gi load that leaves ~18Gi. Pod limit is 102Gi so
+            # GPU budget + 8Gi shm + process overhead still leave >=20Gi on
+            # the node for Kafka, ClickHouse and the OS (measured ~12Gi today).
             - --gpu-memory-utilization
-            - "0.63"
+            - "0.75"
+            # 0.75 would size KV at ~15Gi (17x 16K). That is far more than
+            # --max-num-seqs 2 needs, and on Thor unified memory the NVIDIA
+            # allocator then failed with NV_ERR_NO_MEMORY (fragmented free
+            # pages). 4Gi still holds ~4-5 concurrent 16K requests.
+            - --kv-cache-memory-bytes
+            - "4G"
+            # Text-only for now: this checkpoint has a vision encoder, and the
+            # default multimodal profile (up to 999 images/videos plus a 4Gi
+            # processor cache) would steal KV budget. Re-enable vision later if
+            # headroom allows.
+            - --language-model-only
+            - --mm-processor-cache-gb
+            - "0"
             # Required on unified memory: PLE n-gram tables stay in the checkpoint
             # on NVMe instead of pinned host RAM. Official vLLM Engram docs:
             # https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/engram.md
@@ -144,16 +165,16 @@ spec:
           resources:
             requests:
               cpu: "4"
-              memory: 76Gi
+              memory: 90Gi
               nvidia.com/gpu: "1"
             limits:
-              memory: 88Gi
+              memory: 102Gi
               nvidia.com/gpu: "1"
       volumes:
         - name: hf-cache
           persistentVolumeClaim:
             claimName: vllm-hf-cache
-        # 8Gi not 16Gi: /dev/shm is also unified memory and must stay inside the 88Gi limit.
+        # 8Gi not 16Gi: /dev/shm is also unified memory and must stay inside the 102Gi limit.
         - name: shm
           emptyDir:
             medium: Memory
