@@ -61,12 +61,12 @@ vLLM serves `nvidia/Qwen3.8-Flash-Next-NVFP4` in namespace `llm` on thor, pinned
 The OpenAI-compatible API is tailnet-only at `https://llm.tail1bf2c0.ts.net` (no Funnel).
 Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band, never in Git).
 The host power mode stays at nvpmodel 120W; this app does not change it.
-Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi KV-cache cap (request 90Gi, limit 102Gi) so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
+Context is capped at 32K tokens. The KV pool is fixed at 6Gi by `--kv-cache-memory-bytes` (`--gpu-memory-utilization 0.75` is ignored while that flag is set). 6Gi is about 2.5 concurrent 32K sequences; 5Gi is the fallback minimum for two. Pod request 90Gi, limit 102Gi, so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
 
 Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, Funnel, public; HTTPS 443 only). Sign-in is Pocket ID only (client "Open WebUI"; Pocket ID groups `chat` and `homelab-admins` may sign in, and `homelab-admins` are Open WebUI admins): the password form and sign-up are off, and API keys are disabled. The vLLM ingress stays tailnet-only. The Pocket ID callback remains `https://chat.tail1bf2c0.ts.net/oauth/oidc/callback`.
 `ENABLE_OAUTH_TOKEN_EXCHANGE` is on for Conduit browser sign-in via token exchange. `OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS` is intentionally unset: Pocket ID (v2.19.3, issue #1808) only lets a client introspect its own tokens and answers cross-client introspection with `{"active":false}`, so Open WebUI cannot verify the issuing client. Exchange still needs a live Pocket ID token and an existing Open WebUI user (role groups `homelab-admins`/`chat`). Accepted risk approved by Calum 1 Dec 2026.
 Secrets `openwebui/openwebui-oidc` (client-id, client-secret, webui-secret-key) and `openwebui/openwebui-llm` (api-key, a copy of `llm-api-key`) are created out-of-band, never in Git.
-Long chats are auto-summarised (`ENABLE_CONTEXT_COMPACTION`, threshold and cap 10000, retention 40%) before they hit vLLM's 16384-token window.
+Long chats are auto-summarised (`ENABLE_CONTEXT_COMPACTION`, threshold and cap 10000, retention 40%) before they hit vLLM's 32768-token window.
 
 Web search: Open WebUI uses SearXNG (`apps/searxng`, `http://searxng.searxng.svc.cluster.local:8080`, no Ingress or Funnel, only the Open WebUI pod can reach it). Results go into the prompt as snippets (no page loading, no embedding model). `OFFLINE_MODE` does not block it. SearXNG's `secret_key` is generated at every container start and never stored; see the header of `apps/searxng/searxng.yaml`.
 
