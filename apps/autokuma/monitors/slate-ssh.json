@@ -1,0 +1,7 @@
+{
+  "type": "port",
+  "name": "slate SSH",
+  "hostname": "192.168.6.237",
+  "port": 22,
+  "interval": 60
+}

@@ -1,0 +1,12 @@
+{
+  "type": "http",
+  "name": "Flux UI",
+  "url": "https://flux.tail1bf2c0.ts.net/",
+  "method": "GET",
+  "interval": 60,
+  "max_redirects": 0,
+  "accepted_statuscodes": [
+    "200-299",
+    "300-399"
+  ]
+}

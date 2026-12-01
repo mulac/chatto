@@ -12,6 +12,8 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `openwebui/` - Open WebUI chat for the local LLM, tailnet-only, Pocket ID sign-in
   - `vaultwarden/` - Vaultwarden (Bitwarden-compatible), tailnet-only
   - `uptime-kuma/` - Uptime Kuma status dashboard, tailnet-only
+  - `autokuma/` - AutoKuma, declarative Uptime Kuma monitors from this repo
+  - `coredns-custom/` - CoreDNS stub so pods can resolve MagicDNS (`*.ts.net`)
   - `backrest/` - Backrest (restic web UI), tailnet-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
@@ -76,7 +78,11 @@ The `/admin` panel is disabled (no `ADMIN_TOKEN`). No SMTP. No passwords or toke
 
 Uptime Kuma runs in namespace `uptime` on thor at `https://status.tail1bf2c0.ts.net` (tailnet-only, no Funnel).
 The first visit is the admin setup page; create the admin account there. No password or API token belongs in this repo.
-Suggested monitors (HTTP/TCP only; nothing that needs credentials) are listed in the lab notes, not in Git.
+
+Monitors are declared in `apps/autokuma/monitors/` and applied by AutoKuma (same namespace, no ingress).
+Secret `uptime/autokuma` (keys `username`, `password`) is created out-of-band by `/usr/local/sbin/lab-autokuma-apply`, never in Git.
+HTTP checks use the tailnet HTTPS URLs and need the `coredns-custom` stub (`ts.net` → `100.100.100.100`). Host checks use LAN IPs (TCP).
+AutoKuma does not adopt monitors already created in the UI; delete any hand-added duplicates before the Secret exists so AutoKuma can start cleanly.
 
 ## Backrest
 
