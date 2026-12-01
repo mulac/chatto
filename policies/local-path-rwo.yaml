@@ -1,0 +1,28 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: lab-warn-local-path-rwo
+  annotations:
+    policies.kyverno.io/title: Warn on local-path or RWO PVCs
+    policies.kyverno.io/description: >-
+      local-path and ReadWriteOnce volumes stay on the node that first binds them.
+      Use lab.mulac/accepted to acknowledge it.
+spec:
+  validationActions: [Warn]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [persistentvolumeclaims]
+  matchConditions:
+    - name: not-accepted
+      expression: "object.metadata.?annotations['lab.mulac/accepted'].orValue('') == ''"
+  validations:
+    - expression: >-
+        object.spec.?storageClassName.orValue('') != 'local-path' &&
+        !('ReadWriteOnce' in object.spec.?accessModes.orValue([]))
+      message: PVC uses local-path storage or ReadWriteOnce

@@ -1,0 +1,48 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: lab-warn-missing-limits
+  annotations:
+    policies.kyverno.io/title: Warn on missing resources.limits
+    policies.kyverno.io/description: >-
+      Containers without resources.limits can starve the node.
+      Use lab.mulac/accepted to acknowledge it.
+spec:
+  validationActions: [Warn]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, statefulsets, daemonsets, replicasets]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs, cronjobs]
+  matchConditions:
+    - name: not-accepted
+      expression: "object.metadata.?annotations['lab.mulac/accepted'].orValue('') == ''"
+  variables:
+    - name: podSpec
+      expression: >-
+        has(object.spec.jobTemplate)
+          ? object.spec.jobTemplate.spec.template.spec
+          : (has(object.spec.template) ? object.spec.template.spec : object.spec)
+  validations:
+    - expression: >-
+        !has(variables.podSpec.containers) ||
+        variables.podSpec.containers.all(c,
+          has(c.resources) && has(c.resources.limits) && size(c.resources.limits) > 0)
+      message: container has no resources.limits
+    - expression: >-
+        !has(variables.podSpec.initContainers) ||
+        variables.podSpec.initContainers.all(c,
+          has(c.resources) && has(c.resources.limits) && size(c.resources.limits) > 0)
+      message: init container has no resources.limits

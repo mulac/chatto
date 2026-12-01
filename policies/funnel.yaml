@@ -1,0 +1,31 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: lab-warn-tailscale-funnel
+  annotations:
+    policies.kyverno.io/title: Warn on Tailscale Funnel
+    policies.kyverno.io/description: >-
+      tailscale.com/funnel exposes the Ingress or Service on the public internet.
+      Use lab.mulac/accepted to acknowledge it.
+spec:
+  validationActions: [Warn]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [ingresses]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  matchConditions:
+    - name: not-accepted
+      expression: "object.metadata.?annotations['lab.mulac/accepted'].orValue('') == ''"
+  validations:
+    - expression: >-
+        object.metadata.?annotations['tailscale.com/funnel'].orValue('') in ['', 'false', '0']
+      message: tailscale.com/funnel is enabled
