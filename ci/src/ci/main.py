@@ -9,26 +9,23 @@ Functions: render, conform, policy, report, check.
 """
 
 import shlex
-from pathlib import Path
 
 import dagger
 from dagger import dag, function, object_type
 
 from .pins import (
-    CRDS_CATALOG_SHA256,
+    CRDS_CATALOG_TARBALL_SHA256,
     CRDS_CATALOG_URL,
+    FLUX_IMAGE,
     FLUX_SHA256,
-    FLUX_URL,
+    HELM_IMAGE,
     HELM_SHA256,
-    HELM_URL,
+    KUBECONFORM_IMAGE,
     KUBECONFORM_SHA256,
-    KUBECONFORM_URL,
+    KYVERNO_IMAGE,
     KYVERNO_SHA256,
-    KYVERNO_URL,
     PYTHON_IMAGE,
-    PYYAML_SHA256,
-    PYYAML_URL,
-    PYYAML_WHEEL,
+    PYYAML_WHEELS,
 )
 
 
@@ -36,85 +33,108 @@ def _scripts() -> dagger.Directory:
     return dag.current_module().source().directory("scripts")
 
 
-def _verify_extract(archive: str, sha256: str, extract_cmd: str) -> str:
+def _curl(url: str, dest: str) -> str:
+    """One pinned download. curl retries the transient GitHub/PyPI failures
+    that dag.http turns into status 618 with no retry."""
     return (
-        f"echo '{sha256}  {archive}' | sha256sum -c - && {extract_cmd}"
+        "curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "
+        f"-o {shlex.quote(dest)} {shlex.quote(url)}"
     )
 
 
-def _curl_pinned(url: str, dest: str) -> str:
-    """Download one pinned file with curl.
-
-    dag.http fails the whole function on GitHub's intermittent status 618
-    and does not retry. Checksums below still reject a bad body.
-    """
-    qurl = shlex.quote(url)
-    qdest = shlex.quote(dest)
-    return (
-        "for attempt in 1 2 3 4; do "
-        f"curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o {qdest} {qurl} && break; "
-        "rc=$?; "
-        'echo "download attempt $attempt failed (exit $rc)" >&2; '
-        f"rm -f {qdest}; "
-        'if [ "$attempt" -eq 4 ]; then exit "$rc"; fi; '
-        "sleep $((attempt * 3)); "
-        "done"
+def _verify_binaries_script() -> str:
+    lines = ["set -euo pipefail", "arch=$(uname -m)", 'case "$arch" in']
+    binaries = (
+        ("flux", FLUX_SHA256),
+        ("helm", HELM_SHA256),
+        ("kubeconform", KUBECONFORM_SHA256),
+        ("kyverno", KYVERNO_SHA256),
     )
+    for arch in ("x86_64", "aarch64"):
+        lines.append(f"  {arch})")
+        for name, digests in binaries:
+            lines.append(
+                f"    echo {shlex.quote(digests[arch] + '  /usr/local/bin/' + name)} | sha256sum -c -"
+            )
+        lines.append("    ;;")
+    lines += [
+        '  *) echo "unsupported architecture: $arch" >&2; exit 1 ;;',
+        "esac",
+        "flux version --client",
+        "helm version",
+        "kubeconform -v",
+        "kyverno version",
+    ]
+    return "\n".join(lines)
+
+
+def _fetch_extras_script() -> str:
+    lines = ["set -euo pipefail", "arch=$(uname -m)", 'case "$arch" in']
+    for arch, wheel in PYYAML_WHEELS.items():
+        filename = wheel["filename"]
+        dest = f"/tmp/{filename}"
+        lines += [
+            f"  {arch})",
+            "    " + _curl(wheel["url"], dest),
+            f"    echo {shlex.quote(wheel['sha256'] + '  ' + dest)} | sha256sum -c -",
+            f"    pip install --no-cache-dir {shlex.quote(dest)}",
+            f"    rm -f {shlex.quote(dest)}",
+            "    ;;",
+        ]
+    lines += [
+        '  *) echo "unsupported architecture: $arch" >&2; exit 1 ;;',
+        "esac",
+        _curl(CRDS_CATALOG_URL, "/opt/crds-catalog.tar.gz"),
+        (
+            "echo "
+            + shlex.quote(CRDS_CATALOG_TARBALL_SHA256 + "  /opt/crds-catalog.tar.gz")
+            + " | sha256sum -c -"
+        ),
+    ]
+    return "\n".join(lines)
 
 
 @object_type
 class Ci:
     def tools(self) -> dagger.Container:
-        """Pinned Python image plus flux, helm, kubeconform, kyverno and PyYAML."""
-        fetch = " && ".join(
-            [
-                _curl_pinned(FLUX_URL, "/tmp/flux.tar.gz"),
-                _curl_pinned(HELM_URL, "/tmp/helm.tar.gz"),
-                _curl_pinned(KUBECONFORM_URL, "/tmp/kubeconform.tar.gz"),
-                _curl_pinned(KYVERNO_URL, "/tmp/kyverno.tar.gz"),
-                _curl_pinned(PYYAML_URL, f"/tmp/{PYYAML_WHEEL}"),
-                _curl_pinned(CRDS_CATALOG_URL, "/opt/crds-catalog.tar.gz"),
-            ]
-        )
+        """Pinned Python image plus flux, helm, kubeconform, kyverno and PyYAML.
+
+        CLIs are copied out of digest-pinned images (registry pulls are cached).
+        PyYAML and the CRD catalog are curl'd with retries; that exec is cached too.
+        """
         return (
             dag.container()
             .from_(PYTHON_IMAGE)
-            .with_exec(["bash", "-lc", "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar gzip && rm -rf /var/lib/apt/lists/*"])
-            .with_exec(["bash", "-lc", "set -euo pipefail; " + fetch])
             .with_exec(
                 [
                     "bash",
                     "-lc",
-                    " && ".join(
-                        [
-                            _verify_extract(
-                                "/tmp/flux.tar.gz",
-                                FLUX_SHA256,
-                                "tar -C /usr/local/bin -xzf /tmp/flux.tar.gz flux",
-                            ),
-                            _verify_extract(
-                                "/tmp/helm.tar.gz",
-                                HELM_SHA256,
-                                "tar -C /tmp -xzf /tmp/helm.tar.gz linux-amd64/helm && mv /tmp/linux-amd64/helm /usr/local/bin/helm",
-                            ),
-                            _verify_extract(
-                                "/tmp/kubeconform.tar.gz",
-                                KUBECONFORM_SHA256,
-                                "tar -C /usr/local/bin -xzf /tmp/kubeconform.tar.gz kubeconform",
-                            ),
-                            _verify_extract(
-                                "/tmp/kyverno.tar.gz",
-                                KYVERNO_SHA256,
-                                "tar -C /usr/local/bin -xzf /tmp/kyverno.tar.gz kyverno",
-                            ),
-                            f"echo '{PYYAML_SHA256}  /tmp/{PYYAML_WHEEL}' | sha256sum -c -",
-                            f"echo '{CRDS_CATALOG_SHA256}  /opt/crds-catalog.tar.gz' | sha256sum -c -",
-                            f"pip install --no-cache-dir /tmp/{PYYAML_WHEEL}",
-                            "flux version --client && helm version && kubeconform -v && kyverno version",
-                        ]
-                    ),
+                    "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar gzip && rm -rf /var/lib/apt/lists/*",
                 ]
             )
+            .with_file(
+                "/usr/local/bin/flux",
+                dag.container().from_(FLUX_IMAGE).file("/usr/local/bin/flux"),
+                permissions=0o755,
+            )
+            .with_file(
+                "/usr/local/bin/helm",
+                dag.container().from_(HELM_IMAGE).file("/usr/bin/helm"),
+                permissions=0o755,
+            )
+            .with_file(
+                "/usr/local/bin/kubeconform",
+                dag.container().from_(KUBECONFORM_IMAGE).file("/kubeconform"),
+                permissions=0o755,
+            )
+            # ko names the CLI kubectl-kyverno. The pipeline calls `kyverno`.
+            .with_file(
+                "/usr/local/bin/kyverno",
+                dag.container().from_(KYVERNO_IMAGE).file("/ko-app/kubectl-kyverno"),
+                permissions=0o755,
+            )
+            .with_exec(["bash", "-lc", _verify_binaries_script()])
+            .with_exec(["bash", "-lc", _fetch_extras_script()])
             .with_env_variable("CRDS_CATALOG_TAR", "/opt/crds-catalog.tar.gz")
             .with_env_variable("HELM_CACHE_HOME", "/tmp/helm/cache")
             .with_env_variable("HELM_CONFIG_HOME", "/tmp/helm/config")
@@ -127,11 +147,7 @@ class Ci:
     def _with_repo(self, source: dagger.Directory) -> dagger.Container:
         # Exclude the Dagger engine / venv if someone passes the whole checkout.
         repo = source.without_directory("ci/sdk").without_directory("ci/.venv")
-        return (
-            self.tools()
-            .with_directory("/repo", repo)
-            .with_workdir("/repo")
-        )
+        return self.tools().with_directory("/repo", repo).with_workdir("/repo")
 
     def _run(self, source: dagger.Directory, command: str) -> dagger.Directory:
         ctr = (

@@ -44,4 +44,4 @@ The table then lists that object as **known** rather than **new**.
 
 ## Pins
 
-Tool versions and sha256 checksums are in `ci/scripts/constants.py` and `ci/src/ci/pins.py`. Images and downloads are verified by digest or checksum. No secrets belong in this repo or in the workflow.
+flux, Helm, kubeconform and the Kyverno CLI are copied out of digest-pinned images, with a sha256 for the linux amd64 and arm64 binaries. Dagger caches those layers. PyYAML and the CRD catalog commit are fetched with `curl --retry` and checked against sha256; that step is cached too. Pins are in `ci/src/ci/pins.py`. The script reads the Kubernetes version and catalog commit from `ci/scripts/constants.py`. No secrets belong in this repo or in the workflow.
