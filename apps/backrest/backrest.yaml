@@ -54,7 +54,7 @@ data:
     install -d -m 700 /tmp/ssh
     cp /secrets/id_ed25519 /tmp/ssh/id_ed25519
     chmod 600 /tmp/ssh/id_ed25519
-    install -d -m 755 /data /config /cache /restore
+    mkdir -p /data /config /cache /restore
     if [ ! -s /config/config.json ]; then
       cp /seed/config.json /config/config.json
       chmod 600 /config/config.json
