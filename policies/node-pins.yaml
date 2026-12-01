@@ -1,0 +1,43 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: lab-warn-node-pins
+  annotations:
+    policies.kyverno.io/title: Warn on hostname or arch node pins
+    policies.kyverno.io/description: >-
+      nodeSelector or nodeAffinity on kubernetes.io/hostname or kubernetes.io/arch
+      ties a workload to one machine. Use lab.mulac/accepted to acknowledge it.
+spec:
+  validationActions: [Warn]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, statefulsets, daemonsets, replicasets]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs, cronjobs]
+  matchConditions:
+    - name: not-accepted
+      expression: "object.metadata.?annotations['lab.mulac/accepted'].orValue('') == ''"
+  variables:
+    - name: podSpec
+      expression: >-
+        has(object.spec.jobTemplate)
+          ? object.spec.jobTemplate.spec.template.spec
+          : (has(object.spec.template) ? object.spec.template.spec : object.spec)
+  validations:
+    - expression: >-
+        variables.podSpec.?nodeSelector['kubernetes.io/hostname'].orValue('') == '' &&
+        variables.podSpec.?nodeSelector['kubernetes.io/arch'].orValue('') == '' &&
+        variables.podSpec.?nodeSelector['beta.kubernetes.io/arch'].orValue('') == ''
+      message: nodeSelector pins hostname or architecture

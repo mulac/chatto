@@ -63,6 +63,17 @@ All changes follow GitOps workflow:
 2. Flux automatically reconciles cluster state
 3. Monitor updates with `kubectl get kustomizations -A`
 
+
+## Validation
+
+Flux manifests are validated in CI with a Dagger module (`ci/`). The GitHub workflow is a thin call to the same command you can run locally:
+
+```bash
+dagger call -m ci check --source=.
+```
+
+See [`ci/README.md`](ci/README.md). Gotchas such as `imagePullPolicy: Never`, hostname or arch pins, local-path / RWO volumes, Tailscale Funnel, and missing `resources.limits` are reported as warnings. Acknowledge an intentional one with `lab.mulac/accepted: <reason>` on the object.
+
 ## Extending
 
 To add applications:

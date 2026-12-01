@@ -1,0 +1,54 @@
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Thin wrapper: the pipeline lives in the ci/ Dagger module.
+      # Locally this is the same command:
+      #   dagger call -m ci check --source=.
+      # report always writes markdown; check fails only on invalid manifests.
+      - name: Render report
+        uses: dagger/dagger-for-github@27b130bf0f79a7f6fbbbe0fbca6760dc9bb40a77 # v8.4.1
+        with:
+          version: "0.21.12"
+          module: ci
+          call: report --source=. export --path ci-report.md
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f ci-report.md ]; then
+            cat ci-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Sticky PR comment
+        if: always() && github.event_name == 'pull_request' && hashFiles('ci-report.md') != ''
+        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+        with:
+          header: flux-gotchas
+          path: ci-report.md
+
+      - name: Fail on invalid manifests
+        uses: dagger/dagger-for-github@27b130bf0f79a7f6fbbbe0fbca6760dc9bb40a77 # v8.4.1
+        with:
+          version: "0.21.12"
+          module: ci
+          call: check --source=.
