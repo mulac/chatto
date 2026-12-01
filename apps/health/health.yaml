@@ -1,6 +1,6 @@
 # Household health log (github.com/mulac/health-log, private) on thor, SQLite on a local-path volume.
-# Image: built on thor and imported into containerd (no registry yet):
-#   docker build -t health-log:<sha> . && docker save health-log:<sha> | sudo k3s ctr -n k8s.io images import -
+# Image: multi-arch, pulled from ghcr.io/mulac/health-log (imagePullPolicy: IfNotPresent).
+# Secret ghcr-pull (namespace health) is created out-of-band, never in Git.
 # Secret health-log-secrets is created out-of-band, never in Git. Keys:
 #   session-secret (>= 32 chars, generated in-cluster), oidc-client-id, oidc-client-secret (Pocket ID client "Health log"),
 #   optional patient-name, patient-dob (shown only to signed-in users).
@@ -42,6 +42,7 @@ spec:
     spec:
       nodeSelector:
         kubernetes.io/hostname: thor
+      imagePullSecrets: [{name: ghcr-pull}]
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -53,8 +54,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: health-log
-          image: docker.io/library/health-log:02a5fba # mulac/health-log@02a5fba, imported on thor
-          imagePullPolicy: Never
+          image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8787
@@ -153,6 +154,7 @@ spec:
           restartPolicy: OnFailure
           nodeSelector:
             kubernetes.io/hostname: thor # same node as the RWO local-path volume
+          imagePullSecrets: [{name: ghcr-pull}]
           automountServiceAccountToken: false
           enableServiceLinks: false
           securityContext:
@@ -164,8 +166,8 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: docker.io/library/health-log:02a5fba
-              imagePullPolicy: Never
+              image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+              imagePullPolicy: IfNotPresent
               command: ["/bin/sh", "-c"]
               args:
                 - >-
