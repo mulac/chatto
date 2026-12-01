@@ -1,0 +1,66 @@
+# Flux itself, managed by the Flux Operator. Replaces the `flux bootstrap` manifests
+# (cluster/platform/flux-system/gotk-*.yaml), which are removed in a follow-up PR once the
+# operator has taken over.
+#
+# Matches the bootstrap exactly: Flux v2.7.2, the same four controllers, network policies,
+# and the same sync (ssh://git@github.com/mulac/chatto.git, main, path ./, deploy-key Secret
+# `flux-system`, which stays as-is and is not in Git). Upgrading Flux is a separate change:
+# bump distribution.version.
+#
+# DANGER: deleting this object makes the operator UNINSTALL Flux (controllers and CRDs, and
+# with them every Kustomization/HelmRelease/GitRepository object). The Flux Kustomization
+# applying this file has prune: false. To remove it on purpose, first annotate it with
+# fluxcd.controlplane.io/reconcile=disabled (see the rollback runbook in the PR).
+apiVersion: fluxcd.controlplane.io/v1
+kind: FluxInstance
+metadata:
+  name: flux
+  namespace: flux-system
+  annotations:
+    fluxcd.controlplane.io/reconcileEvery: "1h"
+    fluxcd.controlplane.io/reconcileTimeout: "5m"
+spec:
+  distribution:
+    version: "2.7.2"
+    registry: "ghcr.io/fluxcd"
+  components:
+    - source-controller
+    - kustomize-controller
+    - helm-controller
+    - notification-controller
+  cluster:
+    type: kubernetes
+    multitenant: false
+    networkPolicy: true
+    domain: "cluster.local"
+  sync:
+    kind: GitRepository
+    url: "ssh://git@github.com/mulac/chatto.git"
+    ref: "refs/heads/main"
+    path: "./"
+    pullSecret: "flux-system"
+    interval: 1m
+  kustomize:
+    patches:
+      # Prefer slate (amd64 worker) for all controllers so thor's power draw stays low;
+      # they still run on thor if slate is down. Resources stay at the Flux defaults
+      # (requests 50-100m CPU / 64Mi, limits 1 CPU / 1Gi).
+      - target:
+          kind: Deployment
+        patch: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: all
+          spec:
+            template:
+              spec:
+                affinity:
+                  nodeAffinity:
+                    preferredDuringSchedulingIgnoredDuringExecution:
+                      - weight: 100
+                        preference:
+                          matchExpressions:
+                            - key: kubernetes.io/hostname
+                              operator: In
+                              values: ["slate"]
