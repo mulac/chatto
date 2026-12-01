@@ -54,7 +54,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: health-log
-          image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+          image: ghcr.io/mulac/health-log:sha-0fa5405@sha256:05237ed6951ab655642df9c4e43f4cace044c79a4aa8be0687f550c890f93abc
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -166,7 +166,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/health-log:sha-6b0beaa@sha256:e8b1999a5567a2dacc0d02852b79dc4c4ba4ce4387b7d534a8b6a1963bcee252
+              image: ghcr.io/mulac/health-log:sha-0fa5405@sha256:05237ed6951ab655642df9c4e43f4cace044c79a4aa8be0687f550c890f93abc
               imagePullPolicy: IfNotPresent
               command: ["/bin/sh", "-c"]
               args:
@@ -245,7 +245,7 @@ spec:
   policyTypes: ["Ingress"]
 ---
 # https://health.tail1bf2c0.ts.net (Funnel, public; HTTPS 443 only). Every API route except health/login/
-# sign-on needs a session; sign-in is Pocket ID (group family) or password. tag:k8s-funnel is fixed at first join.
+# sign-on needs a session; sign-in is Pocket ID only (group family). tag:k8s-funnel is fixed at first join.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
