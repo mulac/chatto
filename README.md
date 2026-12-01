@@ -10,6 +10,8 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `clickhouse/` - ClickHouse deployment via HyperDX
   - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
   - `openwebui/` - Open WebUI chat for the local LLM, Funnel, Pocket ID sign-in
+  - `searxng/` - SearXNG web search for Open WebUI, in-cluster only
+  - `k8s-mcp/` - read-only Kubernetes MCP tool server for Open WebUI admins, in-cluster only
   - `vaultwarden/` - Vaultwarden (Bitwarden-compatible), tailnet-only
   - `uptime-kuma/` - Uptime Kuma status dashboard, tailnet-only
   - `autokuma/` - AutoKuma, declarative Uptime Kuma monitors from this repo
@@ -64,6 +66,10 @@ Context is capped at 16K tokens with `--gpu-memory-utilization 0.75` and a 4Gi K
 Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, Funnel, public; HTTPS 443 only). Sign-in is Pocket ID only (client "Open WebUI"; Pocket ID groups `chat` and `homelab-admins` may sign in, and `homelab-admins` are Open WebUI admins): the password form and sign-up are off, and API keys are disabled. The vLLM ingress stays tailnet-only. The Pocket ID callback remains `https://chat.tail1bf2c0.ts.net/oauth/oidc/callback`.
 `ENABLE_OAUTH_TOKEN_EXCHANGE` is on for Conduit browser sign-in via token exchange. `OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS` is intentionally unset: Pocket ID (v2.19.3, issue #1808) only lets a client introspect its own tokens and answers cross-client introspection with `{"active":false}`, so Open WebUI cannot verify the issuing client. Exchange still needs a live Pocket ID token and an existing Open WebUI user (role groups `homelab-admins`/`chat`). Accepted risk approved by Calum 1 Dec 2026.
 Secrets `openwebui/openwebui-oidc` (client-id, client-secret, webui-secret-key) and `openwebui/openwebui-llm` (api-key, a copy of `llm-api-key`) are created out-of-band, never in Git.
+
+Web search: Open WebUI uses SearXNG (`apps/searxng`, `http://searxng.searxng.svc.cluster.local:8080`, no Ingress or Funnel, only the Open WebUI pod can reach it). Results go into the prompt as snippets (no page loading, no embedding model). `OFFLINE_MODE` does not block it. SearXNG's `secret_key` is generated at every container start and never stored; see the header of `apps/searxng/searxng.yaml`.
+
+Kubernetes tool: `apps/k8s-mcp` runs containers/kubernetes-mcp-server read-only with its own ServiceAccount (get/list/watch on a fixed list of kinds; no Secrets or ConfigMaps; pod logs only in allow-listed namespaces) and is declared as an Open WebUI tool server in `TOOL_SERVER_CONNECTIONS`. The connection has no `access_grants`, which makes it admin-only; the friends in group `chat` can neither list nor call it. Never add grants to it. After any change to the connection, run `kubectl -n openwebui exec -i deploy/openwebui -- python3 - < apps/openwebui/verify-tools-access.py`; it must print `RESULT: non-admins cannot list or open the Kubernetes tool`.
 Settings come from the manifest env on every start (`ENABLE_PERSISTENT_CONFIG=false`). A nightly CronJob snapshots `webui.db` into `backups/` on the same volume (newest 14).
 
 ## Vaultwarden

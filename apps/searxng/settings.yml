@@ -1,0 +1,15 @@
+# SearXNG settings, mounted at /etc/searxng/settings.yml. Defaults come from the image.
+# server.secret_key is deliberately absent: the container sets SEARXNG_SECRET at start (see searxng.yaml).
+use_default_settings: true
+general:
+  instance_name: lab-search
+  debug: false
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json

@@ -10,6 +10,8 @@ resources:
   - pocket-id.yaml
   - llm.yaml
   - openwebui.yaml
+  - searxng.yaml
+  - k8s-mcp.yaml
   - health.yaml
   - vaultwarden.yaml
   - uptime-kuma.yaml
