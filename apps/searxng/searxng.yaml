@@ -1,0 +1,143 @@
+# SearXNG: private web-search backend for Open WebUI (apps/openwebui). In-cluster only:
+# no Ingress, no Funnel, and a NetworkPolicy that lets only the Open WebUI pod reach it.
+# Image: official searxng/searxng, multi-arch (amd64, arm64), pinned by index digest (tag 2026.11.30-ac80ddb03).
+# Settings: the JSON output format is on (Open WebUI asks for format=json); the limiter is off
+#   (it needs Valkey and only helps public instances, and it would reject API calls without browser headers).
+# server.secret_key is NOT in Git. settings.yml leaves it unset, so SearXNG refuses to start (default
+#   "ultrasecretkey") unless the SEARXNG_SECRET env var is set. The container command sets that env var
+#   to a fresh random value on every start, in memory only: no Secret, no file, nothing to leak or rotate.
+#   It only signs browser-facing things (CSRF, image-proxy links), which this API-only instance never uses.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: searxng
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: searxng
+  namespace: searxng
+  labels:
+    app: searxng
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: searxng
+  template:
+    metadata:
+      labels:
+        app: searxng
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 977 # the image's searxng user
+        runAsGroup: 977
+        fsGroup: 977
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: searxng
+          image: docker.io/searxng/searxng:2026.11.30-ac80ddb03@sha256:7d1e975e820c560e7779ed6b6e60d813027211b43114f2cc2b41ce4b065f5f23
+          imagePullPolicy: IfNotPresent
+          # Fresh random secret_key per start, kept in the process environment only (see header).
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              export SEARXNG_SECRET="$(cat /proc/sys/kernel/random/uuid)$(cat /proc/sys/kernel/random/uuid)"
+              exec /usr/local/searxng/entrypoint.sh
+          env:
+            - name: GRANIAN_HOST
+              value: 0.0.0.0 # the image default "::" fails on a pod without IPv6
+            - name: GRANIAN_PORT
+              value: "8080"
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/searxng
+              readOnly: true
+            - name: cache
+              mountPath: /var/cache/searxng
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: settings
+          configMap:
+            name: searxng-settings
+        - name: cache
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+# http://searxng.searxng.svc.cluster.local:8080 (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: searxng
+  namespace: searxng
+spec:
+  selector:
+    app: searxng
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the Open WebUI pod may call SearXNG.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: searxng-from-openwebui
+  namespace: searxng
+spec:
+  podSelector:
+    matchLabels:
+      app: searxng
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8080

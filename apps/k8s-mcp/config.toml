@@ -1,0 +1,28 @@
+# containers/kubernetes-mcp-server, Streamable HTTP on :8080 (/mcp). Mounted at /etc/kubernetes-mcp-server/config.toml.
+# These switches only trim the tool list. The real limit is the ServiceAccount's RBAC (k8s-mcp.yaml):
+# read-only verbs, no Secrets, no ConfigMaps, pod logs only in allow-listed namespaces.
+port = "8080"
+stateless = true
+
+# Register only tools annotated readOnlyHint=true; nothing can create, change, delete or exec.
+read_only = true
+disable_destructive = true
+
+# core = pods, events, namespaces, generic resources_get/list. No config toolset (kubeconfig view), no helm.
+toolsets = ["core"]
+# nodes_log and nodes_stats_summary need nodes/proxy, which is never granted. projects_list is OpenShift only.
+disabled_tools = ["nodes_log", "nodes_stats_summary", "projects_list"]
+
+# Always act as this pod's ServiceAccount; never forward a caller's Authorization header to the API server.
+cluster_auth_mode = "kubeconfig"
+
+# Belt and braces on top of RBAC: reject these kinds in the server too.
+[[denied_resources]]
+group = ""
+version = "v1"
+kind = "Secret"
+
+[[denied_resources]]
+group = ""
+version = "v1"
+kind = "ConfigMap"

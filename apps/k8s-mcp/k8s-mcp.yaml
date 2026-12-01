@@ -1,0 +1,364 @@
+# Read-only Kubernetes tool for Open WebUI (admins only; see apps/openwebui/openwebui.yaml TOOL_SERVER_CONNECTIONS).
+# Server: containers/kubernetes-mcp-server v0.1.3, multi-arch, pinned by index digest. Runs in its own namespace,
+# ClusterIP only (no Ingress, no Funnel), and only the Open WebUI pod may connect (NetworkPolicy).
+# Access control, from the outside in:
+#   1. Open WebUI: the connection has no access_grants, which means admin-only (see apps/openwebui).
+#   2. NetworkPolicy: only pods labelled app=openwebui in namespace openwebui can reach port 8080.
+#   3. Server flags (config.toml): read-only tools only, no kubeconfig tool, Secret and ConfigMap denied.
+#   4. RBAC below (what Kubernetes itself enforces for this pod's ServiceAccount):
+#      - get/list/watch only, on a fixed list of kinds. No Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds,
+#        no pods/exec, pods/attach, pods/portforward, nodes/proxy or pods/proxy, no wildcards.
+#      - pods/log only in the namespaces bound at the bottom. Namespaces auth, vaultwarden, health and openwebui
+#        are left out on purpose (identity, vault, health-record and chat logs). A new namespace is denied by default.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: k8s-mcp
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-mcp
+  namespace: k8s-mcp
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-mcp-readonly
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, services, endpoints, events, persistentvolumeclaims, persistentvolumes]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingressclasses, networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods, nodes]
+    verbs: [get, list]
+  # Flux status (Ready, revision, last error).
+  - apiGroups: [kustomize.toolkit.fluxcd.io]
+    resources: [kustomizations]
+    verbs: [get, list, watch]
+  - apiGroups: [helm.toolkit.fluxcd.io]
+    resources: [helmreleases]
+    verbs: [get, list, watch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    resources: [gitrepositories, helmrepositories, helmcharts, ocirepositories]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-mcp-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-readonly
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+# pods/log is granted per namespace (RoleBindings below), never cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-mcp-pod-logs
+rules:
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-mcp
+  namespace: k8s-mcp
+  labels:
+    app: k8s-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: k8s-mcp
+  template:
+    metadata:
+      labels:
+        app: k8s-mcp
+    spec:
+      serviceAccountName: k8s-mcp
+      automountServiceAccountToken: true # the in-cluster API credential is this pod's whole purpose
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: k8s-mcp
+          image: quay.io/containers/kubernetes_mcp_server:v0.1.3@sha256:6347155616c49c78512114500688b50d275ddde7597b6a38cefe6f40a8c42c16
+          imagePullPolicy: IfNotPresent
+          args: ["--config", "/etc/kubernetes-mcp-server/config.toml"]
+          env:
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kubernetes-mcp-server
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 20
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: k8s-mcp-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://k8s-mcp.k8s-mcp.svc.cluster.local:8080/mcp (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8s-mcp
+  namespace: k8s-mcp
+spec:
+  selector:
+    app: k8s-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the Open WebUI pod may call the tool server. Everything else in the cluster is refused.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8s-mcp-from-openwebui
+  namespace: k8s-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: k8s-mcp
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8080
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: llm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: uptime
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: backrest
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: tailscale
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: dev
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: kafka-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: redis-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: searxng
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp-pod-logs
+  namespace: k8s-mcp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp
+    namespace: k8s-mcp
