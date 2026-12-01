@@ -175,6 +175,10 @@ spec:
             # Cap for the fetch_url tool (characters). Private and link-local addresses stay blocked (ENABLE_LOCAL_WEB_FETCH off).
             - name: WEB_FETCH_MAX_CONTENT_LENGTH
               value: "8000"
+            # Backstop for every tool result (characters; longer ones are cut with a note). 12000 chars is about 4-5k tokens,
+            # so one round of a few tool calls cannot flood vLLM's 32768-token window. The k8s tool also caps itself (apps/k8s-mcp).
+            - name: TOOL_OUTPUT_MAX_CHARS
+              value: "12000"
             # Auto-summarise long chats before they hit vLLM's window, now 32768 (from PR #41).
             # 20000 is ~61%, leaving room for the reply, tool results and the summary call.
             # Upstream default threshold is 80000, which would never fire here.
