@@ -134,6 +134,13 @@ spec:
             # API keys off. Conduit uses a session JWT, not sk- keys; none are in use.
             - name: ENABLE_API_KEY
               value: "false"
+            # Conduit browser sign-in. Both must land together: token exchange
+            # with an empty trusted list accepts any Pocket ID token.
+            # Env names from Open WebUI v0.13.5 backend/open_webui/env.py.
+            - name: ENABLE_OAUTH_TOKEN_EXCHANGE
+              value: "true"
+            - name: OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS
+              value: "b6eabecb-08ff-47c3-97fe-52b41cfb155d"
             # Power and memory: no local embedding, speech, image or web-search models; nothing phones home.
             - name: OFFLINE_MODE
               value: "true"
