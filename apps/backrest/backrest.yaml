@@ -1,0 +1,281 @@
+# Backrest (restic web UI) at https://backups.tail1bf2c0.ts.net
+# Image: official ghcr.io/garethgeorge/backrest v1.14.1, multi-arch, pinned by digest.
+# Tailnet only: do not add tailscale.com/funnel or tag:k8s-funnel.
+#
+# Browse and restore only. Nightly backup, forget and prune stay with lab-backup on thor.
+# Both restic repos are pre-seeded with prune/check/forget schedules disabled and
+# autoInitialize false. Restores go to /restore on this app's own volume; live app
+# paths are not mounted, so the UI cannot write over them.
+#
+# Auth: Backrest has no OIDC yet (upstream issue 1123), and this cluster has no
+# oauth2-proxy / forward-auth pattern, so the first visit is Backrest's own setup
+# dialog. Calum creates the user there; never put a password in Git. Settings
+# auto-opens because the seed omits the auth block (auth must be enabled and a
+# user added before the dialog can be saved, unless authentication is explicitly
+# disabled — do not disable it).
+#
+# Secret backrest/backrest is created out-of-band on thor (Ansible role backup,
+# script /usr/local/sbin/lab-backrest-apply), never in Git. Keys:
+#   restic-password, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+#   id_ed25519 (sftp key for the restic user on slate), ssh_config, known_hosts.
+# restic keys cannot be made read-only (locks, and forget/prune would still be
+# possible with the password); the seed simply does not schedule those jobs.
+# A separate sftp key from lab-backup's means Backrest can be revoked without
+# breaking nightly backups.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: backrest
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backrest-data
+  namespace: backrest
+  annotations:
+    lab.mulac/accepted: local-path RWO on thor for config, cache and restore scratch
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backrest-seed
+  namespace: backrest
+data:
+  entrypoint.sh: |
+    #!/bin/sh
+    # Copy the sftp key to a 0600 file OpenSSH will accept, and seed config.json once.
+    set -eu
+    install -d -m 700 /tmp/ssh
+    cp /secrets/id_ed25519 /tmp/ssh/id_ed25519
+    chmod 600 /tmp/ssh/id_ed25519
+    install -d -m 755 /data /config /cache /restore
+    if [ ! -s /config/config.json ]; then
+      cp /seed/config.json /config/config.json
+      chmod 600 /config/config.json
+    fi
+    exec /backrest
+  config.json: |
+    {
+      "modno": 0,
+      "version": 6,
+      "instance": "lab",
+      "repos": [
+        {
+          "id": "slate",
+          "uri": "sftp:slate-backup:/srv/restic/lab",
+          "guid": "7fb73b09b1577ecc6de0ddff2ab00f33df65f03525dcf6c943e4f640b3d812bf",
+          "env": [
+            "RESTIC_PASSWORD_FILE=/secrets/restic-password"
+          ],
+          "flags": [
+            "-o sftp.command=ssh -F /secrets/ssh_config slate-backup -s sftp",
+            "-o sftp.args=-oBatchMode=yes"
+          ],
+          "prunePolicy": { "schedule": { "disabled": true } },
+          "checkPolicy": { "schedule": { "disabled": true } },
+          "forgetPolicy": { "schedule": { "disabled": true } },
+          "autoUnlock": false,
+          "autoInitialize": false
+        },
+        {
+          "id": "r2",
+          "uri": "s3:https://64d052280a222836a895a81dcb5eb7d6.eu.r2.cloudflarestorage.com/wallbridge-lab-backup",
+          "guid": "d1764a3220c7dee678a28535944e7448b19e78e9304b4416faa9588bd51424df",
+          "env": [
+            "RESTIC_PASSWORD_FILE=/secrets/restic-password",
+            "AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}",
+            "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}",
+            "AWS_DEFAULT_REGION=auto"
+          ],
+          "prunePolicy": { "schedule": { "disabled": true } },
+          "checkPolicy": { "schedule": { "disabled": true } },
+          "forgetPolicy": { "schedule": { "disabled": true } },
+          "autoUnlock": false,
+          "autoInitialize": false
+        }
+      ],
+      "plans": []
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backrest
+  namespace: backrest
+  labels:
+    app: backrest
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path volume lives there
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: backrest
+  template:
+    metadata:
+      labels:
+        app: backrest
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: backrest
+          image: ghcr.io/garethgeorge/backrest:v1.14.1@sha256:b852979754281026230cc69fb11428e6d57c9a97784ab4a444ffc7934c53a215
+          imagePullPolicy: IfNotPresent
+          # Replace the image ENTRYPOINT so the seed script can chmod the sftp key and exec /backrest.
+          command: ["/sbin/tini", "--", "/docker-entrypoint", "/bin/sh", "/seed/entrypoint.sh"]
+          ports:
+            - name: http
+              containerPort: 9898
+          env:
+            - name: BACKREST_PORT
+              value: "0.0.0.0:9898"
+            - name: BACKREST_CONFIG
+              value: /config/config.json
+            - name: BACKREST_DATA
+              value: /data
+            - name: XDG_CACHE_HOME
+              value: /cache
+            - name: TMPDIR
+              value: /tmp
+            - name: TZ
+              value: Europe/London
+            - name: BACKREST_RESTIC_COMMAND
+              value: /bin/restic
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: backrest, key: AWS_ACCESS_KEY_ID }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: backrest, key: AWS_SECRET_ACCESS_KEY }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: data
+            - name: data
+              mountPath: /config
+              subPath: config
+            - name: data
+              mountPath: /cache
+              subPath: cache
+            - name: data
+              mountPath: /restore
+              subPath: restore
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: backrest-data
+        - name: tmp
+          emptyDir: {}
+        - name: secrets
+          secret:
+            secretName: backrest
+            defaultMode: 0440
+        - name: seed
+          configMap:
+            name: backrest-seed
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backrest
+  namespace: backrest
+spec:
+  selector:
+    app: backrest
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach Backrest in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backrest-ingress
+  namespace: backrest
+spec:
+  podSelector:
+    matchLabels:
+      app: backrest
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 9898
+---
+# https://backups.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: backrest
+  namespace: backrest
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: backrest
+      port:
+        name: http
+  tls:
+    - hosts:
+        - backups
