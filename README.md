@@ -44,11 +44,9 @@ telepresence connect
 ## Pocket ID (family sign-in)
 
 Pocket ID (passkey-only OIDC) runs in namespace `auth` on thor at `https://id.tail1bf2c0.ts.net`.
-`auth-test` is a small test: whoami behind oauth2-proxy at `https://whoami-test.tail1bf2c0.ts.net`.
-Both ingresses use the tailnet tag `tag:k8s-funnel`, which must be in the tailnet policy.
+The ingress uses the tailnet tag `tag:k8s-funnel`, which must be in the tailnet policy.
 Secrets are created out-of-band, never in Git (see the header of each manifest).
 The Pocket ID ingress was tailnet-only until the first admin passkey existed; it is now on Funnel.
-The whoami-test OIDC client secret expires after 30 days by default: rotate it in Pocket ID and update Secret `auth-test/oauth2-proxy`.
 
 ## Local LLM (Qwen3.8-Flash-Next)
 

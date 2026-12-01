@@ -8,7 +8,6 @@ resources:
   - tailscale-operator.yaml
   - telepresence.yaml
   - pocket-id.yaml
-  - auth-test.yaml
   - llm.yaml
   - openwebui.yaml
   - health.yaml
