@@ -16,6 +16,13 @@ disabled_tools = ["nodes_log", "nodes_stats_summary", "projects_list"]
 # Always act as this pod's ServiceAccount; never forward a caller's Authorization header to the API server.
 cluster_auth_mode = "kubeconfig"
 
+# Keep one tool result small enough for the 32768-token window. The tool schemas alone cost ~3.6k tokens per
+# request, and Open WebUI's compaction counts text at 4 chars per token while this YAML and these tables run at ~2.5.
+# max_result_bytes counts the content plus its structured copy (about 2x the visible text), so 26000 is about
+# 12k characters (~4.7k tokens). A larger result is refused with an error, which makes the model filter and retry.
+# Measured 1 Dec 2026: unfiltered events_list was ~30k tokens and pods_list ~8.7k.
+max_result_bytes = 26000
+
 # Belt and braces on top of RBAC: reject these kinds in the server too.
 [[denied_resources]]
 group = ""
@@ -26,3 +33,16 @@ kind = "Secret"
 group = ""
 version = "v1"
 kind = "ConfigMap"
+
+# Descriptions steer the model to small answers. They replace the built-in description (parameters keep theirs).
+[tool_overrides.events_list]
+description = "List cluster events. For health checks pass fieldSelector 'type=Warning'. Unfiltered output is huge and is refused above the size cap."
+
+[tool_overrides.pods_list]
+description = "List pods in all namespaces as a table (large). For a health check pass fieldSelector 'status.phase!=Running,status.phase!=Succeeded' to list only unhealthy pods. Otherwise use pods_list_in_namespace."
+
+[tool_overrides.resources_list]
+description = "List resources of one kind. Pass limit 15 and a namespace or labelSelector. Unbounded lists of Pods, Services or Deployments are refused above the size cap."
+
+[tool_overrides.pods_get]
+description = "Get one pod's full YAML (about 2,500 tokens). Use only for a pod already known to be unhealthy, at most 2 per turn. For status prefer pods_list, pods_top and events_list."
