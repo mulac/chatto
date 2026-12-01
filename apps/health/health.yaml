@@ -242,9 +242,8 @@ spec:
       app: health-log-backup
   policyTypes: ["Ingress"]
 ---
-# https://health.tail1bf2c0.ts.net. Stage A: tailnet-only (no funnel annotation) while testing.
-# tag:k8s-funnel is set now because tags are fixed at the proxy's first join; Stage B (cutover, approved
-# separately) only adds tailscale.com/funnel: "true".
+# https://health.tail1bf2c0.ts.net (Funnel, public; HTTPS 443 only). Every API route except health/login/
+# sign-on needs a session; sign-in is Pocket ID (group family) or password. tag:k8s-funnel is fixed at first join.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -252,6 +251,7 @@ metadata:
   namespace: health
   annotations:
     tailscale.com/tags: tag:k8s-funnel
+    tailscale.com/funnel: "true"
 spec:
   ingressClassName: tailscale
   defaultBackend:
