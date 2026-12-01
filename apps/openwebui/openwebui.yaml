@@ -175,14 +175,15 @@ spec:
             # Cap for the fetch_url tool (characters). Private and link-local addresses stay blocked (ENABLE_LOCAL_WEB_FETCH off).
             - name: WEB_FETCH_MAX_CONTENT_LENGTH
               value: "8000"
-            # Auto-summarise long chats before they hit vLLM's 16384-token window.
+            # Auto-summarise long chats before they hit vLLM's window, now 32768 (from PR #41).
+            # 20000 is ~61%, leaving room for the reply, tool results and the summary call.
             # Upstream default threshold is 80000, which would never fire here.
             - name: ENABLE_CONTEXT_COMPACTION
               value: "true"
             - name: CONTEXT_COMPACTION_TOKEN_THRESHOLD
-              value: "10000"
+              value: "20000"
             - name: CONTEXT_COMPACTION_TOKEN_CAP
-              value: "10000"
+              value: "20000"
             - name: CONTEXT_COMPACTION_RETENTION_PERCENTAGE
               value: "40"
             # Read-only Kubernetes tool (apps/k8s-mcp, containers/kubernetes-mcp-server, in-cluster only).
