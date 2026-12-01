@@ -100,6 +100,8 @@ spec:
             # and not in ghcr.io/nvidia-ai-iot/vllm:latest-jetson-thor (still v0.19.0).
             - --engram-config
             - '{"disk_offload": true}'
+            - --speculative-config
+            - '{"method":"mtp","num_speculative_tokens":3}'
             - --reasoning-parser
             - qwen3
             - --trust-remote-code
