@@ -1,6 +1,13 @@
 # Vaultwarden (Bitwarden-compatible server) at https://vault.tail1bf2c0.ts.net
 # Image: official vaultwarden/server 1.37.5, multi-arch, pinned by digest.
 # Tailnet only: do not add tailscale.com/funnel or tag:k8s-funnel.
+# Sign-in: Pocket ID OIDC client "Vaultwarden" (id 6fe39da9-ffbe-4d16-b946-742696e57cb4;
+#   confidential, PKCE S256), restricted in Pocket ID to the group `family`.
+#   Callback: https://vault.tail1bf2c0.ts.net/identity/connect/oidc-signin.
+#   Email/password login stays available (SSO_ONLY=false) as a fallback.
+#   A Vaultwarden master password is still required after SSO; it is not the SSO password.
+#   Existing accounts link on first SSO login if the email matches (SSO_SIGNUPS_MATCH_EMAIL).
+# Secret vaultwarden-oidc is created out-of-band, never in Git (keys client-id, client-secret).
 # SIGNUPS_ALLOWED is true so Calum can create the first account. Flip it to false
 # in a follow-up PR once he confirms the account exists. No ADMIN_TOKEN (the
 # /admin panel stays disabled). No SMTP. Never put passwords or tokens in Git.
@@ -77,6 +84,25 @@ spec:
               value: Europe/London
             - name: IP_HEADER
               value: X-Forwarded-For
+            # Pocket ID SSO. SSO_CLIENT_ID / SSO_CLIENT_SECRET come from Secret vaultwarden-oidc.
+            - name: SSO_ENABLED
+              value: "true"
+            - name: SSO_ONLY
+              value: "false" # keep email/password as a fallback
+            - name: SSO_AUTHORITY
+              value: https://id.tail1bf2c0.ts.net # must match the issuer exactly (no trailing slash)
+            - name: SSO_SCOPES
+              value: email profile groups offline_access
+            - name: SSO_PKCE
+              value: "true"
+            - name: SSO_SIGNUPS_MATCH_EMAIL
+              value: "true"
+            - name: SSO_CLIENT_ID
+              valueFrom:
+                secretKeyRef: { name: vaultwarden-oidc, key: client-id }
+            - name: SSO_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: vaultwarden-oidc, key: client-secret }
           volumeMounts:
             - name: data
               mountPath: /data

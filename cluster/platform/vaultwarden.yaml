@@ -11,6 +11,7 @@ spec:
   timeout: 10m
   dependsOn:
     - name: tailscale-operator
+    - name: pocket-id
   sourceRef:
     kind: GitRepository
     name: flux-system
