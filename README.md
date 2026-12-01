@@ -17,6 +17,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `autokuma/` - AutoKuma, declarative Uptime Kuma monitors from this repo
   - `coredns-custom/` - CoreDNS stub so pods can resolve MagicDNS (`*.ts.net`)
   - `backrest/` - Backrest (restic web UI), tailnet-only
+  - `flux-web/` - Flux Operator Web UI, Funnel, Pocket ID sign-in, read-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
   - `platform/` - Core platform components shared across environments
@@ -54,6 +55,13 @@ Pocket ID (passkey-only OIDC) runs in namespace `auth` on thor at `https://id.ta
 The ingress uses the tailnet tag `tag:k8s-funnel`, which must be in the tailnet policy.
 Secrets are created out-of-band, never in Git (see the header of each manifest).
 The Pocket ID ingress was tailnet-only until the first admin passkey existed; it is now on Funnel.
+
+## Flux Web UI
+
+The Flux Operator Web UI runs in namespace `flux-system` at `https://flux.tail1bf2c0.ts.net` (Funnel, public; HTTPS 443 only).
+Sign-in is Pocket ID only (client "Flux", group `homelab-admins`). The view is read-only: no Secrets, ConfigMaps, or reconcile/suspend/restart.
+The Pocket ID callback remains `https://flux.tail1bf2c0.ts.net/oauth2/callback`.
+Secret `flux-system/flux-web-client` (client-id, client-secret) is created out-of-band, never in Git.
 
 ## Local LLM (Qwen3.8-Flash-Next)
 
