@@ -12,4 +12,5 @@ resources:
   - openwebui.yaml
   - health.yaml
   - vaultwarden.yaml
+  - uptime-kuma.yaml
   - ../../sources
