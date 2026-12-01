@@ -104,6 +104,12 @@ spec:
             - '{"method":"mtp","num_speculative_tokens":3}'
             - --reasoning-parser
             - qwen3
+            # Tool calling (Open WebUI sends tool_choice "auto"). The model's chat template
+            # emits Qwen3 XML calls (<tool_call><function=...><parameter=...>), which vLLM
+            # v0.34.0 parses with qwen3_coder (alias qwen3_xml); hermes expects JSON and fails.
+            - --enable-auto-tool-choice
+            - --tool-call-parser
+            - qwen3_coder
             - --trust-remote-code
             - --enable-prefix-caching
             - --host
