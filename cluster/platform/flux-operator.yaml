@@ -1,0 +1,37 @@
+# Flux Operator migration (https://fluxoperator.dev/docs/guides/migration/).
+# 1. flux-operator: installs the operator (HelmRelease) and waits until it is ready.
+# 2. flux-instance: only then applies the FluxInstance, which hands the Flux controllers
+#    and the flux-system GitRepository/Kustomization over to the operator.
+# Both have prune: false: a Git mistake must never delete the operator or the FluxInstance
+# (deleting the FluxInstance uninstalls Flux).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: flux-operator
+  namespace: flux-system
+spec:
+  path: ./apps/flux-operator
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: flux-instance
+  namespace: flux-system
+spec:
+  path: ./apps/flux-instance
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 10m
+  dependsOn:
+    - name: flux-operator
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

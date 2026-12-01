@@ -1,0 +1,70 @@
+# Flux Operator (ControlPlane), installed by Flux itself from the official OCI Helm chart.
+# It takes over the Flux controllers via the FluxInstance in apps/flux-instance.
+# Guide: https://fluxoperator.dev/docs/guides/migration/
+#
+# - Chart pinned by tag AND digest (digest wins); bump both together.
+# - The built-in web UI is OFF here: this pod runs as cluster-admin, so the UI will run
+#   as a separate least-privilege deployment (web.serverOnly) in a later change.
+# - The chart keeps its CRDs on uninstall (helm.sh/resource-policy: keep), so removing
+#   this HelmRelease does not delete the FluxInstance. The Flux Kustomization that applies
+#   this file has prune: false anyway.
+# - Prefers slate (amd64 worker) so thor's power draw stays low; falls back to thor.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: flux-operator
+  namespace: flux-system
+spec:
+  interval: 1h
+  url: oci://ghcr.io/controlplaneio-fluxcd/charts/flux-operator
+  layerSelector:
+    mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+    operation: copy
+  ref:
+    tag: "0.64.0"
+    digest: "sha256:bfa2e5544943ae2430874f6cb3a25609c83e950207d34987b81b867a31503ca3"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: flux-operator
+  namespace: flux-system
+spec:
+  interval: 30m
+  releaseName: flux-operator
+  chartRef:
+    kind: OCIRepository
+    name: flux-operator
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    installCRDs: true
+    web:
+      enabled: false
+    priorityClassName: system-cluster-critical
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 1000m
+        memory: 512Mi
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/os
+                  operator: In
+                  values: ["linux"]
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: In
+                  values: ["slate"]
