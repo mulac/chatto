@@ -1,0 +1,104 @@
+# In-cluster scrapes only. No NetworkPolicy, and no vLLM, k8s-mcp, or backrest.
+# Flux controller metrics are on the pod port http-prom (8080). The Services
+# only publish the artifact/HTTP port, so this is a pod scrape.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: flux-controllers
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - flux-system
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - source-controller
+          - kustomize-controller
+          - helm-controller
+          - notification-controller
+  podMetricsEndpoints:
+    - port: http-prom
+      path: /metrics
+      interval: 30s
+---
+# flux-operator Service port http targets container http-metrics (8080).
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: flux-operator
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - flux-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flux-operator
+      app.kubernetes.io/instance: flux-operator
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+---
+# k3s Traefik. Service kube-system/traefik only publishes web and websecure.
+# Metrics are the named container port metrics (:9100) on the pod.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: traefik
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - kube-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+---
+# redis-operator v0.24 metrics Service redis-standalone-metrics in dev, port redis-exporter.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: redis-dev
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - dev
+  selector:
+    matchLabels:
+      app: redis-standalone
+      app.kubernetes.io/component: metrics
+      redis_setup_type: standalone
+      role: standalone
+  endpoints:
+    - port: redis-exporter
+      interval: 30s
+---
+# HyperDX release hyperdx (chart hdx-oss-v2) in dev. The collector pod has no
+# named metrics port; 8888 is the collector's Prometheus telemetry port.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: hyperdx-otel-collector
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - dev
+  selector:
+    matchLabels:
+      app: otel-collector
+      app.kubernetes.io/name: hdx-oss-v2
+      app.kubernetes.io/instance: hyperdx
+  podMetricsEndpoints:
+    - targetPort: 8888
+      path: /metrics
+      interval: 30s

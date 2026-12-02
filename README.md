@@ -17,6 +17,7 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `autokuma/` - AutoKuma, declarative Uptime Kuma monitors from this repo
   - `coredns-custom/` - CoreDNS stub so pods can resolve MagicDNS (`*.ts.net`)
   - `backrest/` - Backrest (restic web UI), tailnet-only
+  - `monitoring/` - VictoriaMetrics and node-exporter on slate, in-cluster only
   - `flux-web/` - Flux Operator Web UI, Funnel, Pocket ID sign-in, read-only
 - `cluster/` - The definition of the chatto cluster
   - `environments/` - Namespace managed environments (dev, prod)
@@ -107,6 +108,13 @@ It is a web UI for the existing restic repos on slate and R2. It does not schedu
 The first visit opens Backrest's own setup dialog (Backrest has no OIDC yet, and this cluster has no oauth2-proxy). Create a user there and leave authentication enabled. Do not put a password in this repo.
 Restores must go to `/restore` on Backrest's own volume. Live app paths are not mounted.
 Secret `backrest/backrest` is created out-of-band, never in Git.
+
+## Monitoring
+
+VictoriaMetrics (`victoria-metrics-k8s-stack` 0.99.1) runs in namespace `monitoring` on slate.
+Grafana is not installed. VMAuth is off. VMSingle must not be exposed: its admin API is unauthenticated, so there is no Ingress and no Funnel in front of it.
+node-exporter runs on every node and is reachable only through kube-rbac-proxy (HTTPS, in-cluster bearer token).
+powerlog on the nodes writes the textfile collector directory `/var/lib/node_exporter/textfile`, which node-exporter reads read-only.
 
 ## Deployment Model
 

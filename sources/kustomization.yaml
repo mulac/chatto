@@ -7,3 +7,4 @@ resources:
   - arq.yaml
   - redis.yaml
   - tailscale.yaml
+  - victoriametrics.yaml
