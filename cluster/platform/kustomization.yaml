@@ -9,6 +9,7 @@ resources:
   - telepresence.yaml
   - pocket-id.yaml
   - llm.yaml
+  - family-agent.yaml
   - openwebui.yaml
   - searxng.yaml
   - k8s-mcp.yaml

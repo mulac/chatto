@@ -1,0 +1,306 @@
+# Family assistant pilot. One OpenClaw gateway on slate. WhatsApp is not paired:
+# no phone number is configured, plugins.allow is empty, and the channel block
+# is omitted so the process does not open a WhatsApp session. The pod label
+# lab.mulac/whatsapp=unpaired and PILOT_STATE.txt on the PVC say the same thing.
+#
+# Image: ghcr.io/openclaw/openclaw tag 2026.12.1-slim-amd64.
+#   multi-arch index (2026.12.1-slim): sha256:0085050fc72d6c4388e1369d189e849a2bce66390134cdd7ddf5568ddda27541
+#   linux/amd64 manifest pinned below: sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
+# The official image does not contain the WhatsApp plugin. Compatible pin, not
+# installed in this phase (plugins.allow is empty, so a later install still
+# does not load until Git says so):
+#   npm @openclaw/whatsapp@2026.12.1
+#   peer openclaw >=2026.12.1, pluginApi >=2026.12.1, no os/cpu restriction
+#   integrity sha512-3Tr2F4kNWS5jGtT4bWc9Mku1B//LeqgaMKBAtlOKx4cPXBEuByBCCQLD409mezz/De32lwaFg39Rm4tEA7OdKA==
+#
+# Secrets are created out-of-band, never in Git:
+#   family-agent/openclaw-gateway key token
+#     gateway auth token. Not a model credential.
+#   family-agent/family-agent-proxy-key key api-key
+#     this bot's proxy credential. Must differ from llm/llm-api-key.
+#     The same value is created in llm/family-agent-proxy-key for the proxy.
+# No cloud model keys are mounted. OPENCLAW_CONFIG_READONLY is not set.
+#
+# The gateway listens on 127.0.0.1 only. There is no Service, Ingress, or Funnel.
+# Probes exec inside the pod because a kubelet httpGet would hit the pod IP,
+# which the loopback listener does not accept. /startupz ignores channel health
+# so an unpaired channel cannot wedge readiness. /healthz is liveness.
+#
+# ConfigMap changes roll the pod because kustomize hashes the ConfigMap name
+# into the pod template. The init container then copies openclaw.json and
+# AGENTS.md onto the PVC every start, replacing the upstream seed-if-missing
+# behaviour. credentials/ and the rest of the workspace are not touched.
+# The 5Gi volume is not in the backup allowlist. Re-pairing is the recovery
+# path if slate is lost.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: family-agent
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: family-agent-state
+  namespace: family-agent
+  annotations:
+    lab.mulac/accepted: local-path RWO on slate for pairing and session state; this PVC is not in the backup allowlist
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: family-agent
+  namespace: family-agent
+  labels:
+    app: family-agent
+  annotations:
+    lab.mulac/accepted: pinned to slate because NetworkPolicy is enforced there and the local-path volume binds to that node
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one pairing directory: never two gateways
+  selector:
+    matchLabels:
+      app: family-agent
+  template:
+    metadata:
+      labels:
+        app: family-agent
+        lab.mulac/whatsapp: unpaired
+      annotations:
+        lab.mulac/whatsapp: unpaired, no phone number configured
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: slate
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # image user "node"
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: sync-config
+          image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/config/sync-config.mjs"]
+          env:
+            - name: HOME
+              value: /tmp-volume
+            - name: TMPDIR
+              value: /tmp-volume
+          volumeMounts:
+            - name: state
+              mountPath: /home/node/.openclaw
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp-volume
+              mountPath: /tmp-volume
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+      containers:
+        - name: gateway
+          image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
+          imagePullPolicy: IfNotPresent
+          # Image entrypoint is tini supervising docker-entrypoint.mjs, which
+          # execs this argv. The image default bind in a container is 0.0.0.0;
+          # openclaw.json sets gateway.bind loopback.
+          command: ["tini", "-s", "--", "node", "/app/docker-entrypoint.mjs"]
+          args: ["node", "/app/openclaw.mjs", "gateway"]
+          ports:
+            - name: gateway
+              containerPort: 18789
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /home/node
+            - name: OPENCLAW_CONFIG_DIR
+              value: /home/node/.openclaw
+            - name: XDG_CONFIG_HOME
+              value: /home/node/.openclaw/.config
+            - name: XDG_CACHE_HOME
+              value: /home/node/.openclaw/.cache
+            - name: PLAYWRIGHT_BROWSERS_PATH
+              value: /home/node/.openclaw/.cache/ms-playwright
+            - name: NODE_ENV
+              value: production
+            - name: OPENCLAW_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openclaw-gateway
+                  key: token
+            - name: FAMILY_PROXY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: family-agent-proxy-key
+                  key: api-key
+          volumeMounts:
+            - name: state
+              mountPath: /home/node/.openclaw
+            - name: tmp-volume
+              mountPath: /tmp
+              subPath: gateway-tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            exec:
+              command:
+                - node
+                - -e
+                - >-
+                  require('http').get('http://127.0.0.1:18789/startupz', r => {
+                  let b = ''; r.on('data', d => b += d); r.on('end', () => {
+                  try { const j = JSON.parse(b);
+                  process.exit(r.statusCode < 400 && j.ok === true && j.status === 'started' ? 0 : 1);
+                  } catch (e) { process.exit(1); } }); }).on('error', () => process.exit(1));
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            exec:
+              command:
+                - node
+                - -e
+                - >-
+                  require('http').get('http://127.0.0.1:18789/startupz', r => {
+                  let b = ''; r.on('data', d => b += d); r.on('end', () => {
+                  try { const j = JSON.parse(b);
+                  process.exit(r.statusCode < 400 && j.ok === true && j.status === 'started' ? 0 : 1);
+                  } catch (e) { process.exit(1); } }); }).on('error', () => process.exit(1));
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - node
+                - -e
+                - >-
+                  require('http').get('http://127.0.0.1:18789/healthz', r => {
+                  let b = ''; r.on('data', d => b += d); r.on('end', () => {
+                  try { const j = JSON.parse(b);
+                  process.exit(r.statusCode < 400 && j.ok === true ? 0 : 1);
+                  } catch (e) { process.exit(1); } }); }).on('error', () => process.exit(1));
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: family-agent-state
+        - name: config
+          configMap:
+            name: openclaw-config
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 256Mi
+---
+# No ingress. The listener is loopback and there is no Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: family-agent-deny-ingress
+  namespace: family-agent
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+# Egress from the gateway pod. DNS is the cluster resolver, not a public
+# resolver. The proxy rule selects the inference-proxy pod (Service
+# inference-proxy.llm port 8080, container port 8080). The 443 rule is
+# internet HTTPS: TCP/443 to IPv4 addresses outside the excluded CIDRs.
+# NetworkPolicy cannot match a DNS name, so this is not a WhatsApp host
+# allowlist. A name that resolves into an excluded range is denied; any other
+# public IPv4 on 443 is allowed. IPv6 is not listed, so it is not allowed.
+# RFC1918 covers LAN addresses and, on this lab's usual k3s addressing, the
+# pod CIDR, the service CIDR, and an API server on a node or ClusterIP in
+# those ranges. 100.64.0.0/10 is Tailscale CGNAT, including MagicDNS
+# 100.100.100.100. 169.254.0.0/16 is link-local. Port 6443 is not allowed by
+# any rule. This policy does not name the API server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: family-agent-egress
+  namespace: family-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: family-agent
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm
+          podSelector:
+            matchLabels:
+              app: inference-proxy
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

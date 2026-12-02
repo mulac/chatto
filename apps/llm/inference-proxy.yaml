@@ -1,0 +1,200 @@
+# In-cluster inference proxy on slate, in namespace llm so it can read the
+# existing vLLM Secret. The bot never receives that Secret. A second
+# credential, created out of band, is what the bot presents:
+#   llm/family-agent-proxy-key key api-key
+#     value the proxy expects. Must differ from llm/llm-api-key.
+#   llm/llm-api-key key api-key
+#     existing vLLM bearer. The proxy sends it upstream and does not log it.
+# The matching bot copy is family-agent/family-agent-proxy-key (apps/family-agent).
+# Nothing here is a Secret value.
+#
+# Image: docker.io/library/python tag 3.13-slim.
+#   multi-arch index pinned below: sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+#   linux/amd64 manifest: sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d
+#
+# The process listens on the pod IP so the Service can reach it. NetworkPolicy
+# is what limits callers. It is not a gateway and it is not on Funnel.
+# GET /healthz is a local probe and does not call vLLM. It is not scraped, so
+# vmagent is not admitted. The only forwarded call is one streaming
+# POST /v1/chat/completions for model qwen3.8-flash-next, max 2048 output
+# tokens, connect 10s, idle 30s, total 180s. Other paths, methods, and models
+# are rejected here and are not opened to vLLM.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-proxy
+  namespace: llm
+  labels:
+    app: inference-proxy
+  annotations:
+    lab.mulac/accepted: pinned to slate because NetworkPolicy egress is enforced there, including toward vLLM on thor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: inference-proxy
+  template:
+    metadata:
+      labels:
+        app: inference-proxy
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: slate
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/config/inference_proxy.py"]
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: CLIENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: family-agent-proxy-key
+                  key: api-key
+            - name: UPSTREAM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-api-key
+                  key: api-key
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: inference-proxy
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://inference-proxy.llm.svc.cluster.local:8080
+# ClusterIP only. Container port and Service port are both 8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-proxy
+  namespace: llm
+spec:
+  selector:
+    app: inference-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the family-agent gateway pod may connect. vmagent is not a client:
+# this process does not export Prometheus metrics.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-proxy-ingress
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: inference-proxy
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: family-agent
+          podSelector:
+            matchLabels:
+              app: family-agent
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# DNS plus the vLLM pod on container port 8000. Service vllm is port 80 and
+# targets that container port. No other cluster destination, no LAN, no
+# tailnet, no public internet, so there is no cloud fallback from this pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-proxy-egress
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: inference-proxy
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vllm
+      ports:
+        - protocol: TCP
+          port: 8000
