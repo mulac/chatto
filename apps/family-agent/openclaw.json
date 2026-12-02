@@ -20,9 +20,7 @@
     "mdns": {
       "mode": "off"
     },
-    "wideArea": {
-      "enabled": false
-    }
+    "wideArea": {}
   },
   "cron": {
     "enabled": false
