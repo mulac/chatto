@@ -209,6 +209,30 @@ spec:
       ports:
         - port: 8080
 ---
+# Metrics are on container port 8080, the same port as the MCP server.
+# Only the vmagent pod is admitted. This does not change k8s-mcp-from-openwebui.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8s-mcp-metrics-from-vmagent
+  namespace: k8s-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: k8s-mcp
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmagent
+      ports:
+        - protocol: TCP
+          port: 8080
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
