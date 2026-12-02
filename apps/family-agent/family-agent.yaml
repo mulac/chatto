@@ -6,9 +6,11 @@
 # Image: ghcr.io/openclaw/openclaw tag 2026.12.1-slim-amd64.
 #   multi-arch index (2026.12.1-slim): sha256:0085050fc72d6c4388e1369d189e849a2bce66390134cdd7ddf5568ddda27541
 #   linux/amd64 manifest pinned below: sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
-# The official image does not contain the WhatsApp plugin. Compatible pin, not
-# installed in this phase (plugins.allow is empty, so a later install still
-# does not load until Git says so):
+# The official image does not contain the WhatsApp plugin. Compatible pin,
+# installed in phase 2 step 2.1 by the install-whatsapp-plugin init container
+# (see install-whatsapp-plugin.sh), still DISABLED in this step: plugins.allow
+# is empty and there is no channels.whatsapp block, so the gateway does not
+# load it and does not open a WhatsApp session:
 #   npm @openclaw/whatsapp@2026.12.1
 #   peer openclaw >=2026.12.1, pluginApi >=2026.12.1, no os/cpu restriction
 #   integrity sha512-3Tr2F4kNWS5jGtT4bWc9Mku1B//LeqgaMKBAtlOKx4cPXBEuByBCCQLD409mezz/De32lwaFg39Rm4tEA7OdKA==
@@ -92,6 +94,51 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        - name: install-whatsapp-plugin
+          image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
+          imagePullPolicy: IfNotPresent
+          # Phase 2 step 2.1: install the pinned WhatsApp plugin onto the PVC
+          # and verify its npm integrity. The plugin stays DISABLED: this
+          # container only installs it, plugins.allow is still empty and
+          # there is no channels.whatsapp block, so the gateway does not
+          # load it. Runs before sync-config, which then records
+          # "plugin: installed" in PILOT_STATE.txt. Idempotent: if the
+          # plugin is already installed it is verified and skipped.
+          # Needs TCP 443 to the npm registry, already allowed by the
+          # family-agent egress NetworkPolicy.
+          command: ["sh", "/config/install-whatsapp-plugin.sh"]
+          env:
+            - name: HOME
+              value: /home/node
+            - name: OPENCLAW_CONFIG_DIR
+              value: /home/node/.openclaw
+            - name: TMPDIR
+              value: /tmp-volume
+          volumeMounts:
+            - name: state
+              mountPath: /home/node/.openclaw
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp-volume
+              mountPath: /tmp-volume
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
         - name: sync-config
           image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
           imagePullPolicy: IfNotPresent
