@@ -9,3 +9,4 @@ configMapGenerator:
       - openclaw.json
       - AGENTS.md
       - sync-config.mjs
+      - install-whatsapp-plugin.sh

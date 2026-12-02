@@ -21,7 +21,7 @@ writeFileSync(
   [
     "whatsapp: unpaired",
     "phone: none",
-    "plugin: not installed",
+    "plugin: installed, whatsapp: unpaired",
     "managed-config: replaced from the Git ConfigMap on every start",
     "",
   ].join("\n"),
