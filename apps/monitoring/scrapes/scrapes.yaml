@@ -65,7 +65,13 @@ spec:
       path: /metrics
       interval: 30s
 ---
-# redis-operator v0.24 metrics Service redis-standalone-metrics in dev, port redis-exporter.
+# Redis in dev (opstree redis-operator v0.24, Redis CR redis-standalone).
+# The operator's own redis-standalone-metrics Service selects app=redis-standalone,
+# but the pod is labelled app=redis, so that Service has no endpoints and cannot
+# be scraped. The operator owns that Service (ownerReference), so its selector is
+# not ours to edit. The main redis-standalone Service already publishes the
+# exporter as port redis-exporter (9121); -additional and -headless carry only
+# redis-client, so the port name below selects exactly one target.
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMServiceScrape
 metadata:
@@ -77,8 +83,7 @@ spec:
       - dev
   selector:
     matchLabels:
-      app: redis-standalone
-      app.kubernetes.io/component: metrics
+      app: redis
       redis_setup_type: standalone
       role: standalone
   endpoints:

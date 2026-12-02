@@ -226,15 +226,29 @@ spec:
               tlsConfig:
                 caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
                 serverName: kubernetes
-              # k3s puts huge histograms on the apiserver. Drop the heavy
-              # families, and the fine le buckets of request duration.
+              # k3s puts huge histograms on the apiserver (~102k raw series).
+              # Drop the heavy families and thin the request-duration histograms.
+              # Kept on purpose:
+              #  - apiserver_request_sli_duration_seconds_bucket, only the le and
+              #    verbs the chart's kube-apiserver SLO/burn-rate rules read
+              #    (le 1, 5, 30, +Inf; verbs LIST GET POST PUT PATCH DELETE).
+              #    Dropping it entirely left 26 SLO recording rules empty.
+              #  - apiserver_request_duration_seconds_bucket at le 0.1, 1, 5, 30,
+              #    +Inf, without WATCH and CONNECT (long-lived, latency is meaningless).
+              # No rule reads the plain histogram; it is for ad hoc latency queries.
               metricRelabelConfigs:
                 - action: drop
                   source_labels: [__name__]
-                  regex: '(etcd_request_duration_seconds_bucket|apiserver_request_sli_duration_seconds_bucket|apiserver_request_body_size_bytes_bucket|apiserver_watch_.*_bucket|apiserver_storage_.*_bucket|apiserver_response_sizes_bucket|apiserver_watch_cache_.*_bucket|scheduler_plugin_execution_duration_seconds_bucket|workqueue_.*_bucket)'
+                  regex: '(etcd_request_duration_seconds_bucket|apiserver_request_body_size_bytes_bucket|apiserver_watch_.*_bucket|apiserver_storage_.*_bucket|apiserver_response_sizes_bucket|apiserver_watch_cache_.*_bucket|scheduler_plugin_execution_duration_seconds_bucket|workqueue_.*_bucket)'
+                - action: drop
+                  source_labels: [__name__, verb]
+                  regex: '(apiserver_request_duration_seconds_bucket;(WATCH|CONNECT)|apiserver_request_sli_duration_seconds_bucket;(APPLY|CONNECT|WATCH))'
                 - action: drop
                   source_labels: [__name__, le]
-                  regex: 'apiserver_request_duration_seconds_bucket;(0\.05|0\.15|0\.2|0\.3|0\.35|0\.4|0\.45|0\.6|0\.7|0\.8|0\.9)'
+                  regex: 'apiserver_request_duration_seconds_bucket;(0\.005|0\.025|0\.05|0\.2|0\.4|0\.6|0\.8|1\.25|1\.5|2|3|4|6|8|10|15|20|45|60)'
+                - action: drop
+                  source_labels: [__name__, le]
+                  regex: 'apiserver_request_sli_duration_seconds_bucket;(0\.05|0\.1|0\.2|0\.4|0\.6|0\.8|1\.25|1\.5|2|3|4|6|8|10|15|20|45|60)'
           jobLabel: component
           namespaceSelector:
             matchNames:

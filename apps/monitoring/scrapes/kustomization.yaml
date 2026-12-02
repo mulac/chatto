@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - scrapes.yaml
   - rules-lab.yaml
+  - vmui.yaml
