@@ -97,8 +97,10 @@ spec:
           image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
           imagePullPolicy: IfNotPresent
           # Installs the pinned WhatsApp plugin onto the PVC. Not loaded:
-          # plugins.allow is empty, no channels.whatsapp block. Runs before
-          # sync-config; verifies the npm integrity and is idempotent.
+          # plugins.allow is empty, no channels.whatsapp block.
+          # Needs a writable root filesystem: OpenClaw requires a safe
+          # temp root (/tmp, sticky) and npm cache under HOME. The
+          # group-writable emptyDir volume fails that check.
           command: ["sh", "/config/install-whatsapp-plugin.sh"]
           env:
             - name: HOME
@@ -106,21 +108,21 @@ spec:
             - name: OPENCLAW_CONFIG_DIR
               value: /home/node/.openclaw
             - name: TMPDIR
-              value: /tmp-volume
+              value: /tmp
+            - name: NPM_CONFIG_CACHE
+              value: /home/node/.npm
           volumeMounts:
             - name: state
               mountPath: /home/node/.openclaw
             - name: config
               mountPath: /config
               readOnly: true
-            - name: tmp-volume
-              mountPath: /tmp-volume
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
+            readOnlyRootFilesystem: false
             capabilities:
               drop: ["ALL"]
             seccompProfile:
