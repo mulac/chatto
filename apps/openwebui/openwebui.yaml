@@ -166,6 +166,13 @@ spec:
               value: http://searxng.searxng.svc.cluster.local:8080/search
             - name: WEB_SEARCH_RESULT_COUNT
               value: "5"
+            # New chats start with the web-search toggle on (the globe). ENABLE_WEB_SEARCH only
+            # exposes the feature; without defaultFeatureIds the toggle stays off until the user
+            # clicks it. The user can still turn it off for that chat. Personal Settings >
+            # Interface > "Web Search in Chat" (Always/Default) is unchanged.
+            # ENABLE_PERSISTENT_CONFIG=false keeps Git as the source of truth.
+            - name: DEFAULT_MODEL_METADATA
+              value: '{"defaultFeatureIds":["web_search"]}'
             # No embedding model here (RAG_EMBEDDING_ENGINE=openai points at vLLM, which has no embeddings), so search
             # results go straight into the prompt. Snippets only (no page loading): the context is capped at 16K tokens.
             - name: BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL
