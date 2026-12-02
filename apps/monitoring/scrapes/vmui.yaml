@@ -1,0 +1,121 @@
+# Read-only VictoriaMetrics UI at https://vmui.tail1bf2c0.ts.net/vmui/ (tailnet only).
+# Do not add tailscale.com/funnel or tag:k8s-funnel. Do not point any Ingress at
+# vmsingle-vm: it serves /api/v1/admin, import, snapshot, force_merge, /-/reload.
+# Only vmauth is exposed, and it forwards a short allowlist of GET-style read paths.
+# Anything not listed gets a 400 from vmauth and never reaches the backend, so
+# /federate, /api/v1/export/native, /api/v1/admin/*, delete_series, import/*, write
+# (insert, put, newrelic, opentelemetry, datadog, influx), snapshot/*, force_merge,
+# /internal/* and /-/reload on the backends are denied by omission.
+# /api/v1/export and /api/v1/export/csv are allowed; vmui's Raw query tab needs them.
+# vmauth's own /metrics /health /flags /debug/pprof /-/reload still listen on :8427.
+# They do not reach VMSingle. internalListenPort is not set yet: it would move /health
+# off the Service port and risk probes. No password: tailnet ACL plus the NetworkPolicy
+# below are the only gate, and the config holds no secret.
+# Needs the VM CRDs, so it lives in the monitoring-scrapes Kustomization.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAuth
+metadata:
+  name: vmui
+  namespace: monitoring
+spec:
+  image:
+    repository: victoriametrics/vmauth
+    tag: v1.157.0
+  replicaCount: 1
+  useStrictSecurity: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  configReloaderResources:
+    requests:
+      cpu: 10m
+      memory: 25Mi
+    limits:
+      memory: 64Mi
+  unauthorizedUserAccessSpec:
+    max_concurrent_requests: 32
+    response_headers:
+      - "X-Content-Type-Options: nosniff"
+      - "X-Frame-Options: DENY"
+      - "Referrer-Policy: no-referrer"
+    url_map:
+      # vmagent: scrape target state (JSON and plain text). VMSingle has no targets.
+      - src_paths:
+          - "(/prometheus)?/api/v1/targets"
+          - "/targets"
+        url_prefix:
+          - http://vmagent-vm.monitoring.svc:8429
+      # vmui static files. File names cannot start with a dot or contain a slash,
+      # so /vmui/assets/../../api/v1/admin style paths cannot match.
+      - src_paths:
+          - "/vmui/?"
+          - "/vmui/(assets|dashboards)/[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+          - "/vmui/(manifest\\.json|config\\.json|custom-dashboards)"
+        url_prefix:
+          - http://vmsingle-vm.monitoring.svc:8428
+      # Prometheus-compatible read API, with and without the /prometheus prefix
+      # that vmui adds to its own requests. /api/v1/rules and /api/v1/alerts are
+      # proxied by VMSingle to vmalert.
+      - src_paths:
+          - "(/prometheus)?/api/v1/(query|query_range|series|labels|query_exemplars|metadata|rules|alerts)"
+          - "(/prometheus)?/api/v1/label/[A-Za-z0-9_:.]+/values"
+          - "(/prometheus)?/api/v1/status/(buildinfo|tsdb|top_queries|active_queries|metric_names_stats)"
+          - "(/prometheus)?/(prettify-query|expand-with-exprs)"
+          - "(/prometheus)?/vmalert/api/v1/(rules|alerts|alert|rule|group|notifiers)"
+          # vmui "Raw query" tab. Same data as query_range; not a bulk dump of every series
+          # unless the query is {__name__=~".+"}. /federate and /api/v1/export/native stay denied.
+          - "(/prometheus)?/api/v1/export"
+          - "(/prometheus)?/api/v1/export/csv"
+        url_prefix:
+          - http://vmsingle-vm.monitoring.svc:8428
+---
+# Only the Tailscale ingress proxies and vmagent (self-scrape of vmauth metrics)
+# may reach vmauth. Selecting the pods makes ingress to them default-deny.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vmauth-vmui-ingress
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vmauth
+      app.kubernetes.io/instance: vmui
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8427
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmagent
+      ports:
+        - port: 8427
+          protocol: TCP
+---
+# https://vmui.tail1bf2c0.ts.net/vmui/ — tailnet only. Do not add tailscale.com/funnel
+# or tag:k8s-funnel. The backend is vmauth-vmui (operator names the Service
+# vmauth-<name>, port http 8427), never vmsingle-vm.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vmui
+  namespace: monitoring
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: vmauth-vmui
+      port:
+        name: http
+  tls:
+    - hosts:
+        - vmui

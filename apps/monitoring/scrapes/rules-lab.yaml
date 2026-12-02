@@ -61,3 +61,34 @@ spec:
           annotations:
             summary: node-exporter failed to read a textfile
             description: node_textfile_scrape_error is set. powerlog's textfile was not parsed.
+    - name: lab.power
+      # thor rail power from node_exporter's hwmon collector instead of the powerlog
+      # textfile. Replaces lab_power_watts{rail=VIN|VDD_GPU|VDD_CPU_SOC_MSS|VIN_SYS_5V0}.
+      # Output labels: instance, rail. hwmon is sampled every scrape; powerlog sampled
+      # once a minute and read about 6-9 percent higher on VIN and VDD_CPU_SOC_MSS.
+      rules:
+        # INA3221 at i2c 2-0040: channel n is in<n> (bus volts) x curr<n> (amps);
+        # the rail name is in<n>_label (node_hwmon_sensor_label). kernel hwmon ABI:
+        # in[1-3] bus voltage, curr[1-3] channel current, in[4-6] shunt, in7 sum.
+        # Verified: curr<n> = in<n+3> / 2 mOhm shunt on all three channels.
+        - record: lab:node_hwmon_power_watts
+          expr: |
+            sum by (instance, rail) (
+              label_replace(
+                  label_replace(node_hwmon_in_volts{chip="i2c_2_2_0040", sensor=~"in[123]"},
+                                "ch", "$1", "sensor", "in(.)")
+                * on (instance, chip, ch)
+                  label_replace(node_hwmon_curr_amps{chip="i2c_2_2_0040", sensor=~"curr[123]"},
+                                "ch", "$1", "sensor", "curr(.)")
+                * on (instance, chip, ch) group_left (label)
+                  label_replace(node_hwmon_sensor_label{chip="i2c_2_2_0040", sensor=~"in[123]"},
+                                "ch", "$1", "sensor", "in(.)"),
+                "rail", "$1", "label", "(.+)")
+            )
+        # INA238 at i2c 2-0044 measures board input power directly (power1_input).
+        - record: lab:node_hwmon_power_watts
+          expr: |
+            sum by (instance, rail) (
+              label_replace(node_hwmon_power_watt{chip="i2c_2_2_0044", sensor="power1"},
+                            "rail", "VIN", "", "")
+            )
