@@ -100,6 +100,8 @@ spec:
       ports:
         - port: 8427
           protocol: TCP
+        - port: 8435
+          protocol: TCP
 ---
 # https://vmui.tail1bf2c0.ts.net/vmui/ — tailnet only. Do not add tailscale.com/funnel
 # or tag:k8s-funnel. The backend is vmauth-vmui (operator names the Service
