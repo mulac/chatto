@@ -8,7 +8,8 @@ GitOps-managed kubernetes cluster for with app kustomizations.
   - `kafka/` - Kafka cluster configuration
   - `kafka-operator/` - Kafka Operator via Strimzi
   - `clickhouse/` - ClickHouse deployment via HyperDX
-  - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only
+  - `llm/` - Qwen3.8-Flash-Next (vLLM) on thor, tailnet-only, plus an in-cluster inference proxy on slate
+  - `family-agent/` - OpenClaw family assistant on slate, in-cluster only, not paired
   - `openwebui/` - Open WebUI chat for the local LLM, Funnel, Pocket ID sign-in
   - `searxng/` - SearXNG web search for Open WebUI, in-cluster only
   - `k8s-mcp/` - read-only Kubernetes MCP tool server for Open WebUI admins, in-cluster only
@@ -70,6 +71,7 @@ vLLM serves `nvidia/Qwen3.8-Flash-Next-NVFP4` in namespace `llm` on thor, pinned
 The OpenAI-compatible API is tailnet-only at `https://llm.tail1bf2c0.ts.net` (no Funnel).
 Authenticate with the bearer token in Secret `llm-api-key` (created out-of-band, never in Git).
 The host power mode stays at nvpmodel 120W; this app does not change it.
+An inference proxy (`apps/llm/inference-proxy.yaml`) runs on slate in the same namespace. It is the only in-cluster path added for the family assistant: one streaming `POST /v1/chat/completions` for `qwen3.8-flash-next`, one request at a time. Secret `llm/family-agent-proxy-key` (key `api-key`) is the bot's credential and is created out-of-band. It must differ from `llm-api-key`. The proxy reads `llm-api-key` only to call vLLM.
 Context is capped at 32K tokens. The KV pool is fixed at 6Gi by `--kv-cache-memory-bytes` (`--gpu-memory-utilization 0.75` is ignored while that flag is set). 6Gi is about 2.5 concurrent 32K sequences; 5Gi is the fallback minimum for two. Pod request 90Gi, limit 102Gi, so Kafka and ClickHouse keep at least 20Gi on the node. The service is text-only for now (`--language-model-only`).
 
 Chat with it at `https://chat.tail1bf2c0.ts.net` (Open WebUI, `apps/openwebui`, Funnel, public; HTTPS 443 only). Sign-in is Pocket ID only (client "Open WebUI"; Pocket ID groups `chat` and `homelab-admins` may sign in, and `homelab-admins` are Open WebUI admins): the password form and sign-up are off, and API keys are disabled. The vLLM ingress stays tailnet-only. The Pocket ID callback remains `https://chat.tail1bf2c0.ts.net/oauth/oidc/callback`.
@@ -81,6 +83,21 @@ Web search: Open WebUI uses SearXNG (`apps/searxng`, `http://searxng.searxng.svc
 
 Kubernetes tool: `apps/k8s-mcp` runs containers/kubernetes-mcp-server read-only with its own ServiceAccount (get/list/watch on a fixed list of kinds; no Secrets or ConfigMaps; pod logs only in allow-listed namespaces) and is declared as an Open WebUI tool server in `TOOL_SERVER_CONNECTIONS`. The connection has no `access_grants`, which makes it admin-only; the friends in group `chat` can neither list nor call it. Never add grants to it. After any change to the connection, run `kubectl -n openwebui exec -i deploy/openwebui -- python3 - < apps/openwebui/verify-tools-access.py`; it must print `RESULT: non-admins cannot list or open the Kubernetes tool`. Results are capped (`max_result_bytes` in `apps/k8s-mcp/config.toml`, `TOOL_OUTPUT_MAX_CHARS` 12000 in Open WebUI) and four tool descriptions steer the model to filtered calls, so one status check stays well inside vLLM's 32768-token window.
 Settings come from the manifest env on every start (`ENABLE_PERSISTENT_CONFIG=false`). A nightly CronJob snapshots `webui.db` into `backups/` on the same volume (newest 14).
+
+## Family assistant (pilot, not paired)
+
+OpenClaw runs one gateway in namespace `family-agent` on slate (`apps/family-agent`). The listener is loopback inside the pod. There is no Service, Ingress, or Funnel. WhatsApp is not paired and no phone number is configured. The pinned `@openclaw/whatsapp@2026.12.1` plugin is not installed, and `plugins.allow` is empty, so the process does not open a WhatsApp session.
+
+The model is declared as `openai-completions` to `http://inference-proxy.llm.svc.cluster.local:8080/v1`, model id `qwen3.8-flash-next`. Shell, browser, scheduled tasks, DMs, generic outbound messaging, arbitrary tools, model fallback, cross-agent sessions, and cloud model credentials are off. `OPENCLAW_CONFIG_READONLY` is not set yet.
+
+Secrets are created out-of-band, never in Git:
+
+- `family-agent/openclaw-gateway` (key `token`), gateway auth token
+- `family-agent/family-agent-proxy-key` (key `api-key`), the bot's proxy credential
+- `llm/family-agent-proxy-key` (key `api-key`), the same proxy credential, read by the proxy
+- `llm/llm-api-key` (key `api-key`), existing vLLM bearer, read by the proxy, not mounted into the bot
+
+The 5Gi local-path PVC is for pairing and session state. It is not in the backup allowlist. Re-pairing is the recovery path if slate is lost. Flux Kustomization `family-agent` has `prune: false` and depends on `tailscale-operator` and `llm`.
 
 ## Vaultwarden
 

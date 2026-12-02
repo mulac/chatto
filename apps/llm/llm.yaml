@@ -260,6 +260,31 @@ spec:
         - protocol: TCP
           port: 8000
 ---
+# Only the inference proxy pod in this namespace. This does not change
+# vllm-from-tailscale or vllm-metrics-from-vmagent. Container port 8000;
+# Service vllm port 80 targets it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vllm-from-inference-proxy
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: vllm
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm
+          podSelector:
+            matchLabels:
+              app: inference-proxy
+      ports:
+        - protocol: TCP
+          port: 8000
+---
 # https://llm.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel
 # or tag:k8s-funnel; this endpoint must not be on Funnel.
 apiVersion: networking.k8s.io/v1

@@ -1,0 +1,145 @@
+{
+  // Pilot: WhatsApp is not paired. No phone number is configured. The channel
+  // block is omitted so the gateway does not open WhatsApp, and plugins.allow
+  // is empty so the pinned plugin is not loaded. Pairing files, when they
+  // exist, stay under credentials/ on the PVC. This file is replaced from Git
+  // on every start. OPENCLAW_CONFIG_READONLY is intentionally unset until
+  // pairing has been tested under it.
+  "gateway": {
+    "mode": "local",
+    "bind": "loopback",
+    "port": 18789,
+    "auth": {
+      "mode": "token"
+    },
+    "controlUi": {
+      "enabled": true
+    }
+  },
+  "discovery": {
+    "mdns": {
+      "mode": "off"
+    },
+    "wideArea": {}
+  },
+  "cron": {
+    "enabled": false
+  },
+  "browser": {
+    "enabled": false
+  },
+  "plugins": {
+    "allow": [],
+    "entries": {
+      "browser": {
+        "enabled": false
+      }
+    }
+  },
+  "session": {
+    "dmScope": "per-channel-peer"
+  },
+  "models": {
+    "mode": "replace",
+    "providers": {
+      "family-proxy": {
+        "baseUrl": "http://inference-proxy.llm.svc.cluster.local:8080/v1",
+        "api": "openai-completions",
+        "apiKey": "${FAMILY_PROXY_API_KEY}",
+        "timeoutSeconds": 170,
+        "request": {
+          "allowPrivateNetwork": true
+        },
+        "models": [
+          {
+            "id": "qwen3.8-flash-next",
+            "name": "Qwen3.8 Flash Next",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0
+            },
+            "contextWindow": 32768,
+            "maxTokens": 2048
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "workspace": "~/.openclaw/workspace",
+      "maxConcurrent": 1,
+      "timeoutSeconds": 170,
+      "utilityModel": "",
+      "model": {
+        "primary": "family-proxy/qwen3.8-flash-next",
+        "fallbacks": []
+      },
+      "modelPolicy": {
+        "allow": ["family-proxy/qwen3.8-flash-next"]
+      },
+      "models": {
+        "family-proxy/qwen3.8-flash-next": {}
+      }
+    },
+    "entries": {
+      "default": {
+        "name": "Family assistant",
+        "workspace": "~/.openclaw/workspace"
+      }
+    }
+  },
+  "tools": {
+    "profile": "minimal",
+    "deny": [
+      "group:runtime",
+      "group:fs",
+      "group:sessions",
+      "group:memory",
+      "group:web",
+      "group:ui",
+      "group:automation",
+      "group:messaging",
+      "group:nodes",
+      "group:agents",
+      "group:media",
+      "group:openclaw",
+      "group:plugins",
+      "exec",
+      "process",
+      "browser",
+      "cron",
+      "gateway",
+      "message",
+      "sessions_spawn",
+      "sessions_send",
+      "subagents"
+    ],
+    "gatewayPolicy": {
+      "allow": []
+    },
+    "exec": {
+      "security": "deny",
+      "ask": "always"
+    },
+    "elevated": {
+      "enabled": false
+    },
+    "agentToAgent": {
+      "enabled": false
+    },
+    "sessions": {
+      "visibility": "agent"
+    },
+    "fs": {
+      "workspaceOnly": true
+    },
+    "codeMode": {
+      "enabled": false
+    }
+  }
+}
