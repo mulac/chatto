@@ -157,3 +157,7 @@ To add applications:
 1. Create manifests in `apps/[app-name]/`
 2. Link to appropriate environment in `cluster/environments/[env]/`
 3. Push changes to trigger Flux reconciliation
+
+## Related repositories
+
+Host provisioning (Ansible for thor, slate, and flint) lives in the private repo [mulac/homelab](https://github.com/mulac/homelab).
