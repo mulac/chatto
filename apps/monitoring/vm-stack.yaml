@@ -261,10 +261,10 @@ spec:
             - action: labeldrop
               regex: (id|name)
             # The k3s server kubelet is the same process as the apiserver, so
-            # /metrics repeats apiserver, etcd, kine, scheduler and friends.
+            # /metrics repeats the apiserver set. Drop those families here.
             - action: drop
               source_labels: [__name__]
-              regex: '(apiserver_.*|etcd_.*|kine_.*|scheduler_.*|workqueue_.*|apiextensions_.*|rest_client_request_duration_seconds_bucket|rest_client_request_duration_seconds_sum|rest_client_request_duration_seconds_count)'
+              regex: '(rest_client_request_duration_seconds_.*|apiserver_.*|etcd_.*|kine_.*|scheduler_.*|workqueue_.*|apiextensions_.*|aggregator_.*|authentication_.*|authorization_.*|admission_.*|watch_cache_.*|storage_operation_.*|lasso_.*)'
     coreDns:
       enabled: true
     prometheus-node-exporter:
