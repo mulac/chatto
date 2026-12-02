@@ -1,0 +1,10 @@
+# node-exporter needs hostPath, hostPID and hostNetwork, which baseline rejects.
+# enforce privileged for that DaemonSet; warn stays at baseline so other pods
+# in this namespace still surface a warning if they ask for more than baseline.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: baseline

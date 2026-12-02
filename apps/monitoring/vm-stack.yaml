@@ -1,0 +1,316 @@
+# VictoriaMetrics on slate. Grafana is not installed. VMAuth is off.
+# VMSingle's admin API is unauthenticated: do not add an Ingress, Funnel, or VMAuth.
+# node-exporter listens only behind kube-rbac-proxy. powerlog on each node writes
+# the textfile collector directory /var/lib/node_exporter/textfile.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: vm
+  namespace: monitoring
+spec:
+  releaseName: vm
+  interval: 10m
+  chart:
+    spec:
+      chart: victoria-metrics-k8s-stack
+      version: 0.99.1
+      sourceRef:
+        kind: HelmRepository
+        name: victoriametrics
+        namespace: flux-system
+  install:
+    createNamespace: false
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    fullnameOverride: vm
+    # The pre-delete CRD cleanup Job inherits the operator nodeSelector. The chart
+    # does not copy .annotations onto that Job, so the acknowledgement has to
+    # travel through the subchart's global annotations.
+    victoria-metrics-operator:
+      global:
+        extraAnnotations:
+          lab.mulac/accepted: pinned to slate so the metrics operator stays off thor
+      annotations:
+        lab.mulac/accepted: pinned to slate so the metrics operator stays off thor
+      nodeSelector:
+        kubernetes.io/hostname: slate
+      resources:
+        requests:
+          cpu: 20m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
+      crds:
+        cleanup:
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+    defaultDashboards:
+      enabled: false
+    syncJob:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
+    defaultRules:
+      groups:
+        etcd:
+          enabled: false
+        kube-scheduler.rules:
+          enabled: false
+        kubernetes-system-controller-manager:
+          enabled: false
+        kubernetes-system-scheduler:
+          enabled: false
+      sources:
+        etcd:
+          enabled: false
+    vmauth:
+      enabled: false
+    grafana:
+      enabled: false
+      forceDeployDatasource: false
+      ingress:
+        enabled: false
+      vmScrape:
+        enabled: false
+    vmsingle:
+      enabled: true
+      spec:
+        retentionPeriod: 180d
+        replicaCount: 1
+        nodeSelector:
+          kubernetes.io/hostname: slate
+        managedMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate because the local-path volume lives there
+        podMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate because the local-path volume lives there
+        storageMetadata:
+          annotations:
+            lab.mulac/accepted: local-path RWO on slate for VMSingle retention
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+        extraArgs:
+          memory.allowedPercent: "40"
+          dedup.minScrapeInterval: 15s
+          search.maxQueryDuration: 60s
+          storage.minFreeDiskSpaceBytes: 10GB
+        storage:
+          storageClassName: local-path
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 30Gi
+        ingress:
+          enabled: false
+        route:
+          enabled: false
+    vmagent:
+      enabled: true
+      rbac:
+        # kube-rbac-proxy on node-exporter authorizes a SubjectAccessReview for
+        # get on services/<node-exporter fullname> in this namespace.
+        rules:
+          - apiGroups: [""]
+            resources: ["services/vm-prometheus-node-exporter"]
+            resourceNames: ["vm-prometheus-node-exporter"]
+            verbs: ["get"]
+      spec:
+        scrapeInterval: 30s
+        selectAllByDefault: true
+        nodeSelector:
+          kubernetes.io/hostname: slate
+        managedMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        podMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            memory: 384Mi
+        extraArgs:
+          promscrape.streamParse: "true"
+          promscrape.maxScrapeSize: 32MiB
+        ingress:
+          enabled: false
+        route:
+          enabled: false
+    vmalert:
+      enabled: true
+      spec:
+        nodeSelector:
+          kubernetes.io/hostname: slate
+        managedMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        podMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        resources:
+          requests:
+            cpu: 20m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        ingress:
+          enabled: false
+        route:
+          enabled: false
+    alertmanager:
+      enabled: true
+      # No external receivers. blackhole keeps the route valid and drops alerts.
+      config:
+        route:
+          receiver: blackhole
+        receivers:
+          - name: blackhole
+      spec:
+        nodeSelector:
+          kubernetes.io/hostname: slate
+        managedMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        podMetadata:
+          annotations:
+            lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        ingress:
+          enabled: false
+        route:
+          enabled: false
+    kube-state-metrics:
+      nodeSelector:
+        kubernetes.io/hostname: slate
+      annotations:
+        lab.mulac/accepted: pinned to slate so the metrics stack stays off thor
+      resources:
+        requests:
+          cpu: 20m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
+      metricLabelsAllowlist:
+        - pods=[app,app.kubernetes.io/name]
+        - deployments=[app,app.kubernetes.io/name]
+    kubeApiServer:
+      enabled: true
+      vmScrape:
+        spec:
+          endpoints:
+            - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+              port: https
+              scheme: https
+              tlsConfig:
+                caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                serverName: kubernetes
+              # k3s puts huge histograms on the apiserver. Drop the heavy
+              # families, and the fine le buckets of request duration.
+              metricRelabelConfigs:
+                - action: drop
+                  source_labels: [__name__]
+                  regex: '(etcd_request_duration_seconds_bucket|apiserver_request_sli_duration_seconds_bucket|apiserver_request_body_size_bytes_bucket|apiserver_watch_.*_bucket|apiserver_storage_.*_bucket|apiserver_response_sizes_bucket|apiserver_watch_cache_.*_bucket|scheduler_plugin_execution_duration_seconds_bucket|workqueue_.*_bucket)'
+                - action: drop
+                  source_labels: [__name__, le]
+                  regex: 'apiserver_request_duration_seconds_bucket;(0\.05|0\.15|0\.2|0\.3|0\.35|0\.4|0\.45|0\.6|0\.7|0\.8|0\.9)'
+          jobLabel: component
+          namespaceSelector:
+            matchNames:
+              - default
+          selector:
+            matchLabels:
+              component: apiserver
+              provider: kubernetes
+    kubeControllerManager:
+      enabled: false
+    kubeScheduler:
+      enabled: false
+    kubeEtcd:
+      enabled: false
+    kubeProxy:
+      enabled: false
+    kubelet:
+      enabled: true
+      vmScrape:
+        spec:
+          metricRelabelConfigs:
+            - action: labeldrop
+              regex: (uid)
+            - action: labeldrop
+              regex: (id|name)
+            # The k3s server kubelet is the same process as the apiserver, so
+            # /metrics repeats apiserver, etcd, kine, scheduler and friends.
+            - action: drop
+              source_labels: [__name__]
+              regex: '(apiserver_.*|etcd_.*|kine_.*|scheduler_.*|workqueue_.*|apiextensions_.*|rest_client_request_duration_seconds_bucket|rest_client_request_duration_seconds_sum|rest_client_request_duration_seconds_count)'
+    coreDns:
+      enabled: true
+    prometheus-node-exporter:
+      # DaemonSet on every node. Do not pin it to slate: thor's hardware is the point.
+      resources:
+        requests:
+          cpu: 20m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+      kubeRBACProxy:
+        enabled: true
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+      extraArgs:
+        - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+        - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
+        - '--collector.diskstats.device-exclude=^(ram|loop|fd|(h|s|v|xv)d[a-z]|nvme\d+n\d+p)\d+$'
+        - --collector.textfile.directory=/host/textfile
+        - --no-collector.rapl
+        - --collector.pressure
+        - --collector.cpufreq
+      extraHostVolumeMounts:
+        - name: textfile
+          hostPath: /var/lib/node_exporter/textfile
+          type: DirectoryOrCreate
+          mountPath: /host/textfile
+          readOnly: true
+      vmScrape:
+        enabled: true
+        spec:
+          endpoints:
+            - port: metrics
+              interval: 15s
+              scheme: https
+              bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+              tlsConfig:
+                insecureSkipVerify: true
+              metricRelabelConfigs:
+                - action: drop
+                  source_labels: [mountpoint]
+                  regex: /var/lib/kubelet/pods.+
+                - action: drop
+                  source_labels: [device]
+                  regex: loop\d+

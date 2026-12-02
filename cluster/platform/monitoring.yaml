@@ -1,0 +1,18 @@
+# Metrics stay inside the cluster. prune is off so a Git mistake cannot delete
+# the VMSingle volume or the namespace. Do not add an Ingress, Funnel, or VMAuth
+# in front of VMSingle: its admin API is unauthenticated.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring
+  namespace: flux-system
+spec:
+  path: ./apps/monitoring
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
