@@ -1,4 +1,7 @@
-# In-cluster scrapes only. No NetworkPolicy, and no vLLM, k8s-mcp, or backrest.
+# In-cluster scrapes only. No Ingress or Funnel.
+# vLLM, k8s-mcp and backrest are reached through the additive vmagent NetworkPolicies
+# in those apps. Their Services have no app label in Git; Flux stamps
+# kustomize.toolkit.fluxcd.io/name with the Kustomization name.
 # Flux controller metrics are on the pod port http-prom (8080). The Services
 # only publish the artifact/HTTP port, so this is a pod scrape.
 apiVersion: operator.victoriametrics.com/v1beta1
@@ -100,5 +103,63 @@ spec:
       app.kubernetes.io/instance: hyperdx
   podMetricsEndpoints:
     - targetPort: 8888
+      path: /metrics
+      interval: 30s
+---
+# Service vllm port http (80) targets container port http (8000), which also serves /metrics.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: vllm
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - llm
+  selector:
+    matchLabels:
+      kustomize.toolkit.fluxcd.io/name: llm
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      metricRelabelConfigs:
+        - action: drop
+          source_labels: [__name__]
+          regex: .*_created
+---
+# Service k8s-mcp port http is container port 8080.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: k8s-mcp
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - k8s-mcp
+  selector:
+    matchLabels:
+      kustomize.toolkit.fluxcd.io/name: k8s-mcp
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+---
+# Service backrest port http (80) targets container port http (9898).
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: backrest
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - backrest
+  selector:
+    matchLabels:
+      kustomize.toolkit.fluxcd.io/name: backrest
+  endpoints:
+    - port: http
       path: /metrics
       interval: 30s

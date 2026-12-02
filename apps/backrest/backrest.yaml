@@ -328,6 +328,30 @@ spec:
       ports:
         - port: 9898
 ---
+# Metrics are on container port 9898, the same port as the Backrest UI.
+# Only the vmagent pod is admitted. This does not change backrest-ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backrest-metrics-from-vmagent
+  namespace: backrest
+spec:
+  podSelector:
+    matchLabels:
+      app: backrest
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmagent
+      ports:
+        - protocol: TCP
+          port: 9898
+---
 # https://backups.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
