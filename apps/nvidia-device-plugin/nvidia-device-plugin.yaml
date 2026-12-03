@@ -56,7 +56,9 @@ spec:
     # desired 0 and Flint never got its GPU advertised. Flint is already
     # pinned by nodeSelector above, so drop the affinity entirely; the plugin
     # labels the node nvidia.com/gpu.present=true itself once it runs.
-    affinity: {}
+    # Must be null, not {}: Helm deep-merges values, so {} leaves the chart
+    # default affinity intact. (Found live 3 Dec 2026: {} did not change it.)
+    affinity: null
     podAnnotations:
       lab.mulac/accepted: pinned to flint, the only node with a working NVIDIA GPU
     resources:
