@@ -1,0 +1,61 @@
+# NVIDIA device plugin for Flint (RTX 3070, driver 595-server-open, installed
+# by Ansible in mulac/homelab, role flint-gpu). The plugin advertises
+# nvidia.com/gpu: 1 on Flint and labels the node nvidia.com/gpu.present=true,
+# so pods can request a GPU the way vLLM does on thor. It does not install
+# drivers and does not set up the runtime — those live on the host.
+# Pinned to flint only: thor's GPU is Jetson (its own vLLM setup) and slate's
+# driver is installed but not loaded, so neither node has a usable GPU.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nvidia-device-plugin
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: nvidia-device-plugin
+  namespace: nvidia-device-plugin
+  annotations:
+    lab.mulac/accepted: pinned to flint, the only node with a working NVIDIA GPU
+spec:
+  releaseName: nvidia-device-plugin
+  interval: 10m
+  chart:
+    spec:
+      chart: nvidia-device-plugin
+      version: 0.20.2
+      sourceRef:
+        kind: HelmRepository
+        name: nvidia-device-plugin
+        namespace: flux-system
+  install:
+    createNamespace: false
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    # The host already has the driver, the container toolkit, the containerd
+    # nvidia runtime and a CDI spec; the plugin only reports and allocates.
+    runtimeClassName: nvidia
+    migStrategy: none
+    failOnInitError: true
+    # envvar matches the path tested live on Flint (runtimeClassName: nvidia
+    # plus NVIDIA_VISIBLE_DEVICES=all in the workload pod).
+    deviceListStrategy: envvar
+    gfd:
+      enabled: false
+    nfd:
+      enabled: false
+    nodeSelector:
+      kubernetes.io/hostname: flint
+    podAnnotations:
+      lab.mulac/accepted: pinned to flint, the only node with a working NVIDIA GPU
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi

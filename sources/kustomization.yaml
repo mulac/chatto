@@ -8,3 +8,4 @@ resources:
   - redis.yaml
   - tailscale.yaml
   - victoriametrics.yaml
+  - nvidia.yaml

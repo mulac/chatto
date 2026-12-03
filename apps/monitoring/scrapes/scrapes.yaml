@@ -168,3 +168,25 @@ spec:
     - port: http
       path: /metrics
       interval: 30s
+---
+# DCGM exporter on flint (RTX 3070). Pod scrape: the chart's Service is not
+# used, and the pod has no named metrics port, so target the port number
+# directly. DCGM 4.9.0+ renamed the default metrics (e.g.
+# DCGM_FI_DEV_GPU_UTIL_RATIO), so use the new names in queries and rules.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: dcgm-exporter
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - monitoring
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dcgm-exporter
+      app.kubernetes.io/instance: dcgm-exporter
+  podMetricsEndpoints:
+    - targetPort: 9400
+      path: /metrics
+      interval: 30s

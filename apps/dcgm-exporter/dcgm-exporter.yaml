@@ -1,0 +1,50 @@
+# DCGM exporter for Flint's RTX 3070 (driver 595-server-open, installed by
+# Ansible in mulac/homelab, role flint-gpu). Publishes GPU util/temp/power/
+# memory on :9400/metrics, scraped by the VMPodScrape in
+# apps/monitoring/scrapes/scrapes.yaml. In-cluster only, no Ingress.
+# Pinned to flint only: it is the only node with a working NVIDIA GPU.
+# Note: DCGM 4.9.0+ renamed the default metrics (e.g. DCGM_FI_DEV_GPU_UTIL
+# became DCGM_FI_DEV_GPU_UTIL_RATIO), so dashboards/rules must use the new names.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: dcgm-exporter
+  namespace: monitoring
+  annotations:
+    lab.mulac/accepted: pinned to flint, the only node with a working NVIDIA GPU
+spec:
+  releaseName: dcgm-exporter
+  interval: 10m
+  chart:
+    spec:
+      chart: dcgm-exporter
+      version: 4.10.0
+      sourceRef:
+        kind: HelmRepository
+        name: dcgm-exporter
+        namespace: flux-system
+  install:
+    createNamespace: false
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    runtimeClassName: nvidia
+    nodeSelector:
+      kubernetes.io/hostname: flint
+    podAnnotations:
+      lab.mulac/accepted: pinned to flint, the only node with a working NVIDIA GPU
+    # VictoriaMetrics uses its own VMPodScrape (see monitoring scrapes), not
+    # the prometheus-operator ServiceMonitor this chart would create.
+    serviceMonitor:
+      enabled: false
+    extraEnv:
+      - name: NVIDIA_VISIBLE_DEVICES
+        value: all
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
