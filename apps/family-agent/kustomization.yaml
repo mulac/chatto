@@ -2,6 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - family-agent.yaml
+  - chatto-web.yaml
 configMapGenerator:
   - name: openclaw-config
     namespace: family-agent
@@ -10,3 +11,8 @@ configMapGenerator:
       - AGENTS.md
       - sync-config.mjs
       - install-whatsapp-plugin.sh
+  - name: chatto-web
+    namespace: family-agent
+    files:
+      - chatto-web.py
+      - grants.json=chatto-web-grants.json

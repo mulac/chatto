@@ -23,9 +23,21 @@
 #   family-agent/whatsapp-allowlist key allow-from
 #     the one allowlisted personal number, E.164. Created out-of-band
 #     before this step is applied; the pod does not start without it.
+#   family-agent/chatto-web-secrets keys api-key, forward-jwt-secret
+#     (see chatto-web.yaml) for the chatto-web sidecar. The sidecar
+#     reads them with optional secretKeyRef, so a missing Secret
+#     degrades the sidecar instead of blocking the gateway pod.
+#   family-agent/chatto-web-identity key identity.json (optional)
+#     email -> Pocket ID username map for the sidecar's grant table.
 # No cloud model keys are mounted. OPENCLAW_CONFIG_READONLY is not set.
 #
-# The gateway listens on 127.0.0.1 only. There is no Service, Ingress, or Funnel.
+# The gateway listens on 127.0.0.1 only. There is no Service for it,
+# no Ingress, and no Funnel. The chatto-web sidecar in this pod is the
+# only other process that can reach it, over pod loopback, and it holds
+# the gateway token for that purpose. Open WebUI reaches the sidecar
+# through the chatto-web Service (chatto-web.yaml); the sidecar's port
+# is the only ingress the namespace allows besides the Tailscale
+# proxies, and only from the Open WebUI pod.
 # Probes exec inside the pod because a kubelet httpGet would hit the pod IP,
 # which the loopback listener does not accept. /startupz ignores channel health
 # so an unpaired channel cannot wedge readiness. /healthz is liveness.
@@ -281,6 +293,119 @@ spec:
             limits:
               cpu: "1"
               memory: 2Gi
+        # chatto-web sidecar: private adapter between Open WebUI and
+        # Chatto (apps/family-agent/chatto-web.py). It shares this pod's
+        # loopback, so it can reach the gateway's OpenAI-compatible HTTP
+        # API at 127.0.0.1:18789 while the gateway bind stays loopback.
+        # It holds the gateway token (full operator access to this one
+        # gateway) and never lets it leave the pod. Its own port 8080 is
+        # the chatto-web Service target; only the Open WebUI pod may
+        # connect (chatto-web.yaml NetworkPolicy). A crashing sidecar
+        # restarts on its own; it cannot take the gateway container
+        # down, and its Secrets are optional refs so a missing Secret
+        # degrades the sidecar instead of blocking the pod.
+        - name: chatto-web
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/chatto-web.py"]
+          ports:
+            - name: chatto-web
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PORT
+              value: "8080"
+            - name: GRANTS_PATH
+              value: /config/grants.json
+            - name: IDENTITY_PATH
+              value: /identity/identity.json
+            - name: POCKET_ID_EXPECTED_AUD
+              value: https://chatto-web.tail1bf2c0.ts.net
+            - name: OPENCLAW_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openclaw-gateway
+                  key: token
+                  optional: true
+            - name: ADAPTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: chatto-web-secrets
+                  key: api-key
+                  optional: true
+            - name: FORWARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: chatto-web-secrets
+                  key: forward-jwt-secret
+                  optional: true
+          volumeMounts:
+            - name: chatto-web
+              mountPath: /config
+              readOnly: true
+            - name: chatto-web-identity
+              mountPath: /identity
+              readOnly: true
+            - name: tmp-volume
+              mountPath: /tmp
+              subPath: chatto-web-tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status == 200 else 1)
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -288,6 +413,13 @@ spec:
         - name: config
           configMap:
             name: openclaw-config
+        - name: chatto-web
+          configMap:
+            name: chatto-web
+        - name: chatto-web-identity
+          secret:
+            secretName: chatto-web-identity
+            optional: true
         - name: tmp-volume
           emptyDir:
             sizeLimit: 256Mi
@@ -314,6 +446,11 @@ spec:
 # those ranges. 100.64.0.0/10 is Tailscale CGNAT, including MagicDNS
 # 100.100.100.100. 169.254.0.0/16 is link-local. Port 6443 is not allowed by
 # any rule. This policy does not name the API server.
+# The Pocket ID rule is for the chatto-web sidecar only: it fetches the
+# OIDC JWKS from the Pocket ID Service in namespace auth (in-cluster,
+# container port 1411) to validate direct Pocket ID tokens locally. The
+# gateway container gains the same route because the policy is pod-wide;
+# it does not use it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -347,6 +484,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: auth
+          podSelector:
+            matchLabels:
+              app: pocket-id
+      ports:
+        - protocol: TCP
+          port: 1411
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

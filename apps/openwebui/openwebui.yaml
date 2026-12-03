@@ -6,6 +6,13 @@
 # Secrets are created out-of-band, never in Git:
 #   openwebui-oidc (keys client-id, client-secret, webui-secret-key)
 #   openwebui-llm  (key api-key: a copy of llm/llm-api-key; re-copy it if that key is rotated)
+#   openwebui-chatto-web (keys api-key, forward-jwt-secret)
+#     api-key: the chatto-web adapter key (same value as
+#       family-agent/chatto-web-secrets api-key). forward-jwt-secret:
+#       the HS256 secret Open WebUI uses to sign the per-request
+#       X-OpenWebUI-User-Jwt header (same value as
+#       family-agent/chatto-web-secrets forward-jwt-secret). The
+#       adapter verifies that JWT before any chat reaches Chatto.
 # Settings come from the env below on every start (ENABLE_PERSISTENT_CONFIG=false): Git is the source of truth,
 # changes made in the admin panel are lost on restart.
 apiVersion: v1
@@ -91,6 +98,34 @@ spec:
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef: { name: openwebui-llm, key: api-key }
+            # Second OpenAI-compatible connection: Chatto, via the
+            # chatto-web adapter sidecar in the family-agent pod
+            # (apps/family-agent). The adapter presents one model,
+            # `chatto`, and verifies the signed per-request user JWT
+            # below before any chat reaches Chatto. The two keys are
+            # joined with $(...) expansion (Kubernetes expands env
+            # vars defined earlier in this list); the order matters.
+            # DEFAULT_MODELS stays qwen3.8-flash-next: Chatto is an
+            # opt-in model in the picker, not the default.
+            - name: CHATTO_WEB_API_KEY
+              valueFrom:
+                secretKeyRef: { name: openwebui-chatto-web, key: api-key }
+            - name: OPENAI_API_BASE_URLS
+              value: "http://vllm.llm.svc.cluster.local:80/v1;http://chatto-web.family-agent.svc.cluster.local:8080/v1"
+            - name: OPENAI_API_KEYS
+              value: "$(OPENAI_API_KEY);$(CHATTO_WEB_API_KEY)"
+            # Verified web identity for backends: with this on, Open
+            # WebUI sends a signed HS256 JWT (X-OpenWebUI-User-Jwt,
+            # iss=open-webui, sub=user id, email, name, role, 300s)
+            # plus X-OpenWebUI-Chat-Id on every OpenAI-backend call.
+            # The chatto-web adapter verifies that JWT; a request
+            # without it is refused. The secret is shared with the
+            # adapter only (openwebui-chatto-web / chatto-web-secrets).
+            - name: ENABLE_FORWARD_USER_INFO_HEADERS
+              value: "true"
+            - name: FORWARD_USER_INFO_HEADER_JWT_SECRET
+              valueFrom:
+                secretKeyRef: { name: openwebui-chatto-web, key: forward-jwt-secret }
             - name: DEFAULT_MODELS
               value: qwen3.8-flash-next
             - name: ENABLE_OLLAMA_API
