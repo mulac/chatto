@@ -1,0 +1,18 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agent-gateway
+  namespace: flux-system
+spec:
+  path: ./apps/agent-gateway
+  # The PVC holds the audit log once it exists. Prune would delete it with the namespace.
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 10m
+  dependsOn:
+    - name: pocket-id
+    - name: family-agent
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

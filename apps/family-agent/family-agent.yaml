@@ -359,3 +359,44 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+# ClusterIP Service for the OpenClaw gateway control plane, added for the
+# agent platform (step 1). The listener is still loopback inside the pod;
+# this Service is the only in-cluster route to it, and only the
+# agent-gateway namespace may use it (NetworkPolicy below). Nothing about
+# pairing, the WhatsApp allowlist, or channels changes: no new channel,
+# no config change, no restart of the pairing state.
+apiVersion: v1
+kind: Service
+metadata:
+  name: family-agent-gateway
+  namespace: family-agent
+spec:
+  selector:
+    app: family-agent
+  ports:
+    - name: gateway
+      port: 18789
+      targetPort: 18789
+---
+# Only the platform gateway may call the OpenClaw control plane. Token auth
+# on the gateway itself still applies. This is additive with
+# family-agent-deny-ingress above (NetworkPolicies union).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: family-agent-gateway-from-agent-gateway
+  namespace: family-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: family-agent
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-gateway
+      ports:
+        - protocol: TCP
+          port: 18789

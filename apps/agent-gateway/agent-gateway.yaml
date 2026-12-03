@@ -1,0 +1,282 @@
+# Agent gateway v1 (design doc sections 4, 5.2, 10 step 1).
+# Thin identity-aware front door in front of OpenClaw's gateway, NOT a
+# replacement: it verifies Pocket ID OIDC tokens, checks the grant table
+# (grants.json, in Git), and routes to Chatto over the OpenClaw gateway
+# WebSocket protocol. See gateway.py for the full behaviour.
+#
+# Image: stock python:3.12-slim, linux/amd64 manifest pinned by digest
+# (index digest sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016).
+# The code is stdlib-only and arrives via ConfigMap from Git, the same
+# pattern as the family-agent sync-config script.
+#
+# Secrets are created out-of-band, never in Git:
+#   agent-gateway/openclaw-gateway-token key token
+#     copy of family-agent/openclaw-gateway (the OpenClaw gateway auth
+#     token). The platform gateway holds it because it is the front door
+#     to Chatto's control plane.
+#   agent-gateway/whatsapp-identity key bindings.json
+#     {"bindings": {"<E.164 number>": "<Pocket ID username>", ...}}.
+#     Same pattern as family-agent/whatsapp-allowlist. No number in Git.
+# Both Secrets are optional mounts: the pod starts without them, and the
+# gateway treats a missing bindings file as "no WhatsApp bindings" and a
+# missing token file as "cannot route" (readyz fails, /v1/route 502s).
+# Audit log: JSON lines to stdout and to /data/audit.log on the PVC below
+# (1Gi local-path, not in the backup allowlist). Sizes only, never message
+# content, tokens, or phone numbers.
+#
+# NetworkPolicy is NOT enforced cluster-wide yet (flannel only, no
+# controller); the policies below are defence-in-depth for when the
+# separate NetworkPolicy track lands, and identity/grant checks are
+# enforced in the gateway service itself, not by NetworkPolicy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-gateway
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-gateway-audit
+  namespace: agent-gateway
+  annotations:
+    lab.mulac/accepted: local-path RWO for the gateway audit log; this PVC is not in the backup allowlist
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The gateway makes no Kubernetes API calls in v1, so this ServiceAccount
+# has no Role or RoleBinding at all. automountServiceAccountToken is off.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-gateway
+  namespace: agent-gateway
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-gateway
+  namespace: agent-gateway
+  labels:
+    app: agent-gateway
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path audit PVC binds to that node
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO audit volume: never two pods at once
+  selector:
+    matchLabels:
+      app: agent-gateway
+  template:
+    metadata:
+      labels:
+        app: agent-gateway
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534 # nobody (python:3.12-slim has no dedicated user)
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/config/gateway.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: POCKET_ID_ISSUER
+              value: https://id.tail1bf2c0.ts.net
+            - name: OPENCLAW_WS
+              value: ws://family-agent-gateway.family-agent.svc.cluster.local:18789
+            - name: GRANTS_PATH
+              value: /config/grants.json
+            - name: BINDINGS_PATH
+              value: /bindings/bindings.json
+            - name: TOKEN_FILE
+              value: /secrets/token
+            - name: AUDIT_PATH
+              value: /data/audit.log
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: bindings
+              mountPath: /bindings
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: agent-gateway-config
+        - name: bindings
+          secret:
+            secretName: whatsapp-identity
+            optional: true
+        - name: secrets
+          secret:
+            secretName: openclaw-gateway-token
+            optional: true
+        - name: data
+          persistentVolumeClaim:
+            claimName: agent-gateway-audit
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-gateway
+  namespace: agent-gateway
+spec:
+  selector:
+    app: agent-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxies may reach the gateway in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-gateway-from-tailscale
+  namespace: agent-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8080
+---
+# Egress from the gateway pod. DNS is the cluster resolver. The 443 rule
+# is Pocket ID via the Tailscale network (id.tail1bf2c0.ts.net resolves to
+# a 100.64.0.0/10 address). The 18789 rule is Chatto's gateway via its
+# ClusterIP Service (family-agent-gateway.family-agent). Nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-gateway-egress
+  namespace: agent-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-gateway
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: family-agent
+          podSelector:
+            matchLabels:
+              app: family-agent
+      ports:
+        - protocol: TCP
+          port: 18789
+    - to:
+        - ipBlock:
+            cidr: 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# https://gateway.tail1bf2c0.ts.net — tailnet-only, NO Funnel. Sign-in is a
+# Pocket ID access token per request (Authorization: Bearer); there is no
+# browser login flow on the gateway itself.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-gateway
+  namespace: agent-gateway
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: agent-gateway
+      port:
+        name: http
+  tls:
+    - hosts:
+        - gateway
