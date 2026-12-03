@@ -1,0 +1,81 @@
+# Agent-platform event streams (design doc section 5.3).
+#
+# Stream definitions live in the ConfigMap below as JetStream JSON configs;
+# the CronJob ensures each stream exists, creating it if missing. It never
+# deletes or reconfigures a stream: if a stream already exists it logs that
+# and exits 0. Changing a stream definition therefore needs a manual
+# `nats stream edit` (or delete + let the CronJob recreate it) — by design,
+# so a typo in Git cannot silently rewrite stream history.
+#
+# agent-events: the agent platform event bus. Subjects `agent.>` cover
+# `agent.<type>.<detail>` events (new messages, job completions, timers).
+# File-backed, 7-day retention, 1 GiB cap, discard-old. Payloads reference
+# data; they never embed credentials.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nats-streams
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/component: streams
+data:
+  agent-events.json: |-
+    {"name":"agent-events","subjects":["agent.>"],"retention":"limits","max_bytes":1073741824,"max_age":604800000000000,"storage":"file","num_replicas":1,"discard":"old"}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nats-init-streams
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/component: streams
+spec:
+  # Hourly is plenty: streams are near-static, and this is a self-healing
+  # ensure-loop (e.g. after a PVC wipe), not a hot path.
+  schedule: "23 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: nats
+              # Same image as the nats-box deployment already in the cluster.
+              image: natsio/nats-box:0.20.2
+              env:
+                - name: NATS_URL
+                  value: "nats://nats:4222"
+              volumeMounts:
+                - name: streams
+                  mountPath: /etc/nats-streams
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  # Wait up to ~2 min for JetStream to answer.
+                  for i in $(seq 1 12); do
+                    if nats stream ls >/dev/null 2>&1; then break; fi
+                    sleep 10
+                  done
+                  if nats stream info agent-events >/dev/null 2>&1; then
+                    echo "stream agent-events already exists"
+                    exit 0
+                  fi
+                  nats stream add --config /etc/nats-streams/agent-events.json
+          volumes:
+            - name: streams
+              configMap:
+                name: nats-streams
