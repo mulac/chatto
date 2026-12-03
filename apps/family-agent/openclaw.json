@@ -1,5 +1,5 @@
 {
-  // WhatsApp pairing is in progress. No phone number is in Git: the
+  // WhatsApp is paired and live. No phone number is in Git: the
   // allowlist is a single number from Secret whatsapp-allowlist, expanded
   // by sync-config.mjs on every start. Pairing files, when they exist,
   // stay under credentials/ on the PVC. This file is replaced from Git
@@ -96,7 +96,7 @@
     },
     "entries": {
       "default": {
-        "name": "Family assistant",
+        "name": "Chatto",
         "workspace": "~/.openclaw/workspace"
       }
     }
