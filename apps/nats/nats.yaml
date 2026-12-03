@@ -14,3 +14,14 @@ spec:
         namespace: flux-system
   install:
     createNamespace: false
+  values:
+    # JetStream: the event bus for the agent platform (design doc section 5.3).
+    # Single-node (no cluster), file-backed. Payloads reference data;
+    # they never embed credentials.
+    config:
+      jetstream:
+        enabled: true
+        fileStore:
+          pvc:
+            size: 10Gi
+            storageClassName: local-path
