@@ -25,7 +25,11 @@
 #     before this step is applied; the pod does not start without it.
 # No cloud model keys are mounted. OPENCLAW_CONFIG_READONLY is not set.
 #
-# The gateway listens on 127.0.0.1 only. There is no Service, Ingress, or Funnel.
+# The gateway binds "lan" (0.0.0.0) since agent platform step 1 so the
+# platform gateway can reach its control plane through the ClusterIP
+# Service family-agent-gateway below. Token auth plus the NetworkPolicy
+# admitting only the agent-gateway namespace are the gates. There is no
+# Ingress or Funnel for this port.
 # Probes exec inside the pod because a kubelet httpGet would hit the pod IP,
 # which the loopback listener does not accept. /startupz ignores channel health
 # so an unpaired channel cannot wedge readiness. /healthz is liveness.
@@ -181,8 +185,9 @@ spec:
           image: ghcr.io/openclaw/openclaw:2026.12.1-slim-amd64@sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
           imagePullPolicy: IfNotPresent
           # Image entrypoint is tini supervising docker-entrypoint.mjs, which
-          # execs this argv. The image default bind in a container is 0.0.0.0;
-          # openclaw.json sets gateway.bind loopback.
+          # execs this argv. openclaw.json sets gateway.bind lan (0.0.0.0)
+          # so the platform gateway can reach the control plane via the
+          # ClusterIP Service; token auth and NetworkPolicy gate it.
           command: ["tini", "-s", "--", "node", "/app/docker-entrypoint.mjs"]
           args: ["node", "/app/openclaw.mjs", "gateway"]
           ports:

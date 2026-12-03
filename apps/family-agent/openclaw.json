@@ -5,9 +5,17 @@
   // stay under credentials/ on the PVC. This file is replaced from Git
   // on every start. OPENCLAW_CONFIG_READONLY is intentionally unset until
   // pairing has been tested under it.
+  //
+  // gateway.bind is "lan" (0.0.0.0) since agent platform step 1, NOT
+  // loopback: the platform gateway reaches this control plane through the
+  // in-cluster ClusterIP Service family-agent-gateway. The gate is still
+  // token auth (OPENCLAW_GATEWAY_TOKEN) plus the NetworkPolicy that admits
+  // only the agent-gateway namespace. There is still no Ingress, no Funnel,
+  // and no public route to this port; the WhatsApp channel, allowlist, and
+  // pairing are untouched by the bind change.
   "gateway": {
     "mode": "local",
-    "bind": "loopback",
+    "bind": "lan",
     "port": 18789,
     "auth": {
       "mode": "token"
