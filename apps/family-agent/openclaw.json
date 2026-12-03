@@ -1,8 +1,8 @@
 {
-  // Pilot: WhatsApp is not paired. No phone number is configured. The channel
-  // block is omitted so the gateway does not open WhatsApp, and plugins.allow
-  // is empty so the pinned plugin is not loaded. Pairing files, when they
-  // exist, stay under credentials/ on the PVC. This file is replaced from Git
+  // WhatsApp pairing is in progress. No phone number is in Git: the
+  // allowlist is a single number from Secret whatsapp-allowlist, expanded
+  // by sync-config.mjs on every start. Pairing files, when they exist,
+  // stay under credentials/ on the PVC. This file is replaced from Git
   // on every start. OPENCLAW_CONFIG_READONLY is intentionally unset until
   // pairing has been tested under it.
   "gateway": {
@@ -29,11 +29,19 @@
     "enabled": false
   },
   "plugins": {
-    "allow": [],
+    "allow": ["whatsapp"],
     "entries": {
       "browser": {
         "enabled": false
       }
+    }
+  },
+  "channels": {
+    "whatsapp": {
+      "dmPolicy": "allowlist",
+      "allowFrom": ["${WHATSAPP_ALLOW_FROM}"],
+      "groupPolicy": "allowlist",
+      "groupAllowFrom": []
     }
   },
   "session": {
