@@ -46,7 +46,8 @@ RESULTS = []
 
 def record(name, ok, detail=""):
     RESULTS.append((name, ok, detail))
-    print(f"{PASS if ok else FAIL}: {name} {detail}")
+    status = "PASS" if ok else "FAIL"
+    print(f"{status}: {name} {detail}")
 
 
 def _b64(b):
