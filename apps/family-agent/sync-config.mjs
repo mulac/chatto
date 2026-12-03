@@ -3,7 +3,7 @@
 // existing PVC. Credentials, sessions, and the rest of the workspace are left
 // in place. OPENCLAW_CONFIG_READONLY is not set; pairing still has to be
 // tested before that switch.
-import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const root = "/home/node/.openclaw";
 mkdirSync(root, { recursive: true });
@@ -11,7 +11,18 @@ mkdirSync(`${root}/workspace`, { recursive: true });
 mkdirSync(`${root}/.cache`, { recursive: true });
 mkdirSync(`${root}/.config`, { recursive: true });
 
-copyFileSync("/config/openclaw.json", `${root}/openclaw.json`);
+const allowFrom = process.env.WHATSAPP_ALLOW_FROM;
+if (!allowFrom) {
+  throw new Error("WHATSAPP_ALLOW_FROM is not set; create Secret family-agent/whatsapp-allowlist first");
+}
+const config = readFileSync("/config/openclaw.json", "utf8").replace(
+  "${WHATSAPP_ALLOW_FROM}",
+  () => allowFrom,
+);
+if (config.includes("${WHATSAPP_ALLOW_FROM}")) {
+  throw new Error("WHATSAPP_ALLOW_FROM was not expanded in openclaw.json");
+}
+writeFileSync(`${root}/openclaw.json`, config);
 chmodSync(`${root}/openclaw.json`, 0o600);
 copyFileSync("/config/AGENTS.md", `${root}/workspace/AGENTS.md`);
 chmodSync(`${root}/workspace/AGENTS.md`, 0o600);
@@ -19,9 +30,9 @@ chmodSync(`${root}/workspace/AGENTS.md`, 0o600);
 writeFileSync(
   `${root}/PILOT_STATE.txt`,
   [
-    "whatsapp: unpaired",
+    "whatsapp: pairing",
     "phone: none",
-    "plugin: installed, whatsapp: unpaired",
+    "plugin: installed, whatsapp: pairing",
     "managed-config: replaced from the Git ConfigMap on every start",
     "",
   ].join("\n"),

@@ -1,15 +1,15 @@
-# Family assistant pilot. One OpenClaw gateway on slate. WhatsApp is not paired:
-# no phone number is configured, plugins.allow is empty, and the channel block
-# is omitted so the process does not open a WhatsApp session. The pod label
-# lab.mulac/whatsapp=unpaired and PILOT_STATE.txt on the PVC say the same thing.
+# Family assistant pilot. One OpenClaw gateway on slate. WhatsApp pairing
+# is in progress: plugins.allow is ["whatsapp"] and channels.whatsapp is
+# set, with an allowlist of one number from Secret whatsapp-allowlist
+# (not in Git). No session is open until pairing. The pod label
+# lab.mulac/whatsapp=pairing and PILOT_STATE.txt on the PVC say the same thing.
 #
 # Image: ghcr.io/openclaw/openclaw tag 2026.12.1-slim-amd64.
 #   multi-arch index (2026.12.1-slim): sha256:0085050fc72d6c4388e1369d189e849a2bce66390134cdd7ddf5568ddda27541
 #   linux/amd64 manifest pinned below: sha256:e72b1892bdf3d7f0a644cfa9108ccf4b026ce5bb275506de7a3398e1f04f7a91
 # The official image does not contain the WhatsApp plugin. Compatible pin,
-# installed by the install-whatsapp-plugin init container, but not loaded:
-# plugins.allow is empty and there is no channels.whatsapp block, so the
-# gateway does not open a WhatsApp session:
+# installed by the install-whatsapp-plugin init container. The plugin is
+# loaded, so the allowlist in channels.whatsapp is the gate:
 #   npm @openclaw/whatsapp@2026.12.1
 #   peer openclaw >=2026.12.1, pluginApi >=2026.12.1, no os/cpu restriction
 #   integrity sha512-3Tr2F4kNWS5jGtT4bWc9Mku1B//LeqgaMKBAtlOKx4cPXBEuByBCCQLD409mezz/De32lwaFg39Rm4tEA7OdKA==
@@ -20,6 +20,9 @@
 #   family-agent/family-agent-proxy-key key api-key
 #     this bot's proxy credential. Must differ from llm/llm-api-key.
 #     The same value is created in llm/family-agent-proxy-key for the proxy.
+#   family-agent/whatsapp-allowlist key allow-from
+#     the one allowlisted personal number, E.164. Created out-of-band
+#     before this step is applied; the pod does not start without it.
 # No cloud model keys are mounted. OPENCLAW_CONFIG_READONLY is not set.
 #
 # The gateway listens on 127.0.0.1 only. There is no Service, Ingress, or Funnel.
@@ -76,9 +79,9 @@ spec:
     metadata:
       labels:
         app: family-agent
-        lab.mulac/whatsapp: unpaired
+        lab.mulac/whatsapp: pairing
       annotations:
-        lab.mulac/whatsapp: unpaired, no phone number configured
+        lab.mulac/whatsapp: pairing, allowlist from out-of-band Secret
     spec:
       nodeSelector:
         kubernetes.io/hostname: slate
@@ -143,6 +146,11 @@ spec:
               value: /tmp-volume
             - name: TMPDIR
               value: /tmp-volume
+            - name: WHATSAPP_ALLOW_FROM
+              valueFrom:
+                secretKeyRef:
+                  name: whatsapp-allowlist
+                  key: allow-from
           volumeMounts:
             - name: state
               mountPath: /home/node/.openclaw
@@ -204,6 +212,11 @@ spec:
                 secretKeyRef:
                   name: family-agent-proxy-key
                   key: api-key
+            - name: WHATSAPP_ALLOW_FROM
+              valueFrom:
+                secretKeyRef:
+                  name: whatsapp-allowlist
+                  key: allow-from
           volumeMounts:
             - name: state
               mountPath: /home/node/.openclaw
