@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - agent-gateway.yaml
+configMapGenerator:
+  - name: agent-gateway-config
+    namespace: agent-gateway
+    files:
+      - grants.json
+      - gateway.py

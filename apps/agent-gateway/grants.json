@@ -1,0 +1,57 @@
+{
+  "agents": {
+    "chatto": {
+      "description": "Chatto, the household assistant (OpenClaw, family-agent namespace)",
+      "openclaw_agent": "default"
+    }
+  },
+  "comment": "Agent platform grant table v1 (design doc section 4). Keys are Pocket ID preferred_username values, never phone numbers. Groups are NOT used for grants in v1 on purpose: membership in a Pocket ID group such as homelab-admins does not confer agent-platform admin. Tools listed here are the declared scope; in v1 the gateway enforces agent routing and the chat tool, and Chatto's own tool policy (openclaw.json, minimal profile, exec denied) enforces what the agent can do inside a turn. Per-tool gateway enforcement lands with the tool services in step 2.",
+  "defaults": {
+    "agents": [
+      "chatto"
+    ],
+    "display": "Any other authenticated Pocket ID user",
+    "limits": {
+      "max_message_chars": 2000,
+      "messages_per_hour": 30
+    },
+    "tools": [
+      "chat",
+      "cluster-read",
+      "monitoring-read"
+    ]
+  },
+  "users": {
+    "ejames": {
+      "agents": [
+        "chatto"
+      ],
+      "display": "Evan (scoped)",
+      "limits": {
+        "max_message_chars": 2000,
+        "messages_per_hour": 60
+      },
+      "notes": "No ssh, no cluster-write, no direct cluster mutation. GitOps write means PRs to the Flux/Ansible repos, applied by Flux after merge.",
+      "tools": [
+        "chat",
+        "cluster-read",
+        "monitoring-read",
+        "gitops-write"
+      ]
+    },
+    "wallbridge.calum@gmail.com": {
+      "agents": [
+        "*"
+      ],
+      "display": "Calum (admin)",
+      "limits": {
+        "max_message_chars": 4000,
+        "messages_per_hour": 120
+      },
+      "tools": [
+        "*"
+      ]
+    }
+  },
+  "version": 1
+}

@@ -10,6 +10,7 @@ resources:
   - pocket-id.yaml
   - llm.yaml
   - family-agent.yaml
+  - agent-gateway.yaml
   - openwebui.yaml
   - searxng.yaml
   - k8s-mcp.yaml
