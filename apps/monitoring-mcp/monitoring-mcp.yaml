@@ -1,0 +1,195 @@
+# Read-only monitoring tool for Open WebUI (admins only; see
+# apps/openwebui/openwebui.yaml TOOL_SERVER_CONNECTIONS).
+# Server: apps/monitoring-mcp/monitoring-mcp.py, stdlib-only Python
+# 3.13, stock python:3.13-slim, MCP Streamable HTTP on :8080 (/mcp).
+# Runs in its own namespace, ClusterIP only (no Ingress, no Funnel),
+# and only the Open WebUI pod may connect (NetworkPolicy). It queries
+# the in-cluster VictoriaMetrics single node (vmsingle-vm in namespace
+# monitoring, port 8428) with three fixed queries only -- power, GPU,
+# temps. There is no way for a caller to supply its own PromQL.
+# Access control, from the outside in:
+#   1. Open WebUI: the connection has no access_grants, which means
+#      admin-only (see apps/openwebui).
+#   2. chatto-web adapter: a chat request carrying one of these tools
+#      is 403 unless the user is an admin or granted monitoring_tools
+#      in apps/family-agent/chatto-web-grants.json.
+#   3. NetworkPolicy below: ingress only from the Open WebUI pod,
+#      egress only to DNS and to the vmsingle pod.
+#   4. The server itself: fixed query allowlist, node filter validated
+#      against thor/slate/flint, result caps. No credentials of any
+#      kind: VictoriaMetrics is unauthenticated in-cluster, and this
+#      pod holds no Secret.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring-mcp
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monitoring-mcp
+  namespace: monitoring-mcp
+  labels:
+    app: monitoring-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: monitoring-mcp
+  template:
+    metadata:
+      labels:
+        app: monitoring-mcp
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: monitoring-mcp
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/monitoring-mcp.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PORT
+              value: "8080"
+            - name: VM_BASE_URL
+              value: http://vmsingle-vm.monitoring.svc.cluster.local:8428
+          volumeMounts:
+            - name: monitoring-mcp
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: monitoring-mcp
+          configMap:
+            name: monitoring-mcp
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://monitoring-mcp.monitoring-mcp.svc.cluster.local:8080/mcp (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: monitoring-mcp
+  namespace: monitoring-mcp
+spec:
+  selector:
+    app: monitoring-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the Open WebUI pod may call the tool server. Everything else in
+# the cluster is refused.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: monitoring-mcp-from-openwebui
+  namespace: monitoring-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: monitoring-mcp
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8080
+---
+# Egress from the tool server. DNS is the cluster resolver, not a
+# public resolver. The VictoriaMetrics rule selects the vmsingle pod
+# (Service vmsingle-vm.monitoring port 8428). Nothing else: no API
+# server, no internet, no other namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: monitoring-mcp-egress
+  namespace: monitoring-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: monitoring-mcp
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmsingle
+      ports:
+        - protocol: TCP
+          port: 8428
