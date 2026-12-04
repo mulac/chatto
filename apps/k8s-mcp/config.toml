@@ -14,6 +14,9 @@ toolsets = ["core"]
 disabled_tools = ["nodes_log", "nodes_stats_summary", "projects_list"]
 
 # Always act as this pod's ServiceAccount; never forward a caller's Authorization header to the API server.
+# That is also why agent pods never call this server directly: it cannot tell callers apart, so the
+# cluster-read broker (apps/cluster-read-broker) enforces per-agent namespace + tool grants first and is
+# the only agent-side caller (review on PR #70).
 cluster_auth_mode = "kubeconfig"
 
 # Keep one tool result small enough for the 32768-token window. The tool schemas alone cost ~3.6k tokens per

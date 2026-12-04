@@ -10,6 +10,8 @@
 # the heartbeat probes. Same image digest, same securityContext,
 # same 2Gi workspace PVC shape. If the step-3 template changes,
 # this file must be re-derived from it, not edited independently.
+# (Re-derived in the PR #67 rebase onto the PR #70 head: pip now
+# points at the PyPI-only registry proxy, like the step-3 template.)
 #
 # Spawning an agent (design doc section 8) is these three objects plus
 # the grant record in Git:
@@ -26,7 +28,11 @@
 # (step 3, agents.yaml) already governs these pods, and NetworkPolicy
 # is union semantics, so a second policy could only widen what a task
 # agent may reach, never narrow it. The worker code only talks to NATS
-# and holds no credential for the llm or k8s-mcp endpoints.
+# and holds no credential for the llm or cluster-read broker endpoints.
+# Cluster reads, when a later step wires them, go through the
+# grant-enforcing broker (apps/cluster-read-broker), never direct
+# to k8s-mcp; spawning a k8s.read agent also writes its broker grant
+# record (see spawn-agent.py).
 #
 # TASK_SIGNING_KEY comes from the out-of-band Secret `agent-task-signing`
 # (namespace agents, key `signing-key`), created by the operator -- it
@@ -61,6 +67,8 @@ metadata:
   labels:
     app: task-agent
     agent: demo-task
+  annotations:
+    lab.mulac/accepted: own ServiceAccount with effectively no RBAC -- no Role or RoleBinding references it, and the token is not mounted
 automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
@@ -85,9 +93,9 @@ spec:
         app: task-agent
         agent: demo-task
     spec:
-      serviceAccountName: agent-demo-task
       automountServiceAccountToken: false
       enableServiceLinks: false
+      serviceAccountName: agent-demo-task
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -98,7 +106,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent
-          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
           imagePullPolicy: IfNotPresent
           command: ["python3", "-u", "/config/task-agent.py"]
           env:
@@ -120,9 +128,16 @@ spec:
             - name: MEMORY_DIR
               value: /workspace/memory
             - name: HOME
-              value: /tmp
+              value: /workspace
             - name: TMPDIR
               value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
             - name: PYTHONDONTWRITEBYTECODE
               value: "1"
             - name: PYTHONUNBUFFERED

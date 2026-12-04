@@ -14,11 +14,13 @@
 #     call the Kubernetes API.
 #   - `agent-sandbox-default-deny`: namespace-wide NetworkPolicy
 #     (podSelector: {}) -- ingress deny all, egress allowlist only:
-#       DNS (kube-dns, 53 TCP/UDP) and 443 to 0.0.0.0/0 except the
-#       private ranges (package registries; same except-list as
-#       family-agent-egress). Deliberately NO egress to the llm
-#       endpoint, k8s-mcp, or any in-cluster Service: a job is pure
-#       compute, and the agent only ever sees stdout/stderr back.
+#       DNS (kube-dns, 53 TCP/UDP) and the PyPI-only registry proxy
+#       :8080 (package installs -- there is NO direct public egress any
+#       more, review on PR #70; the old 443-to-0.0.0.0/0 rule permitted
+#       public HTTPS generally). Deliberately NO egress to the llm
+#       endpoint, k8s-mcp, the cluster-read broker, or any in-cluster
+#       Service: a job is pure compute, and the agent only ever sees
+#       stdout/stderr back.
 #   - ConfigMap `agent-job-images`: the image allowlist. The only
 #     enforcement available without an admission webhook is the
 #     wrapper script (run-agent-job.sh), which refuses any image
@@ -120,23 +122,22 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: kube-dns
-    # Package registries (443 only). Same private-range except-list
-    # as family-agent-egress: excludes pod/service CIDRs, LAN,
-    # Tailscale and link-local, so a job cannot reach anything
-    # in-cluster or on the home network. No egress to the model
-    # endpoint or any tool service: jobs are pure compute.
+    # Package installs go through the PyPI-only registry proxy
+    # (apps/registry-proxy), never direct to the public internet
+    # (review on PR #70): pip is pointed at it (PIP_INDEX_URL in the
+    # job template) and the proxy only ever fetches pypi.org +
+    # files.pythonhosted.org. No egress to the model endpoint, the
+    # cluster-read broker, or any tool service: jobs are pure compute.
     - ports:
-        - port: 443
+        - port: 8080
           protocol: TCP
       to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 100.64.0.0/10
-              - 169.254.0.0/16
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: registry-proxy
+          podSelector:
+            matchLabels:
+              app: pypi-proxy
 ---
 # Image allowlist for sandbox jobs. run-agent-job.sh refuses any
 # image not listed here (exact image reference, digest-pinned).

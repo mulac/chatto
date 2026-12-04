@@ -6,8 +6,10 @@
 #
 # The agent only ever sees stdout and stderr back. The job cannot
 # reach the cluster, the model endpoint, or any tool service -- its
-# only egress is DNS and 443 to package registries (namespace
-# policy), and its ServiceAccount has no RBAC and no mounted token.
+# only egress is DNS and the PyPI-only registry proxy :8080
+# (apps/registry-proxy; pip is pointed at it below, so `pip install`
+# still works with no direct public egress) -- and its ServiceAccount
+# has no RBAC and no mounted token.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -43,6 +45,13 @@ spec:
               value: /tmp
             - name: TMPDIR
               value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
           volumeMounts:
             - name: tmp
               mountPath: /tmp

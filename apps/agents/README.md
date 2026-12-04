@@ -14,7 +14,7 @@ one owner. The split is:
 |---|---|---|
 | `agents` namespace, quota, limits, namespace-wide `agents-default-deny` NetworkPolicy | step 3 | `agents.yaml` |
 | Pod shape (Deployment + PVC + SA, image, securityContext) | step 3 | `agent-pod-template.yaml` (template, NOT Flux-managed) |
-| Flux wiring for this app (`agents` Kustomization, `prune: false`, dependsOn nats + family-agent + llm) | step 3, with step 6's values | `cluster/platform/agents.yaml` |
+| Flux wiring for this app (`agents` Kustomization, `prune: false`, dependsOn nats + llm + cluster-read-broker + registry-proxy) | step 3, with step 6's values | `cluster/platform/agents.yaml` |
 | Grant record (registry), worker code, spawner, spawned agents, verify scripts | step 6 | `agents-registry.json`, `task-agent.py`, `memory.py`, `spawn-agent.py`, `spawned/`, `verify-*.py` |
 | Step-6 pod rendering (worker command, code mount, identity env) | step 6, derived from step 3's template | `task-agent-template.yaml` |
 
@@ -35,13 +35,35 @@ never narrow it.
   `agents-default-deny` NetworkPolicy. It applies to every agent
   pod: ingress deny-all, egress allowlist only (DNS, the NATS
   agent-events bus :4222, the llm model endpoint :8080, the
-  read-only k8s-mcp tool :8080, and 443 to package registries
-  outside the private ranges).
+  cluster-read broker :8080, and the PyPI-only registry proxy
+  :8080). There is no direct k8s-mcp access and no direct public
+  egress — both were removed in the PR #70 rework (see below).
 - `agent-pod-template.yaml` (template, NOT Flux-managed): the pod
   shape to copy per agent — Deployment + 2Gi workspace PVC + own
   ServiceAccount with no RBAC. `sleep infinity` on
   python:3.13-slim (multi-arch digest pin); the agent software
   arrives with step 6.
+
+## Cluster reads: via the broker, never direct
+
+Agent pods do NOT call k8s-mcp directly. That server uses one
+read-only ServiceAccount for every caller, so it cannot tell agents
+apart or enforce per-agent grants (Calum's review on PR #70). They
+call the cluster-read broker instead
+(`apps/cluster-read-broker`): it identifies the calling pod by its
+source IP, enforces that agent's namespace + tool grants from
+`grants.json`, and only then forwards to k8s-mcp. The broker is the
+only agent-side caller k8s-mcp admits. An agent with no grant record
+can identify but cannot call any tool.
+
+## Package installs: via the registry proxy, never direct
+
+There is no direct public egress from agent pods. `pip install`
+goes through the PyPI-only registry proxy (`apps/registry-proxy`):
+`PIP_INDEX_URL` in the pod template points pip at it, and the proxy
+only ever fetches pypi.org + files.pythonhosted.org. The old
+443-to-0.0.0.0/0 rule permitted public HTTPS generally and was
+removed in the PR #70 rework (Calum's review).
 
 ## Step 6 — spawning an agent
 
@@ -57,6 +79,23 @@ python3 apps/agents/spawn-agent.py --agent demo-task --retire  # delete pod/PVC/
   Supervisor `chatto` and its tool set; each task agent names its owner
   (Pocket ID username, same key space as `chatto-web-grants.json`), its
   supervisor, and its tools.
+- **Cluster-read grant (broker join point):** an agent granted
+  `k8s.read` gets a broker grant record as well — `spawn-agent.py`
+  writes it to `apps/cluster-read-broker/grants.json` (keyed by the
+  agent's name, which is its ServiceAccount name in `agents`), from
+  the agent's `k8s_read` scope in the registry (`namespaces`, `tools`
+  — k8s-mcp core tool names — and optional `cluster_tools`). The
+  spawner refuses to spawn a `k8s.read` agent with no `k8s_read`
+  scope, and `--retire` removes the record. The registry is the
+  user-facing grant; the broker table is the namespace scoping that
+  makes it enforceable per agent (see `apps/cluster-read-broker/
+  README.md`). No agent is granted `k8s.read` today, so the broker
+  table stays empty. Note the worker side is not in this step:
+  `task-agent.py` has no `k8s.read` handler yet — a `k8s.read` task
+  is answered `denied` as an unknown type until a later step wires
+  the worker to call the broker's MCP endpoint. The grant record is
+  the enforcement half; it must exist before that wiring lands, not
+  after.
 - **Pod template:** `task-agent-template.yaml` -- Deployment (1 replica,
   `python:3.13-slim` pinned, stdlib-only `task-agent.py`), 2Gi local-path
   workspace PVC, ServiceAccount with **no RBAC**. No per-agent
@@ -192,7 +231,7 @@ from the template in `agents`:
 
 - trivial command ran (`hostname`, `whoami` as uid 1000, `ls`).
 - package install worked: `pip install --target=/workspace/.local`
-  reached PyPI through the 443 registry egress, and the installed
+  reached PyPI through the registry proxy, and the installed
   package imported.
 - workspace persisted: a file written to /workspace survived the
   pod being deleted and recreated (PVC reattached).
@@ -200,21 +239,50 @@ from the template in `agents`:
   service, and could NOT reach the Kubernetes API. The exact
   matrix is in the PR body.
 
+## Rework verification (4 Dec 2026, after the review changes)
+
+Pre-merge apply of the reworked branch, throwaway pod
+`verify-broker` from the template, plus a temporary grant record
+for it (removed afterwards, grants back to empty):
+
+- `pip install six` worked through the registry proxy (six 1.17.0
+  imported from /workspace/.local).
+- Direct public HTTPS denied (example.com, pypi.org), direct
+  k8s-mcp:8080 denied.
+- Broker: with no grant, `tools/call` denied; with a temporary
+  grant (namespaces [llm], tools [pods_list_in_namespace, pods_get,
+  resources_list]) the llm pod list came back, kube-system denied,
+  cluster-wide `pods_list` denied, Secret kind denied.
+- The broker audit log shows one JSON line per decision (agent,
+  tool, namespace, allow/deny, reason).
+- Two live findings, both handled in the branch: kube-router
+  enforces egress policy against the post-DNAT destination, so the
+  broker also needs thor 192.168.4.26:6443 (the API endpoint), not
+  just the ClusterIP; and Flux reverts manual changes to its managed
+  k8s-mcp/llm policies within one reconcile interval (~10m), so the
+  broker-to-k8s-mcp path only holds after merge (a spec.suspend patch
+  on the two Kustomizations did not hold — the field was unset again
+  afterwards — so the granted-call checks were run in the window
+  before the next reconcile).
+- The agent-to-llm model-endpoint admission was not re-proven in
+  this round, for the same Flux-revert reason; it is unchanged from
+  the original PR (verified then) and uses the same admission
+  construct as the broker/proxy paths proven here.
+
 ## Known limits (not hidden)
 
-- The 443 registry egress is an IP-range allowlist, not named
-  hosts: NetworkPolicy cannot name hosts. A registry proxy is the
-  future tightening.
 - Ingress is deny-all until the gateway (step 1) lands and adds
   its one exception. Agent-to-agent traffic goes via the bus.
 - NetworkPolicy is bidirectional: the egress allowlist here is
   necessary but not sufficient. Each granted tool service must
   also admit agent pods on ingress, or the call is refused at the
   target even though egress allows it (found live: the probe
-  could not reach the model endpoint or k8s-mcp until their
-  ingress policies gained an `agents` entry). Network admission
-  grants no authority by itself: the proxy API key and the MCP
-  server's RBAC still decide per call, and agent pods hold neither
+  could not reach the model endpoint until its ingress policy
+  gained an `agents` entry). The same applies in reverse for the
+  broker: agent pods are admitted to the broker, and the broker is
+  admitted to k8s-mcp — agents are not. Network admission grants
+  no authority by itself: the proxy API key and the broker's grant
+  table still decide per call, and agent pods hold neither
   credential.
 - The task-signing key is symmetric: anyone holding it can stamp
   tasks. That is the v1 stand-in until the step-1 gateway issues

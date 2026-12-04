@@ -25,7 +25,23 @@ Rules enforced here, before anything is created:
     superset (checked against the registry's supervisor entry);
   - every tool must be in the registry's tool_vocabulary;
   - the name must be a valid DNS label (it becomes Deployment / PVC /
-    ServiceAccount names and the NATS subject).
+    ServiceAccount names and the NATS subject);
+  - an agent granted `k8s.read` must carry its broker scoping in the
+    registry (`k8s_read`: namespaces + k8s-mcp tool names, optional
+    cluster_tools) -- without it the spawner refuses, because an
+    unscoped cluster-read grant is unenforceable.
+
+Cluster reads go through the grant-enforcing broker, never direct to
+k8s-mcp (apps/cluster-read-broker/README.md): the broker identifies
+the calling pod by source IP and enforces that agent's namespace +
+tool grants before forwarding. So spawning an agent granted `k8s.read`
+also writes its broker grant record to
+apps/cluster-read-broker/grants.json (keyed by the agent's name, which
+is its ServiceAccount name in `agents`); retiring the agent removes
+the record again. The registry is the user-facing grant; the broker
+table is the scoping that makes it enforceable per agent. An agent
+with no `k8s.read` gets no record -- and a stale record for an agent
+that lost the grant is removed on the next spawn.
 
 Retiring (--retire) deletes the pod, PVC and ServiceAccount for that
 agent. The workspace PVC is deleted by design: the conversation
@@ -56,6 +72,75 @@ DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 def load_registry(path):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def _string_list(value, what):
+    if not isinstance(value, list) or not value or \
+            not all(isinstance(v, str) and v for v in value):
+        raise SystemExit(f"{what} must be a non-empty list of names")
+    return list(value)
+
+
+def k8s_read_scope(entry, name):
+    """Broker scoping for a `k8s.read` agent, from the registry entry.
+
+    Returns the grant record (namespaces / tools / cluster_tools) or
+    None when the agent is not granted `k8s.read`. Refuses when the
+    agent IS granted it but carries no usable scope: the broker can
+    only enforce a grant that names namespaces and tools, and an
+    unscoped record would deny everything while looking granted.
+    """
+    if "k8s.read" not in entry.get("tools", []):
+        return None
+    scope = entry.get("k8s_read")
+    if not isinstance(scope, dict):
+        raise SystemExit(
+            f"refusing to spawn {name!r}: it is granted k8s.read but has "
+            "no k8s_read scope in the registry (namespaces + tools) -- "
+            "the broker grant record cannot be written without it"
+        )
+    return {
+        "namespaces": _string_list(scope.get("namespaces"), f"{name!r} k8s_read.namespaces"),
+        "tools": _string_list(scope.get("tools"), f"{name!r} k8s_read.tools"),
+        "cluster_tools": _string_list(scope.get("cluster_tools"), f"{name!r} k8s_read.cluster_tools")
+        if scope.get("cluster_tools") is not None else [],
+    }
+
+
+def load_grants(path):
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), dict):
+        raise SystemExit(f"broker grants file {path!r} is not an agents table")
+    return data
+
+
+def save_grants(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def sync_broker_grant(grants_path, name, scope):
+    """Write (or remove) this agent's broker grant record.
+
+    scope None means the agent holds no k8s.read: any stale record for
+    it is removed, so a grant never outlives the registry entry.
+    """
+    grants = load_grants(grants_path)
+    agents = grants["agents"]
+    if scope is None:
+        if name in agents:
+            del agents[name]
+            save_grants(grants_path, grants)
+            print(f"removed stale broker grant record for {name!r} "
+                  f"(no k8s.read in the registry)")
+        return
+    agents[name] = scope
+    save_grants(grants_path, grants)
+    print(f"wrote broker grant record for {name!r}: "
+          f"namespaces={scope['namespaces']} tools={scope['tools']} "
+          f"cluster_tools={scope['cluster_tools']}")
 
 
 def validate(registry, name):
@@ -116,6 +201,9 @@ def main(argv=None):
     parser.add_argument("--agent", required=True)
     parser.add_argument("--registry", default=os.path.join(HERE, "agents-registry.json"))
     parser.add_argument("--template", default=os.path.join(HERE, "task-agent-template.yaml"))
+    parser.add_argument("--grants", default=os.path.normpath(
+        os.path.join(HERE, "..", "cluster-read-broker", "grants.json")),
+        help="broker grant table (apps/cluster-read-broker/grants.json)")
     parser.add_argument("--out-dir", default=os.path.join(HERE, "spawned"))
     parser.add_argument("--apply", action="store_true",
                         help="also kubectl apply the rendered manifests now (pre-merge verification only)")
@@ -125,6 +213,7 @@ def main(argv=None):
 
     registry = load_registry(args.registry)
     entry, supervisor = validate(registry, args.agent)
+    scope = k8s_read_scope(entry, args.agent)
     out_file = os.path.join(args.out_dir, args.agent, "agent.yaml")
 
     if args.retire:
@@ -139,6 +228,9 @@ def main(argv=None):
                      "-l", f"agent={args.agent}", "--ignore-not-found"])
         if os.path.isdir(os.path.dirname(out_file)):
             shutil.rmtree(os.path.dirname(out_file))
+        # A retired agent keeps no broker grant: a future agent reusing
+        # the name must earn its own record from the registry.
+        sync_broker_grant(args.grants, args.agent, None)
         print(f"retired {args.agent} (workspace PVC deleted by design)")
         return 0
 
@@ -148,22 +240,32 @@ def main(argv=None):
         fh.write(rendered)
     print(f"wrote {os.path.relpath(out_file, REPO_ROOT)}")
     # Register the rendered file in the app kustomization so Flux applies
-    # it with the PR (kustomize only builds listed resources).
+    # it with the PR (kustomize only builds listed resources). Only when
+    # the rendered file lives under apps/agents: a foreign --out-dir
+    # (tests) must not get a bogus relative path into the kustomization.
     kust_path = os.path.join(HERE, "kustomization.yaml")
     rel = os.path.relpath(out_file, HERE)
-    with open(kust_path, encoding="utf-8") as fh:
-        kust = fh.read()
-    if rel not in kust:
-        kust = kust.replace(
-            "resources:\n  - agents.yaml\n",
-            f"resources:\n  - agents.yaml\n  - {rel}\n",
-            1,
-        )
-        with open(kust_path, "w", encoding="utf-8") as fh:
-            fh.write(kust)
-        print(f"added {rel} to apps/agents/kustomization.yaml")
+    if rel.startswith(".." + os.sep) or os.path.isabs(rel):
+        print(f"not registered in kustomization.yaml: {rel} is outside "
+              f"apps/agents (custom --out-dir)")
+    else:
+        with open(kust_path, encoding="utf-8") as fh:
+            kust = fh.read()
+        if rel not in kust:
+            kust = kust.replace(
+                "resources:\n  - agents.yaml\n",
+                f"resources:\n  - agents.yaml\n  - {rel}\n",
+                1,
+            )
+            with open(kust_path, "w", encoding="utf-8") as fh:
+                fh.write(kust)
+            print(f"added {rel} to apps/agents/kustomization.yaml")
     print(f"  owner: {entry['owner']}  supervisor: {supervisor['name']}  "
           f"tools: {', '.join(entry['tools'])}")
+    # Broker join point: a k8s.read agent gets its grant record (or a
+    # stale one is removed when the grant went away). No k8s.read
+    # today for demo-task, so grants.json stays empty.
+    sync_broker_grant(args.grants, args.agent, scope)
     if args.apply:
         kubectl(["apply", "-f", out_file])
         print(f"applied {args.agent} to the cluster")
