@@ -1,0 +1,502 @@
+# Admin broker v1 (design doc sections 7, 10 step 5): gated SSH to
+# nodes and direct cluster writes, admin-only (Calum, per
+# admin-grants.json). The agent never gets a key or kubectl
+# credentials — this Deployment is the only thing that holds them.
+# See broker.py for the auth, grant-check, allowlist and audit rules.
+#
+# Image: stock python:3.12-slim, linux/arm64 manifest pinned by digest
+# (thor is aarch64, the amd64 manifest fails here with exec format
+# error). The pod is pinned to thor below, so the arm64 pin is
+# consistent. The code is stdlib-only
+# and arrives via ConfigMap from Git, the same pattern as chatto-web.
+#
+# SSH transport: the broker runs its own tailscaled in userspace
+# mode (no NET_ADMIN, runs as nobody) from the init-copied binaries
+# in /tailscale-bin, and brings it up with TAILSCALE_AUTHKEY. That
+# key and the tag it advertises (tag:admin-broker) are the two
+# out-of-band pieces that make SSH work in-cluster; both are pending
+# admin-console steps, listed in the PR body. Without them the pod
+# still starts its HTTP server but /readyz reports the tailscale
+# problem and no SSH call can run. The pending ACL must grant
+# tag:admin-broker SSH as root to thor, slate and flint only — no
+# other hosts, no other users. Root is required by exactly two SSH
+# templates (systemctl restart k3s-agent / lab-flint-fans); every
+# other template is a read-only host diagnostic. There is no
+# kubectl-over-SSH template: cluster reads go through /v1/kubectl,
+# under the namespace-scoped RBAC below, never through a root shell
+# on a node.
+#
+# Secrets are created out-of-band, never in Git:
+#   admin-broker/admin-broker-secrets (keys api-key, forward-jwt-secret)
+#     api-key: the broker API key a calling platform component
+#       presents. Must differ from every other key in the cluster.
+#     forward-jwt-secret: the SAME value as
+#       family-agent/chatto-web-secrets forward-jwt-secret — the
+#       shared secret for the X-OpenWebUI-User-Jwt header.
+#   admin-broker/admin-broker-identity (key identity.json)
+#     {"emails": {"<Open WebUI account email>": "<Pocket ID username>"}}
+#     Same content as family-agent/chatto-web-identity. No number in
+#     Git; the file itself lives only in the Secret.
+#   admin-broker/admin-broker-tailscale (key authkey)
+#     An ephemeral Tailscale auth key, created in the admin console,
+#     tagged tag:admin-broker. The Tailscale ACL must also allow
+#     tag:admin-broker to SSH as root to thor, slate and flint;
+#     without that rule the broker's SSH calls are refused by
+#     Tailscale itself. Both are admin-console steps (pending).
+# Audit log: JSON lines to stdout and to /data/audit.log on the PVC
+# below (1Gi local-path, not in the backup allowlist). Who, what
+# shape, allowed/denied, exit code — never tokens or manifest bodies.
+#
+# NetworkPolicy is enforced cluster-wide by kube-router, so the
+# policies below are real enforcement, not defence-in-depth: only
+# the Open WebUI pod may call the broker, and the broker's egress
+# is DNS, the Kubernetes API, Pocket ID, and 443 to the internet
+# for tailscaled (control plane + DERP). Open WebUI is the supported
+# caller — the same precedent as k8s-mcp-from-openwebui, and the
+# broker's web auth path (broker API key + Open WebUI forward JWT)
+# is built for it. The agent gateway from unmerged #63 was reverted
+# and is not a caller; agent pods calling the broker directly is a
+# later step, when a gateway or agent caller exists to wire in.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: admin-broker
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: admin-broker-audit
+  namespace: admin-broker
+  annotations:
+    lab.mulac/accepted: local-path RWO for the broker audit log; this PVC is not in the backup allowlist
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The broker makes Kubernetes API calls, so this ServiceAccount is
+# bound to one Role per namespace it may touch — family-agent and
+# llm — and nothing else. There is no ClusterRole and no
+# cluster-scoped grant of any kind: no nodes, no namespaces, no
+# Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds, no
+# pods/exec, pods/attach, pods/portforward, nodes/proxy or
+# pods/proxy, no wildcards. In each namespace the Role allows
+# get/list/watch on the read kinds and get on pods/log, patch on
+# Deployments limited by resourceNames to the named workloads the
+# broker may restart, and delete on pods (the broker itself only
+# deletes pods of those named workloads — see broker.py).
+# There is deliberately no create, update or delete on any workload
+# kind: the broker cannot apply a workload at all in v1. Creating
+# workloads is the privilege-escalation path (a submitted workload
+# can read namespace secrets and use service-account privileges),
+# so new or changed workloads go through GitOps/Flux, never through
+# this broker. The broker's own allowlist (broker.py) is narrower
+# still: reads outside family-agent/llm, restarts of anything but
+# the named workloads, and pod deletes outside those workloads are
+# refused before RBAC is ever consulted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: admin-broker
+  namespace: admin-broker
+automountServiceAccountToken: true
+---
+# family-agent: the broker may read the namespace and restart /
+# delete pods of the family-agent Deployment (Chatto itself).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: admin-broker
+  namespace: family-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, events, persistentvolumeclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [family-agent]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin-broker
+  namespace: family-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: admin-broker
+subjects:
+  - kind: ServiceAccount
+    name: admin-broker
+    namespace: admin-broker
+---
+# llm: the broker may read the namespace and restart / delete pods
+# of the inference-proxy and vllm Deployments.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: admin-broker
+  namespace: llm
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, events, persistentvolumeclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [inference-proxy, vllm]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin-broker
+  namespace: llm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: admin-broker
+subjects:
+  - kind: ServiceAccount
+    name: admin-broker
+    namespace: admin-broker
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-broker
+  namespace: admin-broker
+  labels:
+    app: admin-broker
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path audit PVC binds to that node
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO audit volume: never two pods at once
+  selector:
+    matchLabels:
+      app: admin-broker
+  template:
+    metadata:
+      labels:
+        app: admin-broker
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      serviceAccountName: admin-broker
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      # The tailscale image ships the tailscale + tailscaled binaries.
+      # Copy them into a shared emptyDir so the python container can
+      # exec them; the python image has no tailscale binary of its own.
+      initContainers:
+        - name: copy-tailscale
+          image: ghcr.io/tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - cp /usr/local/bin/tailscale /usr/local/bin/tailscaled /tailscale-bin/ && ls -l /tailscale-bin/
+          volumeMounts:
+            - name: tailscale-bin
+              mountPath: /tailscale-bin
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: broker
+          image: python:3.12-slim@sha256:d85015f061f0c189e6cc615135bf107d344b9eedcfaaf9d13c45aca0377c6a35
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/broker.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PORT
+              value: "8080"
+            - name: GRANTS_PATH
+              value: /config/admin-grants.json
+            - name: IDENTITY_PATH
+              value: /identity/identity.json
+            - name: AUDIT_PATH
+              value: /data/audit.log
+            - name: POCKET_ID_EXPECTED_AUD
+              value: https://admin-broker.tail1bf2c0.ts.net
+            - name: TAILSCALE_BIN
+              value: /tailscale-bin/tailscale
+            - name: TAILSCALE_SOCKET
+              value: /ts-state/tailscaled.sock
+            - name: TAILSCALE_STATE
+              value: /ts-state/tailscaled.state
+            - name: BROKER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: admin-broker-secrets
+                  key: api-key
+                  optional: true
+            - name: FORWARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: admin-broker-secrets
+                  key: forward-jwt-secret
+                  optional: true
+            - name: TAILSCALE_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: admin-broker-tailscale
+                  key: authkey
+                  optional: true
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: identity
+              mountPath: /identity
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            - name: tailscale-bin
+              mountPath: /tailscale-bin
+              readOnly: true
+            - name: ts-state
+              mountPath: /ts-state
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status == 200 else 1)
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status == 200 else 1)
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - >-
+                  import urllib.request, sys;
+                  sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: admin-broker-config
+        - name: identity
+          secret:
+            secretName: admin-broker-identity
+            optional: true
+        - name: data
+          persistentVolumeClaim:
+            claimName: admin-broker-audit
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        # The two binaries are ~73MB together (tailscale 32MB,
+        # tailscaled 41MB); the limit must clear that with headroom.
+        - name: tailscale-bin
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: ts-state
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://admin-broker.admin-broker.svc.cluster.local:8080 (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: admin-broker
+  namespace: admin-broker
+spec:
+  selector:
+    app: admin-broker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the Open WebUI pod may call the broker. Nothing else in the
+# cluster can reach it — the broker's callers are web users acting
+# through Open WebUI, never agents directly (no gateway exists to
+# call it yet; see the header note).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: admin-broker-from-openwebui
+  namespace: admin-broker
+spec:
+  podSelector:
+    matchLabels:
+      app: admin-broker
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8080
+---
+# Egress from the broker pod. DNS is the cluster resolver.
+#
+# The Kubernetes API is reached as https://kubernetes.default.svc
+# (ClusterIP 10.43.0.1:443), but kube-proxy DNATs that to a node IP
+# on 6443 — and the policy enforcer sees the post-DNAT destination,
+# so the ClusterIP rule alone does NOT admit the API (proven live:
+# connection refused until the 6443 rule below was added). The two
+# API rules together cover both forms; 6443 is the API port, nothing
+# else in the lab listens on it.
+#
+# The 100.64.0.0/10:443 rule is Pocket ID itself
+# (id.tail1bf2c0.ts.net, a tailnet address, no DNAT): the broker
+# fetches the JWKS from the issuer over the tailnet, because
+# pocket-id-ingress admits only the tailscale namespace in-cluster
+# and no consumer pod can reach the pocket-id Service (proven live).
+# There is deliberately no rule for the pocket-id Service — it
+# would not work. The 0.0.0.0/0:443 rule is tailscaled only
+# (control plane + DERP); the broker container itself dials nothing
+# else. SSH to nodes goes through tailscaled, not pod egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: admin-broker-egress
+  namespace: admin-broker
+spec:
+  podSelector:
+    matchLabels:
+      app: admin-broker
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
