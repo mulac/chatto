@@ -82,7 +82,9 @@ def main():
     )
 
     s, err, text = tool_text("monitoring_power")
-    record("monitoring_power returns per-node watts", s == 200 and not err and "W" in text and "thor" in text, f"status={s} err={err}")
+    # Thor reports no lab_power_watts series in VictoriaMetrics (only
+    # slate and flint do), so require those two nodes, not thor.
+    record("monitoring_power returns per-node watts", s == 200 and not err and "W" in text and "slate" in text and "flint" in text, f"status={s} err={err}")
     s, err, text = tool_text("monitoring_power", {"node": "flint"})
     lines = [l for l in text.splitlines() if "W" in l]
     record("monitoring_power node=flint returns flint only", s == 200 and not err and lines and all("flint" in l for l in lines), f"series={len(lines)}")

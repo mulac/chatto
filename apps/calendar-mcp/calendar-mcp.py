@@ -444,6 +444,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def do_DELETE(self):
+        # MCP session termination. This server is stateless, so there
+        # is nothing to tear down; 204 says so cleanly instead of the
+        # default 501 (the Open WebUI client logs a warning on 501).
+        try:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _sse_stream(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
