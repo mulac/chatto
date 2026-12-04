@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - agents.yaml
+  - spawned/demo-task/agent.yaml
+configMapGenerator:
+  # Grant record in Git (design doc section 4): who may use which agents
+  # with which tools. The spawner and the workers read this, not a Secret.
+  - name: agents-registry
+    namespace: agents
+    files:
+      - registry.json=agents-registry.json
+  # Task-agent code, mounted read-only into every spawned pod.
+  # ConfigMap changes roll spawned pods because kustomize hashes the name.
+  - name: agent-code
+    namespace: agents
+    files:
+      - task-agent.py
+      - memory.py

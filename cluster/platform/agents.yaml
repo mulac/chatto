@@ -1,0 +1,19 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agents
+  namespace: flux-system
+spec:
+  path: ./apps/agents
+  # The agents namespace holds task-agent workspace PVCs. Prune would
+  # delete them with the namespace, same reasoning as family-agent.
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 10m
+  dependsOn:
+    - name: nats
+    - name: family-agent
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

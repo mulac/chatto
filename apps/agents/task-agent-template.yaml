@@ -1,0 +1,197 @@
+# Task-agent pod template -- DO NOT apply directly and DO NOT list in a
+# kustomization. Rendered by spawn-agent.py from an entry in
+# agents-registry.json, which fills in the __PLACEHOLDERS__ below.
+#
+# Spawning an agent (design doc section 8) is these four objects plus the
+# grant record in Git:
+#   - Deployment: one pod, the agent's shell/workspace. Stock
+#     python:3.13-slim (same pinned digest as the chatto-web sidecar),
+#     stdlib-only task-agent.py from the agent-code ConfigMap.
+#   - PersistentVolumeClaim: 1Gi local-path workspace. The pod is
+#     replaceable; the PVC is the persistent bit. Retiring the agent
+#     deletes the PVC by design (the conversation log is the durable
+#     record, design section 5.1).
+#   - ServiceAccount: named, with no RoleBinding -- the agent has no
+#     Kubernetes API access at all. automountServiceAccountToken is false.
+#   - NetworkPolicy: deny all ingress; egress only to cluster DNS and to
+#     NATS (dev namespace, port 4222). No internet, no API server, no
+#     other namespace. A task agent talks to the bus and nothing else.
+#
+# This template is the minimal pod shape step 3 (sandbox runner) will
+# also need. Step 3 does not exist as a PR yet (checked 4 Dec 2026: open
+# PRs are #66, #63, #52 only), so this PR defines the shape here; when
+# step 3 lands, the two should converge on one template rather than
+# drifting apart -- see apps/agents/README.md.
+#
+# Rendered by spawn-agent.py from an entry in agents-registry.json.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-__AGENT_NAME__-workspace
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: __AGENT_NAME__
+  annotations:
+    lab.mulac/accepted: local-path RWO workspace for one task agent; deleted when the agent is retired
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-__AGENT_NAME__
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: __AGENT_NAME__
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-__AGENT_NAME__
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: __AGENT_NAME__
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one workspace volume: never two writers
+  selector:
+    matchLabels:
+      app: task-agent
+      agent: __AGENT_NAME__
+  template:
+    metadata:
+      labels:
+        app: task-agent
+        agent: __AGENT_NAME__
+    spec:
+      serviceAccountName: agent-__AGENT_NAME__
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/task-agent.py"]
+          env:
+            - name: AGENT_NAME
+              value: __AGENT_NAME__
+            - name: AGENT_OWNER
+              value: __OWNER__
+            - name: AGENT_SUPERVISOR
+              value: __SUPERVISOR__
+            - name: AGENT_TOOLS
+              value: '__TOOLS_JSON__' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: NATS_URL
+              value: "nats://nats.dev.svc.cluster.local:4222"
+            - name: MEMORY_DIR
+              value: /workspace/memory
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          volumeMounts:
+            - name: code
+              mountPath: /config
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp-volume
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: code
+          configMap:
+            name: agent-code
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-__AGENT_NAME__-workspace
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 64Mi
+---
+# No ingress at all for task agents: they initiate outbound to NATS and
+# answer on the bus; nothing ever connects to them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-__AGENT_NAME__
+  namespace: agents
+spec:
+  podSelector:
+    matchLabels:
+      app: task-agent
+      agent: __AGENT_NAME__
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+      ports:
+        - protocol: TCP
+          port: 4222

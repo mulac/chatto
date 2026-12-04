@@ -1,0 +1,26 @@
+# Agents namespace (design doc section 8; build order step 6).
+#
+# One namespace for all spawned task agents. The supervisor (Chatto)
+# stays in family-agent; task agents live here so their isolation is
+# visible in one place and their NetworkPolicies are uniform.
+# Pod Security Standards: restricted, like family-agent.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# Namespace-wide deny-ingress: nothing may connect to any pod here.
+# Task agents initiate outbound to NATS only (see the per-agent policy
+# in task-agent-template.yaml); they are never dialled.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-deny-ingress
+  namespace: agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
