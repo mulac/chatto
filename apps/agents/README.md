@@ -33,9 +33,10 @@ never narrow it.
 - `agents.yaml` (Flux-managed): the `agents` namespace, a
   ResourceQuota, a LimitRange, and the namespace-wide
   `agents-default-deny` NetworkPolicy. It applies to every agent
-  pod: ingress deny-all, egress allowlist only (DNS, the llm model
-  endpoint :8080, the read-only k8s-mcp tool :8080, and 443 to
-  package registries outside the private ranges).
+  pod: ingress deny-all, egress allowlist only (DNS, the NATS
+  agent-events bus :4222, the llm model endpoint :8080, the
+  read-only k8s-mcp tool :8080, and 443 to package registries
+  outside the private ranges).
 - `agent-pod-template.yaml` (template, NOT Flux-managed): the pod
   shape to copy per agent — Deployment + 2Gi workspace PVC + own
   ServiceAccount with no RBAC. `sleep infinity` on

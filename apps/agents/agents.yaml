@@ -4,9 +4,13 @@
 # Security, ResourceQuota, LimitRange) and `agents-default-deny`, a
 # namespace-wide NetworkPolicy applying to every agent pod.
 # Ingress: deny all (the gateway exception arrives with step 1).
-# Egress allowlist only: DNS, llm/inference-proxy :8080, k8s-mcp
-# :8080, and 443 to package registries outside the private ranges
-# (same except-list as family-agent-egress). NOT allowed: the
+# Egress allowlist only: DNS, the NATS agent-events bus (dev :4222 --
+# agent-to-agent traffic goes via the bus, and step 6 workers consume
+# tasks from it; added when step 6's per-agent NetworkPolicy was
+# removed in the PR #67 rework, because the namespace policy is the
+# single place agent egress is decided), llm/inference-proxy :8080,
+# k8s-mcp :8080, and 443 to package registries outside the private
+# ranges (same except-list as family-agent-egress). NOT allowed: the
 # Kubernetes API, any other in-cluster Service, the LAN, Tailscale.
 # The pod template itself is agent-pod-template.yaml (not applied
 # by Flux). No Ingress, no Funnel, no secrets in Git; agent pods
@@ -95,6 +99,20 @@ spec:
           podSelector:
             matchLabels:
               app: inference-proxy
+    # Agent-events bus (NATS). Every agent pod may reach it: delegation
+    # goes via the bus, and step 6 workers consume tasks from it. Same
+    # podSelector the per-agent policy in step 6 used before it was
+    # removed in the PR #67 rework.
+    - ports:
+        - port: 4222
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
     # Read-only cluster tool (the one granted tool service today).
     - ports:
         - port: 8080
