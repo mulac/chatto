@@ -24,6 +24,4 @@ resources:
   - monitoring-scrapes.yaml
   - nvidia-device-plugin.yaml
   - dcgm-exporter.yaml
-  - agents.yaml
-  - agent-sandbox.yaml
   - ../../sources

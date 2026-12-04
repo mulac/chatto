@@ -29,7 +29,8 @@
 # user may use `ssh` or `cluster-write`. Calum only, in v1.
 #
 # Authorization is enforced here AND by RBAC (the pod's ServiceAccount
-# can only do what the ClusterRole allows) AND by the allowlists below.
+# can only do what the namespace-scoped Roles allow) AND by the
+# allowlists below.
 # A request that fails any layer is refused and audited; nothing is
 # executed for a non-admin identity.
 #
@@ -41,19 +42,28 @@
 # identity is the credential, via the tailscaled it supervises (see
 # ensure_tailscale). When the broker runs on a host whose own daemon
 # is already up (the thor test run), it uses that daemon instead.
+# SSH is a separate tool from cluster-write, with its own grant:
+# a user granted one is not granted the other. There is no kubectl
+# template: cluster reads go through /v1/kubectl under the
+# namespace-scoped RBAC, never through a root shell on a node.
 #
 # Cluster writes: structured JSON ops over the Kubernetes API using
 # the pod's ServiceAccount token (or KUBECONFIG when set, for the
 # thor test run). No kubectl binary is involved. Ops in v1:
-#   get            read-only, fixed kind list, never Secrets/ConfigMaps
-#   rollout-restart  Deployment/StatefulSet/DaemonSet, patch only
-#   apply          one object, kinds Deployment/StatefulSet/DaemonSet/
-#                  Service/ConfigMap, host-escape fields rejected
-#   delete-pod     one pod (restart-by-delete), never in kube-system
-#                  or flux-system
-# Mutating ops are refused in kube-system and flux-system in v1.
-# Nothing else exists: no exec, no port-forward, no proxy, no
-# arbitrary apply, no delete of anything but a single pod.
+#   get            read-only, namespaced kinds, family-agent and llm
+#                  only, never Secrets/ConfigMaps, never cluster-wide
+#   rollout-restart  a named workload only (see ALLOWED_WORKLOADS),
+#                  patch only
+#   delete-pod     one pod of a named workload only (pod name must
+#                  belong to that workload), family-agent/llm only
+# There is no apply op in v1: the broker cannot create or replace
+# a workload at all. Workload creation is the privilege-escalation
+# path (a submitted workload can read namespace secrets and use
+# service-account privileges), so new or changed workloads go
+# through GitOps/Flux, never through this broker. Mutating ops are
+# refused outside the allowed namespaces. Nothing else exists: no
+# exec, no port-forward, no proxy, no arbitrary apply, no delete of
+# anything but a single pod of a named workload.
 #
 # Audit: one JSON line per decision to stdout and to AUDIT_PATH
 # (PVC). Who, which tool, what shape, allowed/denied, exit code,
@@ -112,12 +122,24 @@ RATE_PER_HOUR = 60
 
 ALLOWED_NODES = {"thor", "slate", "flint"}
 # systemctl units the broker may query or restart. k3s (the control
-# plane itself) is deliberately NOT restartable through the broker in
-# v1; k3s-agent restarts are the known-safe path (see design notes).
-SSH_STATUS_UNITS = {"k3s", "k3s-agent", "lab-flint-fans"}
+# plane itself) is deliberately NOT restartable — or even statusable —
+# through the broker in v1; k3s-agent restarts are the known-safe path
+# (see design notes). Only the two restart templates need root on the
+# node; every other template is a read-only host diagnostic.
+SSH_STATUS_UNITS = {"k3s-agent", "lab-flint-fans"}
 SSH_RESTART_UNITS = {"k3s-agent", "lab-flint-fans"}
-# Namespaces mutating ops are refused in, in v1.
-PROTECTED_NAMESPACES = {"kube-system", "flux-system"}
+# Namespaces the broker may touch at all, in v1 — and the named
+# workloads inside them it may restart or delete pods of. This is
+# the inner bound; the namespace-scoped Roles in admin-broker.yaml
+# are the outer bound (one Role per namespace, patch limited by
+# resourceNames to these workloads). Reads are refused outside
+# these namespaces, and there is no cluster-scoped read at all.
+ALLOWED_NAMESPACES = {"family-agent", "llm"}
+ALLOWED_WORKLOADS = {
+    ("family-agent", "deployment", "family-agent"),
+    ("llm", "deployment", "inference-proxy"),
+    ("llm", "deployment", "vllm"),
+}
 
 # ---------------------------------------------------------------- audit
 
@@ -511,11 +533,6 @@ def validate_ssh(node, command):
         ["uptime"],
         ["uname", "-a"],
         ["nvidia-smi"],
-        # kubectl over SSH works on a node with a kubeconfig (thor);
-        # slate/flint have none, so it fails there with kubectl's own
-        # connection error, faithfully returned.
-        ["kubectl", "get", "nodes"],
-        ["kubectl", "get", "pods", "-A"],
     ]
     if command in read_only:
         return command, False
@@ -641,45 +658,27 @@ def get_k8s_client():
 # ---------------------------------------------------------------- kubectl op validation
 
 READ_KINDS = {
-    "nodes": ("api", "/api/v1/nodes"),
-    "pods": ("api", "/api/v1/namespaces/{ns}/pods"),
-    "deployments": ("apps", "/apis/apps/v1/namespaces/{ns}/deployments"),
-    "statefulsets": ("apps", "/apis/apps/v1/namespaces/{ns}/statefulsets"),
-    "daemonsets": ("apps", "/apis/apps/v1/namespaces/{ns}/daemonsets"),
-    "replicasets": ("apps", "/apis/apps/v1/namespaces/{ns}/replicasets"),
-    "services": ("api", "/api/v1/namespaces/{ns}/services"),
-    "events": ("api", "/api/v1/namespaces/{ns}/events"),
-    "jobs": ("batch", "/apis/batch/v1/namespaces/{ns}/jobs"),
-    "cronjobs": ("batch", "/apis/batch/v1/namespaces/{ns}/cronjobs"),
-    "namespaces": ("api", "/api/v1/namespaces"),
+    "pods": "/api/v1/namespaces/{ns}/pods",
+    "deployments": "/apis/apps/v1/namespaces/{ns}/deployments",
+    "statefulsets": "/apis/apps/v1/namespaces/{ns}/statefulsets",
+    "daemonsets": "/apis/apps/v1/namespaces/{ns}/daemonsets",
+    "replicasets": "/apis/apps/v1/namespaces/{ns}/replicasets",
+    "services": "/api/v1/namespaces/{ns}/services",
+    "events": "/api/v1/namespaces/{ns}/events",
+    "jobs": "/apis/batch/v1/namespaces/{ns}/jobs",
+    "cronjobs": "/apis/batch/v1/namespaces/{ns}/cronjobs",
     "persistentvolumeclaims": (
-        "api",
-        "/api/v1/namespaces/{ns}/persistentvolumeclaims",
+        "/api/v1/namespaces/{ns}/persistentvolumeclaims"
     ),
 }
-NAMESPACED_READ = {
-    "pods",
-    "deployments",
-    "statefulsets",
-    "daemonsets",
-    "replicasets",
-    "services",
-    "events",
-    "jobs",
-    "cronjobs",
-    "persistentvolumeclaims",
-}
+# Every readable kind is namespaced, and only in ALLOWED_NAMESPACES.
+# There is no cluster-scoped read (no nodes, no namespaces, no
+# pods across all namespaces): cluster-wide reads belong to the
+# read-only tools (step 2), not to this break-glass broker.
 RESTART_KINDS = {
     "deployment": "/apis/apps/v1/namespaces/{ns}/deployments/{name}",
     "statefulset": "/apis/apps/v1/namespaces/{ns}/statefulsets/{name}",
     "daemonset": "/apis/apps/v1/namespaces/{ns}/daemonsets/{name}",
-}
-APPLY_KINDS = {
-    ("apps/v1", "Deployment"): "/apis/apps/v1/namespaces/{ns}/deployments",
-    ("apps/v1", "StatefulSet"): "/apis/apps/v1/namespaces/{ns}/statefulsets",
-    ("apps/v1", "DaemonSet"): "/apis/apps/v1/namespaces/{ns}/daemonsets",
-    ("v1", "Service"): "/api/v1/namespaces/{ns}/services",
-    ("v1", "ConfigMap"): "/api/v1/namespaces/{ns}/configmaps",
 }
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
@@ -692,53 +691,37 @@ def _check_name(value, what="name"):
     return value
 
 
-def _check_namespace(ns, mutating=False):
+def _check_namespace(ns):
+    """Namespace must be one the broker may touch, in v1."""
     _check_name(ns, "namespace")
-    if mutating and ns in PROTECTED_NAMESPACES:
-        raise Denied("mutating ops are refused in " + ns, 403)
+    if ns not in ALLOWED_NAMESPACES:
+        raise Denied("namespace is not broker-accessible", 403)
     return ns
 
 
-def validate_pod_template(spec, where):
-    """Reject host-escape fields in a pod template spec."""
-    if not isinstance(spec, dict):
-        raise Denied("invalid pod spec in " + where, 400)
-    for field in ("hostNetwork", "hostPID", "hostIPC"):
-        if spec.get(field) is True:
-            raise Denied(where + " sets " + field, 403)
-    for vol in spec.get("volumes") or []:
-        if isinstance(vol, dict) and "hostPath" in vol:
-            raise Denied(where + " uses a hostPath volume", 403)
-    for key in ("containers", "initContainers", "ephemeralContainers"):
-        for c in spec.get(key) or []:
-            if not isinstance(c, dict):
-                raise Denied("invalid container in " + where, 400)
-            if not isinstance(c.get("image"), str) or not c.get("image"):
-                raise Denied("container without an image in " + where, 400)
-            sc = c.get("securityContext") or {}
-            if isinstance(sc, dict) and sc.get("privileged") is True:
-                raise Denied(where + " requests a privileged container", 403)
-            for p in c.get("ports") or []:
-                if isinstance(p, dict) and p.get("hostPort"):
-                    raise Denied(where + " requests a hostPort", 403)
+def _check_workload(ns, kind, name):
+    """(namespace, kind, name) must be a named workload, in v1."""
+    if (ns, kind, name) not in ALLOWED_WORKLOADS:
+        raise Denied("workload is not broker-restartable", 403)
+    return name
 
 
-def validate_apply_manifest(manifest):
-    """Validate one object to apply. Returns (collection_path, ns, name)."""
-    if not isinstance(manifest, dict):
-        raise Denied("manifest must be a JSON object", 400)
-    key = (manifest.get("apiVersion"), manifest.get("kind"))
-    if key not in APPLY_KINDS:
-        raise Denied("kind is not applyable through the broker", 403)
-    meta = manifest.get("metadata")
-    if not isinstance(meta, dict):
-        raise Denied("manifest needs metadata", 400)
-    ns = _check_namespace(meta.get("namespace") or "", mutating=True)
-    name = _check_name(meta.get("name") or "")
-    if manifest["kind"] in ("Deployment", "StatefulSet", "DaemonSet"):
-        template = ((manifest.get("spec") or {}).get("template") or {}).get("spec")
-        validate_pod_template(template, manifest["kind"] + "/" + name)
-    return APPLY_KINDS[key].format(ns=ns), ns, name
+def _pod_of_allowed_workload(ns, name):
+    """Pod name must belong to a named workload in this namespace.
+
+    Kubernetes names a workload's pods from the workload name:
+    Deployment <name>-<hash>-<suffix>, StatefulSet <name>-<ordinal>,
+    DaemonSet <name>-<suffix>. A pod whose name is not the workload
+    name plus that suffix cannot be one of its pods. This is a
+    name-shape check, not a live owner lookup; the Role confines
+    pod deletes to the two allowed namespaces in any case.
+    """
+    for allowed_ns, _kind, workload in ALLOWED_WORKLOADS:
+        if allowed_ns == ns and (
+            name == workload or name.startswith(workload + "-")
+        ):
+            return name
+    raise Denied("pod is not part of a broker-managed workload", 403)
 
 
 def validate_kubectl_op(body):
@@ -750,14 +733,8 @@ def validate_kubectl_op(body):
         kind = body.get("kind")
         if kind not in READ_KINDS:
             raise Denied("kind is not readable through the broker", 403)
-        ns = body.get("namespace")
+        ns = _check_namespace(body.get("namespace") or "")
         name = body.get("name")
-        if kind in NAMESPACED_READ:
-            ns = _check_namespace(ns or "default")
-            if ns == "all" and kind != "pods":
-                raise Denied("namespace 'all' applies to pods only", 400)
-        elif ns is not None:
-            raise Denied("namespace does not apply to " + kind, 400)
         if name is not None:
             _check_name(name)
         return {"op": "get", "kind": kind, "namespace": ns, "name": name}
@@ -765,21 +742,14 @@ def validate_kubectl_op(body):
         kind = body.get("kind")
         if kind not in RESTART_KINDS:
             raise Denied("kind is not restartable through the broker", 403)
-        ns = _check_namespace(body.get("namespace") or "", mutating=True)
+        ns = _check_namespace(body.get("namespace") or "")
         name = _check_name(body.get("name") or "")
+        _check_workload(ns, kind, name)
         return {"op": "rollout-restart", "kind": kind, "namespace": ns, "name": name}
-    if op == "apply":
-        path, ns, name = validate_apply_manifest(body.get("manifest"))
-        return {
-            "op": "apply",
-            "manifest": body["manifest"],
-            "path": path,
-            "namespace": ns,
-            "name": name,
-        }
     if op == "delete-pod":
-        ns = _check_namespace(body.get("namespace") or "", mutating=True)
+        ns = _check_namespace(body.get("namespace") or "")
         name = _check_name(body.get("name") or "")
+        _pod_of_allowed_workload(ns, name)
         return {"op": "delete-pod", "namespace": ns, "name": name}
     raise Denied("unknown or missing op", 400)
 
@@ -788,15 +758,7 @@ def run_kubectl_op(op):
     """Execute a validated op. Returns (status, result_dict)."""
     client = get_k8s_client()
     if op["op"] == "get":
-        _, base = READ_KINDS[op["kind"]]
-        if op["kind"] == "nodes":
-            path = "/api/v1/nodes"
-        elif op["kind"] == "namespaces":
-            path = "/api/v1/namespaces"
-        elif op["kind"] == "pods" and op["namespace"] == "all":
-            path = "/api/v1/pods"
-        else:
-            path = base.format(ns=op["namespace"])
+        path = READ_KINDS[op["kind"]].format(ns=op["namespace"])
         if op.get("name"):
             path += "/" + op["name"]
         status, raw = client.request("GET", path)
@@ -828,32 +790,6 @@ def run_kubectl_op(op):
         if status >= 400:
             raise Denied("kubernetes API returned " + str(status), 502)
         return status, {"restarted": op["kind"] + "/" + op["name"]}
-    if op["op"] == "apply":
-        manifest = dict(op["manifest"])
-        meta = dict(manifest.get("metadata") or {})
-        path = op["path"]
-        status, existing = client.request_json(
-            "GET", path + "/" + op["name"]
-        )
-        if status == 200:
-            meta["resourceVersion"] = existing.get("metadata", {}).get(
-                "resourceVersion"
-            )
-            manifest["metadata"] = meta
-            status, _ = client.request_json(
-                "PUT", path + "/" + op["name"], manifest
-            )
-            action = "updated"
-        elif status == 404:
-            meta.pop("resourceVersion", None)
-            manifest["metadata"] = meta
-            status, _ = client.request_json("POST", path, manifest)
-            action = "created"
-        else:
-            raise Denied("kubernetes API returned " + str(status), 502)
-        if status >= 400:
-            raise Denied("kubernetes API returned " + str(status), 502)
-        return status, {"applied": action, "name": op["name"]}
     if op["op"] == "delete-pod":
         path = "/api/v1/namespaces/{ns}/pods/{name}".format(
             ns=op["namespace"], name=op["name"]
@@ -1150,12 +1086,6 @@ class Handler(BaseHTTPRequestHandler):
                     summary += " ns=" + op["namespace"]
                 if op.get("name"):
                     summary += " name=" + op["name"]
-            elif op["op"] == "apply":
-                summary += (
-                    " kind=" + op["manifest"].get("kind", "")
-                    + " ns=" + op["namespace"]
-                    + " name=" + op["name"]
-                )
             else:
                 summary += " ns=" + op.get("namespace", "") + " name=" + op.get("name", "")
             try:

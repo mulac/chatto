@@ -2,8 +2,8 @@
 
 Runs anywhere with python3, no network, no cluster, no secrets.
 Exercises only the pure validation/grant functions: the grant check,
-the SSH allowlist, the kubectl op validation and the manifest
-host-escape checks. Live behaviour is proven by
+the SSH allowlist, and the kubectl op validation (named workloads
+in the allowed namespaces only; there is no apply op in v1). Live behaviour is proven by
 verify-admin-broker.py on thor.
 
   python3 test-broker.py
@@ -80,8 +80,6 @@ for node, cmd in [
     ("flint", ["uptime"]),
     ("thor", ["uname", "-a"]),
     ("slate", ["nvidia-smi"]),
-    ("thor", ["kubectl", "get", "nodes"]),
-    ("slate", ["kubectl", "get", "pods", "-A"]),
     ("slate", ["systemctl", "status", "k3s-agent"]),
     ("flint", ["systemctl", "is-active", "lab-flint-fans"]),
     ("slate", ["systemctl", "restart", "k3s-agent"]),
@@ -97,6 +95,9 @@ for node, cmd, why in [
     ("slate", ["hostname", "&&", "id"], "extra argv"),
     ("slate", ["rm", "-rf", "/"], "destructive command"),
     ("slate", ["systemctl", "restart", "k3s"], "control-plane restart refused"),
+    ("slate", ["systemctl", "status", "k3s"], "control-plane status refused"),
+    ("thor", ["kubectl", "get", "nodes"], "no kubectl over SSH: cluster reads go through /v1/kubectl"),
+    ("slate", ["kubectl", "get", "pods", "-A"], "no kubectl over SSH: root shell must not bypass RBAC"),
     ("slate", ["systemctl", "restart", "ssh"], "unit not on allowlist"),
     ("slate", ["systemctl", "status", "k3s; id"], "unit injection"),
     ("slate", ["kubectl", "get", "secrets"], "secret read refused"),
@@ -116,36 +117,42 @@ check("ssh: hostname is classified as a read", is_write is False)
 # ---------------------------------------------------------------- kubectl ops
 
 check(
-    "kubectl: get nodes validates",
-    broker.validate_kubectl_op({"op": "get", "kind": "nodes"})["op"] == "get",
-)
-check(
-    "kubectl: get pods in a namespace validates",
+    "kubectl: get pods in an allowed namespace validates",
     broker.validate_kubectl_op(
         {"op": "get", "kind": "pods", "namespace": "family-agent"}
     )["namespace"]
     == "family-agent",
 )
 check(
-    "kubectl: get pods all namespaces validates",
+    "kubectl: get deployments in llm validates",
     broker.validate_kubectl_op(
-        {"op": "get", "kind": "pods", "namespace": "all"}
-    )["namespace"]
-    == "all",
+        {"op": "get", "kind": "deployments", "namespace": "llm"}
+    )["op"]
+    == "get",
 )
 for body, why in [
-    ({"op": "get", "kind": "secrets"}, "secrets never readable"),
-    ({"op": "get", "kind": "configmaps"}, "configmaps never readable"),
-    ({"op": "get", "kind": "serviceaccounts"}, "serviceaccounts never readable"),
-    ({"op": "get", "kind": "roles"}, "RBAC kinds never readable"),
-    ({"op": "get", "kind": "deployments", "namespace": "all"}, "'all' is pods-only"),
-    ({"op": "get", "kind": "nodes", "namespace": "default"}, "namespace on a cluster kind"),
-    ({"op": "get", "kind": "pods", "name": "BAD NAME"}, "bad pod name"),
-    ({"op": "rollout-restart", "kind": "deployment", "namespace": "kube-system", "name": "x"}, "protected namespace"),
-    ({"op": "rollout-restart", "kind": "deployment", "namespace": "flux-system", "name": "x"}, "flux-system protected"),
+    ({"op": "get", "kind": "nodes"}, "no cluster-scoped reads: nodes"),
+    ({"op": "get", "kind": "namespaces"}, "no cluster-scoped reads: namespaces"),
+    ({"op": "get", "kind": "pods", "namespace": "all"}, "no all-namespaces reads"),
+    ({"op": "get", "kind": "pods", "namespace": "default"}, "default is not broker-accessible"),
+    ({"op": "get", "kind": "pods", "namespace": "monitoring"}, "monitoring is not broker-accessible"),
+    ({"op": "get", "kind": "pods", "namespace": "kube-system"}, "kube-system is not broker-accessible"),
+    ({"op": "get", "kind": "secrets", "namespace": "llm"}, "secrets never readable"),
+    ({"op": "get", "kind": "configmaps", "namespace": "llm"}, "configmaps never readable"),
+    ({"op": "get", "kind": "serviceaccounts", "namespace": "llm"}, "serviceaccounts never readable"),
+    ({"op": "get", "kind": "roles", "namespace": "llm"}, "RBAC kinds never readable"),
+    ({"op": "get", "kind": "pods", "namespace": "llm", "name": "BAD NAME"}, "bad pod name"),
+    ({"op": "get", "kind": "pods"}, "namespace is required"),
+    ({"op": "rollout-restart", "kind": "deployment", "namespace": "kube-system", "name": "x"}, "kube-system not broker-accessible"),
+    ({"op": "rollout-restart", "kind": "deployment", "namespace": "flux-system", "name": "x"}, "flux-system not broker-accessible"),
+    ({"op": "rollout-restart", "kind": "deployment", "namespace": "llm", "name": "chatto"}, "unnamed workload refused"),
+    ({"op": "rollout-restart", "kind": "deployment", "namespace": "monitoring", "name": "x"}, "monitoring not broker-accessible"),
     ({"op": "rollout-restart", "kind": "service", "namespace": "llm", "name": "x"}, "services are not restartable"),
     ({"op": "delete-pod", "namespace": "kube-system", "name": "x"}, "no pod deletes in kube-system"),
     ({"op": "delete-pod", "namespace": "flux-system", "name": "x"}, "no pod deletes in flux-system"),
+    ({"op": "delete-pod", "namespace": "llm", "name": "other-abc-123"}, "pod of an unnamed workload refused"),
+    ({"op": "delete-pod", "namespace": "monitoring", "name": "x"}, "monitoring not broker-accessible"),
+    ({"op": "apply", "manifest": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "llm"}}}, "no apply op exists: workloads change via GitOps"),
     ({"op": "exec", "namespace": "llm", "name": "x"}, "no exec op exists"),
     ({"op": "port-forward"}, "no port-forward op exists"),
     ({"op": "delete", "kind": "deployment"}, "no generic delete op exists"),
@@ -154,124 +161,30 @@ for body, why in [
 ]:
     check(f"kubectl deny: {why}", denied(broker.validate_kubectl_op, body))
 
-check(
-    "kubectl: rollout-restart deployment validates",
-    broker.validate_kubectl_op(
-        {"op": "rollout-restart", "kind": "deployment", "namespace": "llm", "name": "chatto"}
-    )["op"]
-    == "rollout-restart",
-)
-check(
-    "kubectl: delete-pod in a normal namespace validates",
-    broker.validate_kubectl_op(
-        {"op": "delete-pod", "namespace": "llm", "name": "x"}
-    )["op"]
-    == "delete-pod",
-)
-
-# ---------------------------------------------------------------- apply manifests
-
-good_deploy = {
-    "apiVersion": "apps/v1",
-    "kind": "Deployment",
-    "metadata": {"name": "demo", "namespace": "llm"},
-    "spec": {
-        "template": {
-            "spec": {
-                "containers": [{"name": "app", "image": "nginx:1.27"}]
-            }
-        }
-    },
-}
-check(
-    "apply: plain Deployment validates",
-    broker.validate_apply_manifest(good_deploy)[1:] == ("llm", "demo"),
-)
-for manifest, why in [
-    (
-        {"apiVersion": "v1", "kind": "Secret",
-         "metadata": {"name": "s", "namespace": "llm"}},
-        "Secrets are never applyable",
-    ),
-    (
-        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
-         "metadata": {"name": "r"}},
-        "RBAC is never applyable",
-    ),
-    (
-        {"apiVersion": "v1", "kind": "ServiceAccount",
-         "metadata": {"name": "s", "namespace": "llm"}},
-        "ServiceAccounts are never applyable",
-    ),
-    (
-        {"apiVersion": "v1", "kind": "Namespace",
-         "metadata": {"name": "x"}},
-        "Namespaces are never applyable",
-    ),
-    (
-        {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-         "metadata": {"name": "p", "namespace": "llm"}},
-        "PVCs are never applyable",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "kube-system"},
-         "spec": {"template": {"spec": {"containers": [{"name": "a", "image": "x"}]}}}},
-        "no applies in kube-system",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "llm"},
-         "spec": {"template": {"spec": {"containers": [
-             {"name": "a", "image": "x", "securityContext": {"privileged": True}}]}}}},
-        "privileged container refused",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "llm"},
-         "spec": {"template": {"spec": {
-             "hostNetwork": True,
-             "containers": [{"name": "a", "image": "x"}]}}}},
-        "hostNetwork refused",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "llm"},
-         "spec": {"template": {"spec": {
-             "volumes": [{"name": "v", "hostPath": {"path": "/"}}],
-             "containers": [{"name": "a", "image": "x"}]}}}},
-        "hostPath volume refused",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "llm"},
-         "spec": {"template": {"spec": {"containers": [
-             {"name": "a", "image": "x", "ports": [{"hostPort": 80}]}]}}}},
-        "hostPort refused",
-    ),
-    (
-        {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": "d", "namespace": "llm"},
-         "spec": {"template": {"spec": {"containers": [{"name": "a"}]}}}},
-        "container without an image refused",
-    ),
-    (
-        {"apiVersion": "v1", "kind": "ConfigMap",
-         "metadata": {"name": "c"}},
-        "ConfigMap without a namespace refused",
-    ),
+for ns, name in [
+    ("llm", "inference-proxy"),
+    ("llm", "vllm"),
+    ("family-agent", "family-agent"),
 ]:
-    check(f"apply deny: {why}", denied(broker.validate_apply_manifest, manifest))
-
-check(
-    "apply: ConfigMap validates",
-    broker.validate_apply_manifest(
-        {"apiVersion": "v1", "kind": "ConfigMap",
-         "metadata": {"name": "c", "namespace": "llm"},
-         "data": {"k": "v"}}
-    )[1:]
-    == ("llm", "c"),
-)
+    check(
+        f"kubectl: rollout-restart {ns}/{name} validates",
+        broker.validate_kubectl_op(
+            {"op": "rollout-restart", "kind": "deployment", "namespace": ns, "name": name}
+        )["op"]
+        == "rollout-restart",
+    )
+for ns, pod in [
+    ("llm", "inference-proxy-7d9f4b6c5-abc12"),
+    ("llm", "vllm-0"),
+    ("family-agent", "family-agent-6f8c9d7b4-x9y8z"),
+]:
+    check(
+        f"kubectl: delete-pod {ns}/{pod} validates",
+        broker.validate_kubectl_op(
+            {"op": "delete-pod", "namespace": ns, "name": pod}
+        )["op"]
+        == "delete-pod",
+    )
 
 print()
 if FAILURES:

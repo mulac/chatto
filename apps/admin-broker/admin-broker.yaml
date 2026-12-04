@@ -5,11 +5,10 @@
 # See broker.py for the auth, grant-check, allowlist and audit rules.
 #
 # Image: stock python:3.12-slim, linux/arm64 manifest pinned by digest
-# (same digest as the agent-gateway: thor is aarch64, the amd64
-# manifest fails here with exec format error). The pod is pinned to
-# thor below, so the arm64 pin is consistent. The code is stdlib-only
-# and arrives via ConfigMap from Git, the same pattern as the
-# agent-gateway and chatto-web.
+# (thor is aarch64, the amd64 manifest fails here with exec format
+# error). The pod is pinned to thor below, so the arm64 pin is
+# consistent. The code is stdlib-only
+# and arrives via ConfigMap from Git, the same pattern as chatto-web.
 #
 # SSH transport: the broker runs its own tailscaled in userspace
 # mode (no NET_ADMIN, runs as nobody) from the init-copied binaries
@@ -18,7 +17,14 @@
 # out-of-band pieces that make SSH work in-cluster; both are pending
 # admin-console steps, listed in the PR body. Without them the pod
 # still starts its HTTP server but /readyz reports the tailscale
-# problem and no SSH call can run.
+# problem and no SSH call can run. The pending ACL must grant
+# tag:admin-broker SSH as root to thor, slate and flint only — no
+# other hosts, no other users. Root is required by exactly two SSH
+# templates (systemctl restart k3s-agent / lab-flint-fans); every
+# other template is a read-only host diagnostic. There is no
+# kubectl-over-SSH template: cluster reads go through /v1/kubectl,
+# under the namespace-scoped RBAC below, never through a root shell
+# on a node.
 #
 # Secrets are created out-of-band, never in Git:
 #   admin-broker/admin-broker-secrets (keys api-key, forward-jwt-secret)
@@ -43,9 +49,14 @@
 #
 # NetworkPolicy is enforced cluster-wide by kube-router, so the
 # policies below are real enforcement, not defence-in-depth: only
-# the agent-gateway namespace may call the broker, and the broker's
-# egress is DNS, the Kubernetes API, Pocket ID, and 443 to the
-# internet for tailscaled (control plane + DERP).
+# the Open WebUI pod may call the broker, and the broker's egress
+# is DNS, the Kubernetes API, Pocket ID, and 443 to the internet
+# for tailscaled (control plane + DERP). Open WebUI is the supported
+# caller — the same precedent as k8s-mcp-from-openwebui, and the
+# broker's web auth path (broker API key + Open WebUI forward JWT)
+# is built for it. The agent gateway from unmerged #63 was reverted
+# and is not a caller; agent pods calling the broker directly is a
+# later step, when a gateway or agent caller exists to wire in.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -69,16 +80,26 @@ spec:
     requests:
       storage: 1Gi
 ---
-# The broker makes Kubernetes API calls, so this ServiceAccount has
-# the ClusterRole below — and nothing else. The role is the outer
-# bound: get/list/watch on the read kinds, create/update/patch/delete
-# only on the workload kinds the broker can apply, delete only on
-# pods. No Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds,
-# no namespaces, no nodes write, no pods/exec, pods/attach,
-# pods/portforward, nodes/proxy or pods/proxy, no wildcards. The
-# broker's own allowlist (broker.py) is narrower still: it refuses
-# Secrets/ConfigMaps reads, RBAC applies, and mutating ops in
-# kube-system and flux-system before RBAC is ever consulted.
+# The broker makes Kubernetes API calls, so this ServiceAccount is
+# bound to one Role per namespace it may touch — family-agent and
+# llm — and nothing else. There is no ClusterRole and no
+# cluster-scoped grant of any kind: no nodes, no namespaces, no
+# Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds, no
+# pods/exec, pods/attach, pods/portforward, nodes/proxy or
+# pods/proxy, no wildcards. In each namespace the Role allows
+# get/list/watch on the read kinds and get on pods/log, patch on
+# Deployments limited by resourceNames to the named workloads the
+# broker may restart, and delete on pods (the broker itself only
+# deletes pods of those named workloads — see broker.py).
+# There is deliberately no create, update or delete on any workload
+# kind: the broker cannot apply a workload at all in v1. Creating
+# workloads is the privilege-escalation path (a submitted workload
+# can read namespace secrets and use service-account privileges),
+# so new or changed workloads go through GitOps/Flux, never through
+# this broker. The broker's own allowlist (broker.py) is narrower
+# still: reads outside family-agent/llm, restarts of anything but
+# the named workloads, and pod deletes outside those workloads are
+# refused before RBAC is ever consulted.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -86,13 +107,16 @@ metadata:
   namespace: admin-broker
 automountServiceAccountToken: true
 ---
+# family-agent: the broker may read the namespace and restart /
+# delete pods of the family-agent Deployment (Chatto itself).
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: admin-broker
+  namespace: family-agent
 rules:
   - apiGroups: [""]
-    resources: [nodes, pods, services, endpoints, events, persistentvolumeclaims, namespaces]
+    resources: [pods, services, events, persistentvolumeclaims]
     verbs: [get, list, watch]
   - apiGroups: [""]
     resources: [pods/log]
@@ -100,23 +124,67 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [delete]
-  - apiGroups: [""]
-    resources: [services, configmaps]
-    verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets, replicasets]
-    verbs: [get, list, watch, create, update, patch, delete]
+    verbs: [get, list, watch]
   - apiGroups: [batch]
     resources: [jobs, cronjobs]
     verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [family-agent]
+    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: admin-broker
+  namespace: family-agent
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
+  name: admin-broker
+subjects:
+  - kind: ServiceAccount
+    name: admin-broker
+    namespace: admin-broker
+---
+# llm: the broker may read the namespace and restart / delete pods
+# of the inference-proxy and vllm Deployments.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: admin-broker
+  namespace: llm
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, events, persistentvolumeclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [inference-proxy, vllm]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin-broker
+  namespace: llm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
   name: admin-broker
 subjects:
   - kind: ServiceAccount
@@ -341,13 +409,14 @@ spec:
       port: 8080
       targetPort: http
 ---
-# Only the agent gateway may call the broker. Nothing else in the
-# cluster can reach it — the broker's callers are agents acting
-# through the gateway, never Open WebUI or Chatto directly.
+# Only the Open WebUI pod may call the broker. Nothing else in the
+# cluster can reach it — the broker's callers are web users acting
+# through Open WebUI, never agents directly (no gateway exists to
+# call it yet; see the header note).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: admin-broker-from-gateway
+  name: admin-broker-from-openwebui
   namespace: admin-broker
 spec:
   podSelector:
@@ -358,10 +427,10 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: agent-gateway
+              kubernetes.io/metadata.name: openwebui
           podSelector:
             matchLabels:
-              app: agent-gateway
+              app: openwebui
       ports:
         - port: 8080
 ---

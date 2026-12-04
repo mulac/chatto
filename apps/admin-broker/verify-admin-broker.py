@@ -30,18 +30,22 @@ JWTs, or emails.
 
 What it proves:
   - healthz/readyz, missing/wrong API key -> 401, bogus token -> 401
-  - admin SSH read (slate hostname, node list) succeeds through the broker
-  - admin SSH to a disallowed node, and a non-allowlisted command, are refused
-  - non-admin SSH and non-admin kubectl get nodes -> 403, nothing executed
-  - admin kubectl get nodes succeeds; get secrets / apply a Secret /
-    delete-pod in kube-system are refused before any API write
+  - admin SSH read (slate hostname, flint uptime) succeeds through the broker
+  - admin SSH to a disallowed node, a non-allowlisted command, a
+    kubectl template, and a k3s restart are refused
+  - non-admin SSH and non-admin kubectl get -> 403, nothing executed
+  - admin kubectl get deployments in llm succeeds (inference-proxy, vllm)
+  - admin kubectl get nodes, get in a non-allowed namespace, get
+    secrets, apply, rollout-restart of an unnamed workload, and
+    delete-pod of a pod outside the named workloads are refused
+    before any API write
   - the audit log records allowed + denied calls, and contains no
     token, key, or JWT material
 
-Reads only: no rollout-restart, apply, delete-pod, or systemctl
-restart is executed through the broker in this script. Those paths
-are covered by test-broker.py (validation) and need a live
-write test after merge, by Calum, if he wants it.
+Reads only: no rollout-restart, delete-pod, or systemctl restart is
+executed through the broker in this script. Those paths are covered
+by test-broker.py (validation) and need a live write test after
+merge, by Calum, if he wants it. There is no apply op in v1 at all.
 """
 import argparse
 import base64
@@ -176,13 +180,14 @@ def main():
         and body.get("exit_code") == 0,
         f"got {s} stdout={body.get('stdout', '')!r}",
     )
-    # NOTE: the node list itself is proven via /v1/kubectl below.
-    # kubectl over SSH is not exercised here: slate/flint have no
-    # kubeconfig (kubectl defaults to localhost:8080 there), and
-    # Tailscale SSH from thor to thor itself fails host-key
-    # verification (self-SSH quirk — not a broker failure; from the
-    # in-cluster broker pod, thor is a remote host). A second node
-    # and a second read shape are proven instead.
+    # NOTE: kubectl over SSH is not exercised here as a success: the
+    # templates were removed from the broker allowlist in the review
+    # rework — cluster reads go through /v1/kubectl (proven below),
+    # never through a root shell on a node. A kubectl template is
+    # proven refused instead. Tailscale SSH from thor to thor itself
+    # fails host-key verification (self-SSH quirk — not a broker
+    # failure; from the in-cluster broker pod, thor is a remote
+    # host). A second node and a second read shape are proven instead.
     s, body = call(
         args.broker, "POST", "/v1/ssh", api_key=api_key, jwt=admin_jwt,
         body={"node": "flint", "command": ["uptime"]},
@@ -195,6 +200,11 @@ def main():
     )
 
     # -- admin SSH refusals
+    s, _ = call(
+        args.broker, "POST", "/v1/ssh", api_key=api_key, jwt=admin_jwt,
+        body={"node": "slate", "command": ["kubectl", "get", "nodes"]},
+    )
+    record("admin ssh kubectl template -> refused", s in (400, 403), f"got {s}")
     s, _ = call(
         args.broker, "POST", "/v1/ssh", api_key=api_key, jwt=admin_jwt,
         body={"node": "desktop-live", "command": ["hostname"]},
@@ -219,24 +229,34 @@ def main():
     record("non-admin ssh -> 403", s == 403, f"got {s}")
     s, _ = call(
         args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=user_jwt,
-        body={"op": "get", "kind": "nodes"},
+        body={"op": "get", "kind": "pods", "namespace": "llm"},
     )
-    record("non-admin kubectl get nodes -> 403", s == 403, f"got {s}")
+    record("non-admin kubectl get pods llm -> 403", s == 403, f"got {s}")
 
     # -- admin kubectl reads + refusals
     s, body = call(
         args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
-        body={"op": "get", "kind": "nodes"},
+        body={"op": "get", "kind": "deployments", "namespace": "llm"},
     )
     out = body.get("output", "")
     record(
-        "admin kubectl get nodes -> thor/slate/flint",
-        s == 200 and all(n in out for n in ("thor", "slate", "flint")),
+        "admin kubectl get deployments llm -> inference-proxy/vllm",
+        s == 200 and all(n in out for n in ("inference-proxy", "vllm")),
         f"got {s}",
     )
     s, _ = call(
         args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
-        body={"op": "get", "kind": "secrets", "namespace": "default"},
+        body={"op": "get", "kind": "nodes"},
+    )
+    record("admin kubectl get nodes -> refused", s in (400, 403), f"got {s}")
+    s, _ = call(
+        args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
+        body={"op": "get", "kind": "pods", "namespace": "monitoring"},
+    )
+    record("admin kubectl get pods monitoring -> refused", s in (400, 403), f"got {s}")
+    s, _ = call(
+        args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
+        body={"op": "get", "kind": "secrets", "namespace": "llm"},
     )
     record("admin kubectl get secrets -> refused", s in (400, 403), f"got {s}")
     s, _ = call(
@@ -244,12 +264,22 @@ def main():
         body={
             "op": "apply",
             "manifest": {
-                "apiVersion": "v1", "kind": "Secret",
-                "metadata": {"name": "x", "namespace": "default"},
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "x", "namespace": "llm"},
             },
         },
     )
-    record("admin kubectl apply Secret -> refused", s in (400, 403), f"got {s}")
+    record("admin kubectl apply -> refused (no apply op)", s in (400, 403), f"got {s}")
+    s, _ = call(
+        args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
+        body={"op": "rollout-restart", "kind": "deployment", "namespace": "llm", "name": "chatto"},
+    )
+    record("admin kubectl restart unnamed workload -> refused", s in (400, 403), f"got {s}")
+    s, _ = call(
+        args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
+        body={"op": "delete-pod", "namespace": "llm", "name": "other-abc-123"},
+    )
+    record("admin kubectl delete-pod unnamed workload -> refused", s in (400, 403), f"got {s}")
     s, _ = call(
         args.broker, "POST", "/v1/kubectl", api_key=api_key, jwt=admin_jwt,
         body={"op": "delete-pod", "namespace": "kube-system", "name": "x"},
@@ -270,7 +300,7 @@ def main():
         )
         record(
             "audit log has allowed + denied lines",
-            len(allowed) == 3 and len(denied) == 12,
+            len(allowed) == 3 and len(denied) == 17,
             f"allowed={len(allowed)} denied={len(denied)}",
         )
         record("audit log contains no token/key material", not leaked)
