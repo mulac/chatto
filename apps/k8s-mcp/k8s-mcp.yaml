@@ -1,9 +1,11 @@
 # Read-only Kubernetes tool for Open WebUI (admins only; see apps/openwebui/openwebui.yaml TOOL_SERVER_CONNECTIONS).
 # Server: containers/kubernetes-mcp-server v0.1.3, multi-arch, pinned by index digest. Runs in its own namespace,
-# ClusterIP only (no Ingress, no Funnel), and only the Open WebUI pod may connect (NetworkPolicy).
+# ClusterIP only (no Ingress, no Funnel), and only the Open WebUI pod and agent pods may connect (NetworkPolicy).
 # Access control, from the outside in:
 #   1. Open WebUI: the connection has no access_grants, which means admin-only (see apps/openwebui).
-#   2. NetworkPolicy: only pods labelled app=openwebui in namespace openwebui can reach port 8080.
+#   2. NetworkPolicy: only pods labelled app=openwebui in namespace openwebui, and any pod in namespace agents, can reach port 8080.
+#      Agent pods are admitted at the network layer only; they hold no credential for this server, and per-call
+#      authorisation is the MCP server's own read-only RBAC (step 7 wires agent tool grants through it).
 #   3. Server flags (config.toml): read-only tools only, no kubeconfig tool, Secret and ConfigMap denied.
 #   4. RBAC below (what Kubernetes itself enforces for this pod's ServiceAccount):
 #      - get/list/watch only, on a fixed list of kinds. No Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds,
@@ -187,7 +189,12 @@ spec:
       port: 8080
       targetPort: http
 ---
-# Only the Open WebUI pod may call the tool server. Everything else in the cluster is refused.
+# Only the Open WebUI pod and agent pods may call the tool server.
+# Everything else in the cluster is refused. Agent pods are admitted
+# at the network layer so the agents namespace egress allowlist
+# (apps/agents/agents.yaml) is real; authorisation still happens per
+# call at the MCP server (its own read-only RBAC), and agent pods
+# hold no credential for it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -206,6 +213,12 @@ spec:
           podSelector:
             matchLabels:
               app: openwebui
+      ports:
+        - port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
       ports:
         - port: 8080
 ---
@@ -386,3 +399,4 @@ subjects:
   - kind: ServiceAccount
     name: k8s-mcp
     namespace: k8s-mcp
+

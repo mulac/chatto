@@ -1,0 +1,123 @@
+# Per-agent pods (agent platform design, sections 5.1, 6, 10 step 3).
+#
+# Flux manages this file: the `agents` namespace (restricted Pod
+# Security, ResourceQuota, LimitRange) and `agents-default-deny`, a
+# namespace-wide NetworkPolicy applying to every agent pod.
+# Ingress: deny all (the gateway exception arrives with step 1).
+# Egress allowlist only: DNS, llm/inference-proxy :8080, k8s-mcp
+# :8080, and 443 to package registries outside the private ranges
+# (same except-list as family-agent-egress). NOT allowed: the
+# Kubernetes API, any other in-cluster Service, the LAN, Tailscale.
+# The pod template itself is agent-pod-template.yaml (not applied
+# by Flux). No Ingress, no Funnel, no secrets in Git; agent pods
+# hold no credentials. See apps/agents/README.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agents-quota
+  namespace: agents
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 4Gi
+    limits.cpu: "4"
+    limits.memory: 8Gi
+    pods: "10"
+    persistentvolumeclaims: "10"
+    requests.storage: 20Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agents-limits
+  namespace: agents
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: "1"
+        memory: 1Gi
+---
+# Namespace-wide default deny for every agent pod. An agent pod can
+# reach only the egress allowlist below, and nothing can reach it.
+# Note: step 6 (multi-agent spawning) also installs a policy in this
+# namespace selecting all pods; NetworkPolicy is union semantics, so
+# the effective rules are the union of both policies. If step 6 ever
+# adds an egress section, it widens what agent pods may reach -- keep
+# the two policies reviewed together.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-default-deny
+  namespace: agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: [] # deny all; the gateway exception arrives with step 1
+  egress:
+    # DNS only, to kube-dns.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # Model endpoint.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm
+          podSelector:
+            matchLabels:
+              app: inference-proxy
+    # Read-only cluster tool (the one granted tool service today).
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: k8s-mcp
+          podSelector:
+            matchLabels:
+              app: k8s-mcp
+    # Package registries (443 only). Same private-range except-list
+    # as family-agent-egress: excludes pod/service CIDRs, LAN,
+    # Tailscale and link-local, so this cannot reach anything
+    # in-cluster or on the home network.
+    - ports:
+        - port: 443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
