@@ -18,8 +18,19 @@
 #     create). Optional mount: the pod starts without it, /readyz fails,
 #     and every write returns 503 credential_not_configured — fail closed.
 # Audit log: JSON lines to stdout and to /data/audit.log on the PVC below
-# (1Gi local-path, not in the backup allowlist). Who, repo, branch, file
-# paths + sizes, result, PR number/URL. Never file contents or tokens.
+# (1Gi local-path, not in the backup allowlist). Who (grant username +
+# Pocket ID sub), repo, branch, file paths + sizes, result, PR number/URL.
+# Never file contents or tokens.
+#
+# Authentication is bound to this broker: the broker validates the
+# caller's Pocket ID access token as a JWT against Pocket ID's JWKS
+# and requires aud == POCKET_ID_EXPECTED_AUD, the Pocket ID API
+# resource for this broker (see README.md — Calum creates the API
+# resource in Pocket ID; a token issued for any other service is
+# rejected). Grants are keyed by Pocket ID sub (gitops-grants.json).
+# The broker also checks, on every write, that main requires an
+# approving review — the token needs Administration: Read-only for
+# that check (see README.md).
 #
 # NetworkPolicy is enforced cluster-wide by kube-router. The policies
 # below are the whole access story: only the family-agent pod (Chatto)
@@ -106,6 +117,13 @@ spec:
               value: "8080"
             - name: POCKET_ID_ISSUER
               value: https://id.tail1bf2c0.ts.net
+            - name: POCKET_ID_JWKS_URL
+              value: https://id.tail1bf2c0.ts.net/.well-known/jwks.json
+            # The Pocket ID API resource this broker is. Tokens are
+            # accepted only when their aud contains this value — see
+            # README.md. Must match the API resource created in Pocket ID.
+            - name: POCKET_ID_EXPECTED_AUD
+              value: https://gitops-broker.tail1bf2c0.ts.net
             - name: GRANTS_PATH
               value: /config/gitops-grants.json
             - name: GITHUB_TOKEN_FILE
