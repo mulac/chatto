@@ -1,0 +1,153 @@
+# Jobs runner for shared-machine code (agent platform design,
+# section 6, 10 step 3).
+#
+# How an agent causes code to run anywhere else: an ephemeral
+# Kubernetes Job in the dedicated `agent-sandbox` namespace. Plain
+# Jobs + NetworkPolicy -- the primitives already exist; no new
+# sandbox framework is installed.
+#
+# What Flux manages here (this kustomization):
+#   - the `agent-sandbox` namespace (restricted Pod Security,
+#     ResourceQuota, LimitRange)
+#   - ServiceAccount `agent-job`: no RBAC at all (no Role or
+#     RoleBinding references it), token not mounted. Jobs cannot
+#     call the Kubernetes API.
+#   - `agent-sandbox-default-deny`: namespace-wide NetworkPolicy
+#     (podSelector: {}) -- ingress deny all, egress allowlist only:
+#       DNS (kube-dns, 53 TCP/UDP) and 443 to 0.0.0.0/0 except the
+#       private ranges (package registries; same except-list as
+#       family-agent-egress). Deliberately NO egress to the llm
+#       endpoint, k8s-mcp, or any in-cluster Service: a job is pure
+#       compute, and the agent only ever sees stdout/stderr back.
+#   - ConfigMap `agent-job-images`: the image allowlist. The only
+#     enforcement available without an admission webhook is the
+#     wrapper script (run-agent-job.sh), which refuses any image
+#     not on this list before creating anything. That is a known
+#     limit, stated in the README: the sandbox contains agent code,
+#     it does not defend against a human with kubectl access (who
+#     can already create pods anywhere in the cluster).
+#
+# What Flux does NOT manage here (templates, validated live but
+# not applied by Flux):
+#   - job-template.yaml -- the Job shape run-agent-job.sh fills in.
+#   - run-agent-job.sh -- the operator path for running a job:
+#     checks the image against the live allowlist ConfigMap, sets
+#     limits + timeout, waits, streams logs, deletes the Job.
+#     Run it from a machine with kubectl access (e.g. thor).
+#
+# Job shape (in the template): backoffLimit 0 (a failed job does
+# not retry -- the agent sees the failure once),
+# activeDeadlineSeconds 600 by default (the wrapper overrides it),
+# ttlSecondsAfterFinished 3600 (logs survive an hour, then GC),
+# restartPolicy Never, runAsNonRoot, seccomp RuntimeDefault, drop
+# ALL capabilities, allowPrivilegeEscalation false,
+# readOnlyRootFilesystem true with an emptyDir /tmp, no host
+# mounts, no hostNetwork, no privileged, CPU/memory limits.
+#
+# No Ingress, no Funnel, no Service. Tailscale-only like the rest
+# of the lab. No secrets in Git; jobs hold no credentials.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-sandbox
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agent-sandbox-quota
+  namespace: agent-sandbox
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 4Gi
+    limits.cpu: "4"
+    limits.memory: 8Gi
+    pods: "10"
+    count/jobs.batch: "20"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agent-sandbox-limits
+  namespace: agent-sandbox
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: "1"
+        memory: 1Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-job
+  namespace: agent-sandbox
+  annotations:
+    lab.mulac/accepted: no RBAC at all -- no Role or RoleBinding references this ServiceAccount, and the token is not mounted
+automountServiceAccountToken: false
+---
+# Namespace-wide default deny for every sandbox job pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-sandbox-default-deny
+  namespace: agent-sandbox
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: [] # deny all; nothing calls a job
+  egress:
+    # DNS only, to kube-dns.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # Package registries (443 only). Same private-range except-list
+    # as family-agent-egress: excludes pod/service CIDRs, LAN,
+    # Tailscale and link-local, so a job cannot reach anything
+    # in-cluster or on the home network. No egress to the model
+    # endpoint or any tool service: jobs are pure compute.
+    - ports:
+        - port: 443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+---
+# Image allowlist for sandbox jobs. run-agent-job.sh refuses any
+# image not listed here (exact image reference, digest-pinned).
+# Extend by PR: add the image here, with its digest, and say why.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-job-images
+  namespace: agent-sandbox
+data:
+  allowlist.txt: |
+    # One image reference per line. Digest-pinned, multi-arch.
+    # python:3.13-slim -- the general code-runner image.
+    python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7

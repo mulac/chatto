@@ -1,16 +1,55 @@
-# Multi-agent spawning and memory scoping (build order step 6)
+# Agent platform — per-agent pods (step 3) and multi-agent spawning (step 6)
 
-Design doc sections 8 and 10 step 6, 11 (memory store open question).
-Stacks on PR #66 (Chatto on Open WebUI); do not merge before #66 lands.
+`apps/agents/` is the home of the agent platform's per-agent pods
+(design sections 5.1, 6, 8, 10 steps 3 and 6, 11). One pod per agent,
+isolated by plain Kubernetes primitives: Namespace + ServiceAccount +
+NetworkPolicy + PVC + resource limits. No new sandbox framework.
 
-## Spawning an agent
+## Ownership — one owner per thing (PR #67 review)
+
+Steps 3 and 6 both touched this directory, and the review asked for
+one owner. The split is:
+
+| Thing | Owner | File(s) |
+|---|---|---|
+| `agents` namespace, quota, limits, namespace-wide `agents-default-deny` NetworkPolicy | step 3 | `agents.yaml` |
+| Pod shape (Deployment + PVC + SA, image, securityContext) | step 3 | `agent-pod-template.yaml` (template, NOT Flux-managed) |
+| Flux wiring for this app (`agents` Kustomization, `prune: false`, dependsOn nats + family-agent + llm) | step 3, with step 6's values | `cluster/platform/agents.yaml` |
+| Grant record (registry), worker code, spawner, spawned agents, verify scripts | step 6 | `agents-registry.json`, `task-agent.py`, `memory.py`, `spawn-agent.py`, `spawned/`, `verify-*.py` |
+| Step-6 pod rendering (worker command, code mount, identity env) | step 6, derived from step 3's template | `task-agent-template.yaml` |
+
+`task-agent-template.yaml` is derived from `agent-pod-template.yaml`
+and adds only the worker command, the agent-code ConfigMap mount, the
+identity env, and the heartbeat probes. Same image digest, same
+securityContext, same 2Gi workspace PVC. If the step-3 template
+changes, the step-6 template must be re-derived from it, not edited
+independently. There is no per-agent NetworkPolicy: the namespace
+policy governs all agent pods, and NetworkPolicy is union semantics,
+so a second policy could only widen what a task agent may reach,
+never narrow it.
+
+## Step 3 — per-agent pods
+
+- `agents.yaml` (Flux-managed): the `agents` namespace, a
+  ResourceQuota, a LimitRange, and the namespace-wide
+  `agents-default-deny` NetworkPolicy. It applies to every agent
+  pod: ingress deny-all, egress allowlist only (DNS, the llm model
+  endpoint :8080, the read-only k8s-mcp tool :8080, and 443 to
+  package registries outside the private ranges).
+- `agent-pod-template.yaml` (template, NOT Flux-managed): the pod
+  shape to copy per agent — Deployment + 2Gi workspace PVC + own
+  ServiceAccount with no RBAC. `sleep infinity` on
+  python:3.13-slim (multi-arch digest pin); the agent software
+  arrives with step 6.
+
+## Step 6 — spawning an agent
 
 Spawning = pod + workspace PVC + identity + grant record in Git:
 
 ```
 python3 apps/agents/spawn-agent.py --agent demo-task          # render only
 python3 apps/agents/spawn-agent.py --agent demo-task --apply   # + kubectl apply (live checks)
-python3 apps/agents/spawn-agent.py --agent demo-task --retire  # delete pod/PVC/SA/NetPol
+python3 apps/agents/spawn-agent.py --agent demo-task --retire  # delete pod/PVC/SA
 ```
 
 - **Grant record:** `agents-registry.json` (Flux-managed ConfigMap).
@@ -18,49 +57,77 @@ python3 apps/agents/spawn-agent.py --agent demo-task --retire  # delete pod/PVC/
   (Pocket ID username, same key space as `chatto-web-grants.json`), its
   supervisor, and its tools.
 - **Pod template:** `task-agent-template.yaml` -- Deployment (1 replica,
-  `python:3.13-slim` pinned, stdlib-only `task-agent.py`), 1Gi local-path
-  workspace PVC, ServiceAccount with **no RBAC**, NetworkPolicy denying
-  all ingress and allowing egress only to cluster DNS and NATS
-  (`dev`, port 4222). No internet, no API server.
+  `python:3.13-slim` pinned, stdlib-only `task-agent.py`), 2Gi local-path
+  workspace PVC, ServiceAccount with **no RBAC**. No per-agent
+  NetworkPolicy (see ownership above).
 - **Subset rule:** the spawner refuses to spawn an agent whose tools are
   not a subset of its supervisor's tools. The worker re-checks every
   task against its granted tools and answers `denied` without executing.
 - **Retire:** deleting the agent deletes its workspace PVC by design
   (the conversation log is the durable record, design section 5.1).
 
-Overlap note: step 3 (sandbox runner) does not exist as a PR yet
-(checked 4 Dec 2026 -- open PRs were #66, #63, #52 only), so this PR
-defines the minimal pod shape here. When step 3 lands, the two should
-converge on one template rather than drifting apart.
-
-## Messaging
+## Messaging — signed identity, durable delivery
 
 Agents message each other through the NATS `agent-events` bus
-(subjects `agent.>`, JetStream stream already in `apps/nats/`), with
-identity attached to every envelope -- never bare:
+(subjects `agent.>`, JetStream stream already in `apps/nats/`):
 
 | Subject | Direction | Envelope |
 |---|---|---|
-| `agent.tasks.<agent>` | supervisor -> task agent | `{task_id, type, requested_by, delegated_by, payload, reply_subject?}` |
+| `agent.tasks.<agent>` | supervisor -> task agent | `{task_id, agent, type, requested_by, delegated_by, payload, auth, reply_subject?}` |
 | `agent.results.<task_id>` | task agent -> supervisor | `{task_id, agent, delegated_by, requested_by, status, result?, error?}` |
 | `agent.events.<agent>` | lifecycle | `{event: started, agent, delegated_by, ts}` |
 
+**Identity (PR #67 review blocker, fixed).** The worker does NOT
+trust `requested_by` / `delegated_by` from the envelope. Every task
+carries `auth`: an HMAC-SHA256 over the canonical envelope fields,
+keyed by `TASK_SIGNING_KEY` and stamped by the gateway/supervisor
+side -- the gateway (step 1) once it lands; until then the supervisor
+side holding the key. The worker verifies the signature, the issuer,
+and that `auth.requested_by` agrees with the envelope, and only then
+uses the *verified* identity as the acting user for memory. A task
+with no `auth`, a bad signature, or a mismatched identity is denied
+and memory is never touched. A worker with no signing key refuses all
+tasks (fail closed).
+
+The key lives in the out-of-band Secret `agent-task-signing`
+(namespace `agents`, key `signing-key`) -- never in Git. Create it
+before applying a spawned agent (operator step, same pattern as the
+chatto-web API key Secret):
+
+```
+kubectl create secret generic agent-task-signing -n agents \
+  --from-literal=signing-key=<generated value>
+```
+
+Rotate it by replacing the Secret and restarting the spawned agents
+and the signer together; tasks signed with the old key are denied
+after the worker restarts. NATS itself has no auth in this cluster,
+so envelope identity is only as strong as who holds this key: only
+the gateway/supervisor side and the workers hold it.
+
+**Delivery (PR #67 review point, fixed).** The worker consumes via
+a durable JetStream consumer `agent-tasks-<agent>` on the
+`agent-events` stream (deliver_policy all, ack_policy explicit,
+filter_subject `agent.tasks.<agent>`). A task published while the
+worker is offline is stored by the stream and delivered when it
+returns; the worker acknowledges only after publishing the result,
+so a crash before that point redelivers (ack_wait 30s, max_deliver 5,
+no DLQ in v1). Delivery is at-least-once: handlers are idempotent by
+design and a duplicate result carries the same task_id.
+
+**Reply scoping.** The worker ignores an envelope `reply_subject`
+unless it is exactly `agent.results.<task_id>` -- a task cannot
+redirect its reply onto another agent's task subject or the bus.
+
 - `requested_by` is the Pocket ID username of the user who asked, so a
-  sub-agent's work is always attributable to that user.
+  sub-agent's work is always attributable to that user (once verified).
 - A task agent serves its owner only; a task for another user, a task
-  with no `requested_by`, or a task from a different supervisor is
+  with no identity, or a task from a different supervisor is
   answered `denied`.
 - OpenClaw's own `agentToAgent` remains **disabled** in `openclaw.json`
   (this step does not change it). Delegation here goes via the NATS
   bus, not OpenClaw's built-in agent-to-agent messaging; enabling the
   latter is a separate decision for step 1's gateway work.
-- Limitation, stated plainly: the bus carries identity *in the
-  envelope* and the worker verifies it against the registry. NATS
-  itself currently has no auth in this cluster, so envelope identity
-  is not cryptographic. The gateway (step 1) stamping a signed token
-  is the proper fix; until then, bus access is limited by
-  NetworkPolicy (only agent pods may reach NATS on 4222 from the
-  `agents` namespace) and by the worker's per-task checks.
 
 ## Memory scoping -- decision
 
@@ -92,8 +159,8 @@ recorded trigger for revisiting this decision, not a vague "later".
 
 - No change to Chatto, WhatsApp, or the Open WebUI adapter (PR #66).
 - No OpenClaw `agentToAgent` change, no gateway, no NATS auth.
-- No new Secrets. The registry and code are Flux-managed ConfigMaps;
-  nothing secret lives in them.
+- No new Secrets in Git. The registry and code are Flux-managed
+  ConfigMaps; the one Secret (`agent-task-signing`) is out-of-band.
 - No agent is spawned by Flux by default: `apps/agents/` manages the
   namespace, registry and code. Spawned agents are rendered by
   `spawn-agent.py` and applied with the PR that registers them (or
@@ -105,5 +172,55 @@ recorded trigger for revisiting this decision, not a vague "later".
 `agents` (copied in with `kubectl cp`, like `verify-chatto-web.py`).
 It checks: attributed echo round-trip, owner memory write/read,
 other-user read/list denied, ungranted tool denied, forget + not-found
-after forget, and no-identity task denied. See the PR body for the
-live results.
+after forget, no-identity task denied, unsigned task denied (and the
+unsigned write left nothing behind), auth/envelope identity mismatch
+denied, and foreign reply_subject confined to
+`agent.results.<task_id>`. It needs `TASK_SIGNING_KEY` from the
+out-of-band Secret. See the PR body for the live results.
+
+`verify-restart-delivery.py` proves the durable consumer: publish a
+signed task while the worker is scaled to 0, scale it back to 1, and
+wait for the result. A Core NATS subscription would have missed that
+task; the durable consumer must deliver it. Procedure is in the
+script header.
+
+## What was verified live before the step-3 PR (throwaway, 4 Dec 2026)
+
+Pre-merge apply of the exact PR content, then a throwaway pod
+from the template in `agents`:
+
+- trivial command ran (`hostname`, `whoami` as uid 1000, `ls`).
+- package install worked: `pip install --target=/workspace/.local`
+  reached PyPI through the 443 registry egress, and the installed
+  package imported.
+- workspace persisted: a file written to /workspace survived the
+  pod being deleted and recreated (PVC reattached).
+- isolation held: the pod could NOT reach a non-allowlisted
+  service, and could NOT reach the Kubernetes API. The exact
+  matrix is in the PR body.
+
+## Known limits (not hidden)
+
+- The 443 registry egress is an IP-range allowlist, not named
+  hosts: NetworkPolicy cannot name hosts. A registry proxy is the
+  future tightening.
+- Ingress is deny-all until the gateway (step 1) lands and adds
+  its one exception. Agent-to-agent traffic goes via the bus.
+- NetworkPolicy is bidirectional: the egress allowlist here is
+  necessary but not sufficient. Each granted tool service must
+  also admit agent pods on ingress, or the call is refused at the
+  target even though egress allows it (found live: the probe
+  could not reach the model endpoint or k8s-mcp until their
+  ingress policies gained an `agents` entry). Network admission
+  grants no authority by itself: the proxy API key and the MCP
+  server's RBAC still decide per call, and agent pods hold neither
+  credential.
+- The task-signing key is symmetric: anyone holding it can stamp
+  tasks. That is the v1 stand-in until the step-1 gateway issues
+  identity itself; the worker side of the contract does not change
+  when that lands, only who holds the key.
+- Durable delivery is at-least-once with max_deliver 5 and no
+  dead-letter queue in v1: a task that fails handling five times
+  stops being redelivered. Handlers are idempotent, so a duplicate
+  delivery is harmless, but a poison task needs an operator to look
+  at the worker log.

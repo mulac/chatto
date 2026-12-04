@@ -2,26 +2,37 @@
 # kustomization. Rendered by spawn-agent.py from an entry in
 # agents-registry.json, which fills in the __PLACEHOLDERS__ below.
 #
-# Spawning an agent (design doc section 8) is these four objects plus the
-# grant record in Git:
+# Ownership (PR #67 review): step 3 owns the pod shape
+# (agent-pod-template.yaml) and the namespace policy (agents.yaml);
+# this file is derived from that template and adds ONLY what the
+# step-6 worker needs: the task-agent.py command, the agent-code
+# ConfigMap mount, the identity env (AGENT_*, TASK_SIGNING_KEY), and
+# the heartbeat probes. Same image digest, same securityContext,
+# same 2Gi workspace PVC shape. If the step-3 template changes,
+# this file must be re-derived from it, not edited independently.
+#
+# Spawning an agent (design doc section 8) is these three objects plus
+# the grant record in Git:
 #   - Deployment: one pod, the agent's shell/workspace. Stock
-#     python:3.13-slim (same pinned digest as the chatto-web sidecar),
+#     python:3.13-slim (same pinned digest as the step-3 template),
 #     stdlib-only task-agent.py from the agent-code ConfigMap.
-#   - PersistentVolumeClaim: 1Gi local-path workspace. The pod is
-#     replaceable; the PVC is the persistent bit. Retiring the agent
-#     deletes the PVC by design (the conversation log is the durable
-#     record, design section 5.1).
+#   - PersistentVolumeClaim: 2Gi local-path workspace (same size as
+#     the step-3 template). The pod is replaceable; the PVC is the
+#     persistent bit. Retiring the agent deletes the PVC by design
+#     (the conversation log is the durable record, design section 5.1).
 #   - ServiceAccount: named, with no RoleBinding -- the agent has no
 #     Kubernetes API access at all. automountServiceAccountToken is false.
-#   - NetworkPolicy: deny all ingress; egress only to cluster DNS and to
-#     NATS (dev namespace, port 4222). No internet, no API server, no
-#     other namespace. A task agent talks to the bus and nothing else.
+# No per-agent NetworkPolicy: the namespace-wide agents-default-deny
+# (step 3, agents.yaml) already governs these pods, and NetworkPolicy
+# is union semantics, so a second policy could only widen what a task
+# agent may reach, never narrow it. The worker code only talks to NATS
+# and holds no credential for the llm or k8s-mcp endpoints.
 #
-# This template is the minimal pod shape step 3 (sandbox runner) will
-# also need. Step 3 does not exist as a PR yet (checked 4 Dec 2026: open
-# PRs are #66, #63, #52 only), so this PR defines the shape here; when
-# step 3 lands, the two should converge on one template rather than
-# drifting apart -- see apps/agents/README.md.
+# TASK_SIGNING_KEY comes from the out-of-band Secret `agent-task-signing`
+# (namespace agents, key `signing-key`), created by the operator -- it
+# is never in Git. Without it the worker refuses all tasks (fail closed).
+# The same key is held by the gateway/supervisor side, which stamps
+# every task envelope; see task-agent.py.
 #
 # Rendered by spawn-agent.py from an entry in agents-registry.json.
 ---
@@ -34,13 +45,13 @@ metadata:
     app: task-agent
     agent: __AGENT_NAME__
   annotations:
-    lab.mulac/accepted: local-path RWO workspace for one task agent; deleted when the agent is retired
+    lab.mulac/accepted: local-path RWO on whichever node the pod lands on (WaitForFirstConsumer); the PVC is the agent's persistent workspace, not in the backup allowlist -- the conversation log is the durable record; deleted when the agent is retired
 spec:
   accessModes: ["ReadWriteOnce"]
   storageClassName: local-path
   resources:
     requests:
-      storage: 1Gi
+      storage: 2Gi
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -99,6 +110,11 @@ spec:
               value: __SUPERVISOR__
             - name: AGENT_TOOLS
               value: '__TOOLS_JSON__' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: TASK_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agent-task-signing
+                  key: signing-key
             - name: NATS_URL
               value: "nats://nats.dev.svc.cluster.local:4222"
             - name: MEMORY_DIR
@@ -158,40 +174,3 @@ spec:
         - name: tmp-volume
           emptyDir:
             sizeLimit: 64Mi
----
-# No ingress at all for task agents: they initiate outbound to NATS and
-# answer on the bus; nothing ever connects to them.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: agent-__AGENT_NAME__
-  namespace: agents
-spec:
-  podSelector:
-    matchLabels:
-      app: task-agent
-      agent: __AGENT_NAME__
-  policyTypes: ["Ingress", "Egress"]
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: dev
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: nats
-      ports:
-        - protocol: TCP
-          port: 4222

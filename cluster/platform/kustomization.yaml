@@ -10,7 +10,6 @@ resources:
   - pocket-id.yaml
   - llm.yaml
   - family-agent.yaml
-  - agents.yaml
   - openwebui.yaml
   - searxng.yaml
   - k8s-mcp.yaml
@@ -24,4 +23,7 @@ resources:
   - monitoring-scrapes.yaml
   - nvidia-device-plugin.yaml
   - dcgm-exporter.yaml
+  - agents.yaml
+  - agent-sandbox.yaml
   - ../../sources
+

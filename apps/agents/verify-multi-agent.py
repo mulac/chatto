@@ -1,18 +1,20 @@
 """Prove multi-agent spawning + bus messaging + memory scoping, live.
 
-Run in a throwaway pod in namespace agents (no special label needed:
-the agents namespace denies ingress only, and this pod only makes
-outbound connections to NATS), with task-agent.py + memory.py copied
-in at /config (same pattern as verify-chatto-web.py, which is copied
-in with kubectl cp). It prints no memory values, no payload content,
-no tokens -- only PASS/FAIL per check and ids.
+Run in a throwaway pod in namespace agents (the namespace policy
+allows outbound to NATS; this pod only makes outbound connections),
+with task-agent.py + memory.py copied in at /config (same pattern as
+verify-chatto-web.py, which is copied in with kubectl cp). It prints
+no memory values, no payload content, no tokens -- only PASS/FAIL per
+check and ids. The signing key comes from the environment
+(TASK_SIGNING_KEY, read from the agent-task-signing Secret by the
+operator running the check); it is never stored in Git.
 
-  python3 verify-multi-agent.py --agent demo-task \
-      --owner <calum-pocket-id-username> --other ejames
+  TASK_SIGNING_KEY=<from the Secret> python3 verify-multi-agent.py \
+      --agent demo-task --owner <calum-pocket-id-username> --other ejames
 
 Checks:
-  1. echo: supervisor-style task to agent.tasks.<agent> gets a result
-     on agent.results.<task_id> with requested_by / delegated_by /
+  1. echo: supervisor-style signed task to agent.tasks.<agent> gets a
+     result on agent.results.<task_id> with requested_by / delegated_by /
      agent attribution intact.
   2. memory.write + memory.read as the owner work (scoped memory).
   3. memory.read as a different user is denied -- and the denial does
@@ -24,6 +26,14 @@ Checks:
      not_found, and the tombstone exists in the agent's audit log
      (checked via the agent pod's stdout, by the operator, not here).
   6. A task with no requested_by identity is denied.
+  7. A task with NO gateway-issued identity at all (no `auth`) is
+     denied -- the worker never trusts bare envelope names.
+  8. A task whose `auth` identity disagrees with the envelope's
+     requested_by is denied (signed for the owner, envelope claims
+     the other user): the verified identity is authoritative.
+  9. A task naming a foreign reply_subject (agent.tasks.<agent>)
+     still has its result delivered on agent.results.<task_id>:
+     replies cannot be redirected onto another agent's task subject.
 
 The owner/other usernames are Pocket ID preferred_username values, the
 same key space as chatto-web-grants.json. Pass them on the command
@@ -31,6 +41,7 @@ line; they are not stored in Git.
 """
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
@@ -42,6 +53,8 @@ _spec = importlib.util.spec_from_file_location(
 )
 task_agent = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(task_agent)
+
+SIGNING_KEY = os.environ.get("TASK_SIGNING_KEY", "")
 
 RESULTS = []
 
@@ -57,7 +70,7 @@ def wait_result(client, task_id, timeout=60):
     client.sock.settimeout(max(1, int(deadline - time.time())))
     while time.time() < deadline:
         try:
-            subject, raw = client.next_message()
+            subject, raw, _reply = client.next_message()
         except Exception:
             return None
         try:
@@ -69,15 +82,25 @@ def wait_result(client, task_id, timeout=60):
     return None
 
 
-def send(client, agent, task_id, task_type, requested_by, payload, delegated_by="chatto"):
+def build_envelope(agent, task_id, task_type, requested_by, payload,
+                   delegated_by="chatto", reply_subject=None):
     envelope = {
         "task_id": task_id,
+        "agent": agent,
         "type": task_type,
         "requested_by": requested_by,
         "delegated_by": delegated_by,
         "payload": payload,
-        "reply_subject": f"agent.results.{task_id}",
+        "reply_subject": reply_subject or f"agent.results.{task_id}",
     }
+    envelope["auth"] = task_agent.sign_task(envelope, SIGNING_KEY)
+    return envelope
+
+
+def send(client, agent, task_id, task_type, requested_by, payload,
+         delegated_by="chatto", reply_subject=None):
+    envelope = build_envelope(agent, task_id, task_type, requested_by,
+                              payload, delegated_by, reply_subject)
     client.publish(f"agent.tasks.{agent}", envelope)
     return wait_result(client, task_id)
 
@@ -89,6 +112,12 @@ def main():
     parser.add_argument("--other", default="ejames", help="A different Pocket ID username")
     parser.add_argument("--nats-url", default="nats://nats.dev.svc.cluster.local:4222")
     args = parser.parse_args()
+
+    if not SIGNING_KEY:
+        print("TASK_SIGNING_KEY is not set (read it from the "
+              "agent-task-signing Secret); refusing to run unsigned",
+              file=sys.stderr)
+        return 2
 
     client = task_agent.NatsClient(args.nats_url)
     client.connect()
@@ -152,13 +181,61 @@ def main():
     # 6. No identity, no work.
     task_id = str(uuid.uuid4())
     client.publish(f"agent.tasks.{args.agent}", {
-        "task_id": task_id, "type": "echo", "delegated_by": "chatto",
-        "payload": {"text": "no-identity"}, "reply_subject": f"agent.results.{task_id}",
+        "task_id": task_id, "agent": args.agent, "type": "echo",
+        "delegated_by": "chatto", "payload": {"text": "no-identity"},
+        "reply_subject": f"agent.results.{task_id}",
     })
     res = wait_result(client, task_id)
     record("task without requested_by denied",
            bool(res and res.get("status") == "denied"),
            f"status={res.get('status') if res else 'no-reply'}")
+
+    # 7. No gateway-issued identity at all (no `auth`): denied, and
+    # memory is never touched (the note from check 2 is already
+    # forgotten, so re-check with a fresh write attempt instead).
+    task_id = str(uuid.uuid4())
+    unsigned_key = f"unsigned-{task_id[:8]}"
+    client.publish(f"agent.tasks.{args.agent}", {
+        "task_id": task_id, "agent": args.agent, "type": "memory.write",
+        "requested_by": args.owner, "delegated_by": "chatto",
+        "payload": {"scope": "private", "key": unsigned_key,
+                    "value": "must-not-land"},
+        "reply_subject": f"agent.results.{task_id}",
+    })
+    res = wait_result(client, task_id)
+    record("unsigned task denied (no auth)",
+           bool(res and res.get("status") == "denied"),
+           f"status={res.get('status') if res else 'no-reply'}")
+    # ... and the unsigned write really did not land: a signed read
+    # for that key must be not_found, not the planted value.
+    res = send(client, args.agent, str(uuid.uuid4()), "memory.read",
+               args.owner, {"scope": "private", "key": unsigned_key})
+    record("unsigned memory.write left nothing behind",
+           bool(res and res.get("status") == "error"),
+           f"status={res.get('status') if res else 'no-reply'}")
+
+    # 8. auth identity disagrees with the envelope: signed as the
+    # owner, envelope claims the other user. Denied either way.
+    task_id = str(uuid.uuid4())
+    envelope = build_envelope(args.agent, task_id, "echo", args.owner,
+                              {"text": "mismatch"})
+    envelope["requested_by"] = args.other  # tamper after signing
+    client.publish(f"agent.tasks.{args.agent}", envelope)
+    res = wait_result(client, task_id)
+    record("auth/envelope identity mismatch denied",
+           bool(res and res.get("status") == "denied"),
+           f"status={res.get('status') if res else 'no-reply'}")
+
+    # 9. Foreign reply_subject is ignored: the result still arrives
+    # on agent.results.<task_id>, never on agent.tasks.<agent>.
+    task_id = str(uuid.uuid4())
+    res = send(client, args.agent, task_id, "echo", args.owner,
+               {"text": "reply-escape"},
+               reply_subject=f"agent.tasks.{args.agent}")
+    ok = bool(res and res.get("status") == "ok"
+              and res.get("result", {}).get("echo") == "reply-escape")
+    record("foreign reply_subject confined to agent.results.<task_id>",
+           ok, f"status={res.get('status') if res else 'no-reply'}")
 
     failed = [name for name, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

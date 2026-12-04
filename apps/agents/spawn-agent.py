@@ -1,13 +1,23 @@
 """Spawn / retire task agents (design doc section 8; build order step 6).
 
 Spawning an agent = creating a per-agent pod (Deployment) + workspace PVC
-+ ServiceAccount (no RBAC) + NetworkPolicy (DNS + NATS only) + the grant
-record in Git (agents-registry.json). This script is the operator-side
-half: it renders task-agent-template.yaml from a registry entry and
-either writes the manifests to apps/agents/spawned/<name>/ (the GitOps
-path -- commit them, Flux applies the namespace/registry, and the
-spawned manifests are applied with the PR) or applies them directly
-with kubectl (--apply, for pre-merge verification only).
++ ServiceAccount (no RBAC) + the grant record in Git
+(agents-registry.json). Network policy is NOT per-agent: the
+namespace-wide agents-default-deny (step 3, agents.yaml) governs these
+pods. The pod shape comes from task-agent-template.yaml, which is
+derived from step 3's agent-pod-template.yaml (step 3 owns the shape).
+This script is the operator-side half: it renders
+task-agent-template.yaml from a registry entry and either writes the
+manifests to apps/agents/spawned/<name>/ (the GitOps path -- commit
+them, Flux applies the namespace/registry, and the spawned manifests
+are applied with the PR) or applies them directly with kubectl
+(--apply, for pre-merge verification only).
+
+Prerequisite, out-of-band (not in Git): the Secret `agent-task-signing`
+in namespace `agents` (key `signing-key`). The rendered Deployment
+reads TASK_SIGNING_KEY from it, and the worker refuses all tasks
+without it. The same key must be held by the gateway/supervisor side
+that stamps task envelopes.
 
 Rules enforced here, before anything is created:
   - the agent must be registered in agents-registry.json;
@@ -15,10 +25,10 @@ Rules enforced here, before anything is created:
     superset (checked against the registry's supervisor entry);
   - every tool must be in the registry's tool_vocabulary;
   - the name must be a valid DNS label (it becomes Deployment / PVC /
-    ServiceAccount / NetworkPolicy names and the NATS subject).
+    ServiceAccount names and the NATS subject).
 
-Retiring (--retire) deletes the pod, PVC, ServiceAccount and NetworkPolicy
-for that agent. The workspace PVC is deleted by design: the conversation
+Retiring (--retire) deletes the pod, PVC and ServiceAccount for that
+agent. The workspace PVC is deleted by design: the conversation
 log, not the pod, is the durable record (design section 5.1). Retiring
 never touches the supervisor, the registry, or any other agent.
 
@@ -110,7 +120,7 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true",
                         help="also kubectl apply the rendered manifests now (pre-merge verification only)")
     parser.add_argument("--retire", action="store_true",
-                        help="delete the agent's pod, PVC, SA and NetworkPolicy")
+                        help="delete the agent's pod, PVC and SA")
     args = parser.parse_args(argv)
 
     registry = load_registry(args.registry)
@@ -119,13 +129,13 @@ def main(argv=None):
 
     if args.retire:
         if os.path.exists(out_file):
-            print(f"deleting {args.agent} via kubectl (pod, PVC, SA, NetworkPolicy)...")
+            print(f"deleting {args.agent} via kubectl (pod, PVC, SA)...")
             kubectl(["delete", "-f", out_file, "--ignore-not-found"])
         else:
             # No rendered file (e.g. applied pre-merge without committing it):
             # delete by label instead, so the agent can still be retired.
             print(f"no rendered file for {args.agent}; deleting by label...")
-            kubectl(["delete", "deploy,pvc,sa,netpol", "-n", "agents",
+            kubectl(["delete", "deploy,pvc,sa", "-n", "agents",
                      "-l", f"agent={args.agent}", "--ignore-not-found"])
         if os.path.isdir(os.path.dirname(out_file)):
             shutil.rmtree(os.path.dirname(out_file))

@@ -12,6 +12,8 @@ configMapGenerator:
       - registry.json=agents-registry.json
   # Task-agent code, mounted read-only into every spawned pod.
   # ConfigMap changes roll spawned pods because kustomize hashes the name.
+  # (The verify scripts are NOT in this ConfigMap: they run from a
+  # throwaway pod via kubectl cp, and never run inside a worker pod.)
   - name: agent-code
     namespace: agents
     files:

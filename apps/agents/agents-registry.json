@@ -16,7 +16,7 @@
   },
   "task_agents": {
     "demo-task": {
-      "comment": "Example / verification task agent, owned by Calum. Spawning it is: pod + 1Gi workspace PVC + ServiceAccount with no RBAC + NetworkPolicy (DNS + NATS only) + this record. It serves its owner only; any other requested_by is denied. Delete it with spawn-agent.py --retire demo-task (that also deletes its workspace PVC by design -- the conversation log, not the pod, is the durable record). No other task agents are registered yet.",
+      "comment": "Example / verification task agent, owned by Calum. Spawning it is: pod + 2Gi workspace PVC + ServiceAccount with no RBAC + this record (network policy is the namespace-wide agents-default-deny from step 3, not per-agent). It serves its owner only; any other requested_by is denied. Delete it with spawn-agent.py --retire demo-task (that also deletes its workspace PVC by design -- the conversation log, not the pod, is the durable record). No other task agents are registered yet.",
       "owner": "wallbridge.calum@gmail.com",
       "status": "example",
       "supervisor": "chatto",
