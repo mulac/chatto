@@ -193,14 +193,20 @@ async def client_check():
         return
     session, tools = result
     try:
-        res = await session.call_tool("monitoring_power", {"node": "flint"})
+        # MCPClient.call_tool returns the content list, and raises
+        # on isError (the server's "forbidden" surfaces as an
+        # Exception carrying the error text).
+        content = await session.call_tool("monitoring_power", {"node": "flint"})
         text = ""
-        for part in res.content or []:
-            text += getattr(part, "text", "") or (part.get("text", "") if isinstance(part, dict) else "")
+        for part in content or []:
+            if isinstance(part, dict):
+                text += part.get("text", "")
+            else:
+                text += getattr(part, "text", "") or ""
         record(
             "tool call through Open WebUI's MCP client returns live watts",
-            not res.isError and "flint" in text and "W" in text,
-            f"isError={res.isError}",
+            "flint" in text and "W" in text,
+            f"text={text[:80]!r}",
         )
     except Exception as e:
         record("Open WebUI MCP client check", False, f"call_tool failed: {type(e).__name__}: {str(e)[:100]}")
