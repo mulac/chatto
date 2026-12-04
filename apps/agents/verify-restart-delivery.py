@@ -25,6 +25,13 @@ the worker in between:
      PASS means the offline-published task was delivered after the
      restart and answered -- the durable consumer works.
 
+  Ordering matters: start the waiter BEFORE step 3. The result is
+  published on a Core NATS subscription, so a waiter that subscribes
+  after the worker has already answered will miss it (the worker
+  answers within a second of starting, and the task itself is still
+  delivered and acked -- see the worker log). Subscribe first, then
+  restart the worker.
+
 Prints no tokens and no memory values, only PASS/FAIL and ids.
 """
 import argparse
