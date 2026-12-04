@@ -1,0 +1,66 @@
+# chatto-web: the private server-side adapter between Open WebUI and
+# Chatto (apps/family-agent/chatto-web.py, sidecar in the family-agent
+# pod). Open WebUI reaches it at
+# http://chatto-web.family-agent.svc.cluster.local:8080/v1 -- ClusterIP
+# only, no Ingress, no Funnel, Tailscale-only via Open WebUI itself.
+#
+# Secrets are created out-of-band, never in Git (same value in both
+# namespaces, like family-agent-proxy-key):
+#   family-agent/chatto-web-secrets (keys api-key, forward-jwt-secret)
+#     api-key: the adapter API key Open WebUI presents. Must differ
+#       from every other key in the cluster.
+#     forward-jwt-secret: the HS256 secret Open WebUI uses to sign the
+#       X-OpenWebUI-User-Jwt header (FORWARD_USER_INFO_HEADER_JWT_SECRET).
+#   family-agent/chatto-web-identity (key identity.json)
+#     {"emails": {"<Open WebUI account email>": "<Pocket ID username>"}}
+#     Maps the web identity to the grant-table username. No number in
+#     Git; the file itself lives only in the Secret.
+#   openwebui/openwebui-chatto-web (keys api-key, forward-jwt-secret)
+#     Copies of the same two values for the Open WebUI Deployment.
+# The adapter also reads the existing family-agent/openclaw-gateway
+# Secret (key token) from its own container env -- the gateway token
+# never leaves this pod.
+#
+# NetworkPolicy: the namespace-wide family-agent-deny-ingress denies
+# all ingress; the policy below is the single exception, for the
+# adapter port only, from the Open WebUI pod only. The gateway's own
+# loopback listener (18789) still has no Service and no ingress.
+
+# http://chatto-web.family-agent.svc.cluster.local:8080 (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: chatto-web
+  namespace: family-agent
+spec:
+  selector:
+    app: family-agent
+  ports:
+    - name: http
+      port: 8080
+      targetPort: chatto-web
+---
+# Only the Open WebUI pod may call the adapter. Everything else in
+# the cluster is refused (and the deny-ingress policy refuses the
+# rest of the namespace).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: chatto-web-from-openwebui
+  namespace: family-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: family-agent
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - protocol: TCP
+          port: 8080

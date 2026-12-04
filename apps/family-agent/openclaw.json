@@ -14,6 +14,24 @@
     },
     "controlUi": {
       "enabled": true
+    },
+    // OpenAI-compatible streaming HTTP API, loopback only, token auth
+    // (same port, same token as the gateway). This is what the
+    // chatto-web sidecar in this pod talks to so Open WebUI can chat
+    // with Chatto. Deliberately NOT a bind change: bind stays loopback
+    // (PR #63's bind-to-lan change is rejected by pinned OpenClaw
+    // 2026.12.1 at startup with controlUi enabled and no browser
+    // origin configured), and there is still no Service for the
+    // gateway itself. Only the sidecar in this pod can reach it.
+    // A valid gateway token is full operator access to this gateway,
+    // so the token never leaves the pod: the sidecar reads it from
+    // the same Secret as the gateway container.
+    "http": {
+      "endpoints": {
+        "chatCompletions": {
+          "enabled": true
+        }
+      }
     }
   },
   "discovery": {
