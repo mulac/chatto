@@ -15,7 +15,9 @@ broker can, because it identifies the calling pod before forwarding.
   pod's job), the Deployment (stock python:3.13-slim, multi-arch digest
   pin), the ClusterIP Service :8080, and the namespace policy (ingress
   only from `agents`; egress only DNS, k8s-mcp :8080, and the Kubernetes
-  API 10.43.0.1:443 for the caller lookup).
+  API — ClusterIP 10.43.0.1:443 plus its real endpoint thor
+  192.168.4.26:6443, because kube-router enforces egress against the
+  post-DNAT destination).
 - `cluster-read-broker.py` (Flux-managed via ConfigMap): the broker.
   MCP Streamable HTTP on :8080 (/mcp). For each POST it resolves the
   caller's source IP to a pod and ServiceAccount in `agents` through

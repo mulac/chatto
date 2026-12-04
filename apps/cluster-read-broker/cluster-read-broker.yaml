@@ -22,9 +22,9 @@
 #   - Service `cluster-read-broker`: ClusterIP :8080, no Ingress, no Funnel.
 #   - `cluster-read-broker-default-deny` NetworkPolicy (podSelector:
 #     app=cluster-read-broker): ingress only from namespace `agents`;
-#     egress only DNS, k8s-mcp :8080, and the Kubernetes API 10.43.0.1:443
-#     (the ClusterIP of the `kubernetes` Service -- the k3s default, read
-#     live 4 Dec 2026 -- needed for the caller lookup).
+#     egress only DNS, k8s-mcp :8080, and the Kubernetes API (ClusterIP
+#     10.43.0.1:443 plus its real endpoint thor 192.168.4.26:6443 --
+#     kube-router enforces egress against the post-DNAT destination).
 #
 # No secrets in Git; the broker holds no credential for k8s-mcp (it needs
 # none -- k8s-mcp admits it at the network layer) and no user identity yet:
@@ -207,11 +207,21 @@ spec:
             matchLabels:
               app: k8s-mcp
     # The Kubernetes API, for the caller lookup only: GET pods in
-    # namespace agents by pod IP. 10.43.0.1 is the ClusterIP of the
-    # `kubernetes` Service (the k3s default, read live 4 Dec 2026).
+    # namespace agents by pod IP. kube-router enforces egress policy
+    # against the post-DNAT destination, so the ClusterIP rule alone
+    # does not admit the call: the API server's real endpoint (thor,
+    # 192.168.4.26:6443 -- the `kubernetes` Endpoints address, read
+    # live 4 Dec 2026) must be allowed too. 10.43.0.1 is the ClusterIP
+    # of the `kubernetes` Service (the k3s default).
     - ports:
         - port: 443
           protocol: TCP
       to:
         - ipBlock:
             cidr: 10.43.0.1/32
+    - ports:
+        - port: 6443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 192.168.4.26/32
