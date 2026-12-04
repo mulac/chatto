@@ -1,0 +1,217 @@
+# Cluster-read broker for agent pods (agent platform design, sections 4, 5, 7).
+#
+# The grant-enforcing front door for cluster reads. Agent pods never call
+# k8s-mcp directly: that server uses one read-only ServiceAccount for every
+# caller, so it cannot tell agents apart or enforce per-agent grants
+# (Calum's review on PR #70). They call this broker instead, and the
+# broker identifies the calling pod, enforces its grant record, and only
+# then forwards to k8s-mcp.
+#
+# What Flux manages here (this kustomization):
+#   - the `cluster-read-broker` namespace (restricted Pod Security)
+#   - ServiceAccount `cluster-read-broker`: token IS mounted -- the token
+#     is this pod's whole purpose (identifying callers through the API),
+#     and it is never forwarded to a caller. Its only RBAC is the
+#     pod-lookup Role, which lives in apps/agents/agents.yaml (it grants
+#     access inside the `agents` namespace, and putting it here would make
+#     this Kustomization depend on `agents` while `agents` depends on this
+#     one -- a cycle).
+#   - Deployment `cluster-read-broker`: stock python:3.13-slim (multi-arch
+#     digest pin), code from the `cluster-read-broker-config` ConfigMap
+#     (cluster-read-broker.py + grants.json, via configMapGenerator).
+#   - Service `cluster-read-broker`: ClusterIP :8080, no Ingress, no Funnel.
+#   - `cluster-read-broker-default-deny` NetworkPolicy (podSelector:
+#     app=cluster-read-broker): ingress only from namespace `agents`;
+#     egress only DNS, k8s-mcp :8080, and the Kubernetes API 10.43.0.1:443
+#     (the ClusterIP of the `kubernetes` Service -- the k3s default, read
+#     live 4 Dec 2026 -- needed for the caller lookup).
+#
+# No secrets in Git; the broker holds no credential for k8s-mcp (it needs
+# none -- k8s-mcp admits it at the network layer) and no user identity yet:
+# it identifies the calling *pod*. User identity arrives with the gateway
+# (design section 4), and the grant record then gains a user dimension.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cluster-read-broker
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-read-broker
+  namespace: cluster-read-broker
+  annotations:
+    lab.mulac/accepted: token is mounted on purpose -- the broker identifies callers by looking their pod IP up in the API; the token is never forwarded to a caller, and the only RBAC is get/list pods in namespace agents
+automountServiceAccountToken: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-read-broker
+  namespace: cluster-read-broker
+  labels:
+    app: cluster-read-broker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cluster-read-broker
+  template:
+    metadata:
+      labels:
+        app: cluster-read-broker
+    spec:
+      serviceAccountName: cluster-read-broker
+      automountServiceAccountToken: true # the API lookup is this pod's purpose
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/cluster-read-broker.py"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PORT
+              value: "8080"
+            - name: MCP_HOST
+              value: k8s-mcp.k8s-mcp.svc.cluster.local
+            - name: MCP_PORT
+              value: "8080"
+            - name: GRANTS_PATH
+              value: /config/grants.json
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: cluster-read-broker-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://cluster-read-broker.cluster-read-broker.svc.cluster.local:8080/mcp
+# (ClusterIP, never exposed). Agent pods call this, never k8s-mcp.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cluster-read-broker
+  namespace: cluster-read-broker
+spec:
+  selector:
+    app: cluster-read-broker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only agent pods may call the broker. The broker may only reach DNS,
+# k8s-mcp :8080, and the Kubernetes API (for the caller lookup).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cluster-read-broker-default-deny
+  namespace: cluster-read-broker
+spec:
+  podSelector:
+    matchLabels:
+      app: cluster-read-broker
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # DNS only, to kube-dns.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # The k8s-mcp tool server, :8080.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: k8s-mcp
+          podSelector:
+            matchLabels:
+              app: k8s-mcp
+    # The Kubernetes API, for the caller lookup only: GET pods in
+    # namespace agents by pod IP. 10.43.0.1 is the ClusterIP of the
+    # `kubernetes` Service (the k3s default, read live 4 Dec 2026).
+    - ports:
+        - port: 443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 10.43.0.1/32

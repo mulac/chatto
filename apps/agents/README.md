@@ -11,15 +11,36 @@ NetworkPolicy + PVC + resource limits. No new sandbox framework.
   ResourceQuota, a LimitRange, and the namespace-wide
   `agents-default-deny` NetworkPolicy. It applies to every agent
   pod: ingress deny-all, egress allowlist only (DNS, the llm model
-  endpoint :8080, the read-only k8s-mcp tool :8080, and 443 to
-  package registries outside the private ranges).
+  endpoint :8080, the cluster-read broker :8080, and the PyPI-only
+  registry proxy :8080). There is no direct k8s-mcp access and no
+  direct public egress — both were removed in the PR #70 rework
+  (see below).
 - `agent-pod-template.yaml` (template, NOT Flux-managed): the pod
   shape to copy per agent — Deployment + 2Gi workspace PVC + own
   ServiceAccount with no RBAC. `sleep infinity` on
   python:3.13-slim (multi-arch digest pin); the agent software
   arrives with step 6.
 
-## Spawning an agent (until step 6 automates it)
+## Cluster reads: via the broker, never direct
+
+Agent pods do NOT call k8s-mcp directly. That server uses one
+read-only ServiceAccount for every caller, so it cannot tell agents
+apart or enforce per-agent grants (Calum's review on PR #70). They
+call the cluster-read broker instead
+(`apps/cluster-read-broker`): it identifies the calling pod by its
+source IP, enforces that agent's namespace + tool grants from
+`grants.json`, and only then forwards to k8s-mcp. The broker is the
+only agent-side caller k8s-mcp admits. An agent with no grant record
+can identify but cannot call any tool.
+
+## Package installs: via the registry proxy, never direct
+
+There is no direct public egress from agent pods. `pip install`
+goes through the PyPI-only registry proxy (`apps/registry-proxy`):
+`PIP_INDEX_URL` in the pod template points pip at it, and the proxy
+only ever fetches pypi.org + files.pythonhosted.org. The old
+443-to-0.0.0.0/0 rule permitted public HTTPS generally and was
+removed in the PR #70 rework (Calum's review).
 
 1. Copy `agent-pod-template.yaml`, rename `agent-template` to the
    agent's name everywhere.
@@ -38,7 +59,7 @@ from the template in `agents`:
 
 - trivial command ran (`hostname`, `whoami` as uid 1000, `ls`).
 - package install worked: `pip install --target=/workspace/.local`
-  reached PyPI through the 443 registry egress, and the installed
+  reached PyPI through the registry proxy, and the installed
   package imported.
 - workspace persisted: a file written to /workspace survived the
   pod being deleted and recreated (PVC reattached).
@@ -48,9 +69,6 @@ from the template in `agents`:
 
 ## Known limits (not hidden)
 
-- The 443 registry egress is an IP-range allowlist, not named
-  hosts: NetworkPolicy cannot name hosts. A registry proxy is the
-  future tightening.
 - Ingress is deny-all until the gateway (step 1) lands and adds
   its one exception. Agent-to-agent traffic goes via the bus.
 - The template pod is a shell, not an agent: no OpenClaw, no
@@ -59,10 +77,10 @@ from the template in `agents`:
   necessary but not sufficient. Each granted tool service must
   also admit agent pods on ingress, or the call is refused at the
   target even though egress allows it (found live: the probe
-  could not reach the model endpoint or k8s-mcp until their
-  ingress policies gained an `agents` entry). This PR adds those
-  two ingress entries (apps/llm, apps/k8s-mcp). A future tool
-  service needs the same entry when it grants agent access.
-  Network admission grants no authority by itself: the proxy API
-  key and the MCP server's RBAC still decide per call, and agent
-  pods hold neither credential.
+  could not reach the model endpoint until its ingress policy
+  gained an `agents` entry). The same applies in reverse for the
+  broker: agent pods are admitted to the broker, and the broker is
+  admitted to k8s-mcp — agents are not. Network admission grants
+  no authority by itself: the proxy API key and the broker's grant
+  table still decide per call, and agent pods hold neither
+  credential.

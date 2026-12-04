@@ -12,10 +12,10 @@ the primitives already exist; no new sandbox framework.
   namespace, a ResourceQuota, a LimitRange, the `agent-job`
   ServiceAccount (no RBAC at all, token not mounted), the
   namespace-wide `agent-sandbox-default-deny` NetworkPolicy
-  (ingress deny-all; egress DNS + 443 to package registries
-  outside the private ranges — deliberately no egress to the model
-  endpoint or any tool service), and the `agent-job-images`
-  ConfigMap: the image allowlist.
+  (ingress deny-all; egress DNS + the PyPI-only registry proxy
+  :8080 — deliberately no egress to the model endpoint, the
+  cluster-read broker, or any tool service), and the
+  `agent-job-images` ConfigMap: the image allowlist.
 - `job-template.yaml` (template, NOT Flux-managed): the Job shape
   — backoffLimit 0, activeDeadlineSeconds 600, ttl 3600,
   restartPolicy Never, non-root, read-only root filesystem,
@@ -59,8 +59,12 @@ and returns only the logs to the agent.
   defend against a human with kubectl access, who can already
   create pods anywhere in the cluster. A validating webhook is a
   later hardening step if that threat model ever matters.
-- The 443 registry egress is an IP-range allowlist, not named
-  hosts: NetworkPolicy cannot name hosts.
+- The 443 registry egress is gone: jobs reach the public internet
+  only through the PyPI-only registry proxy (`apps/registry-proxy`),
+  and pip is pointed at it in the job template. Anything not on
+  PyPI belongs in a prebuilt allowlisted image instead — jobs have
+  no other network. The proxy's own broad 443 egress is confined to
+  that one purpose-built pod, and its nginx config is the allowlist.
 - Jobs hold no credentials and cannot reach any tool service. If
   a job needs a tool result, the agent fetches it and passes the
   data in — the job never gets the credential.

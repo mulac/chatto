@@ -8,10 +8,12 @@
 #
 # Shape: one Deployment (1 replica), one PVC workspace, one
 # ServiceAccount with effectively no RBAC. The agent is its own
-# machine inside the pod: it can install packages (egress to the
-# registries is in the namespace policy), run commands, write files.
-# Its workspace is /workspace on the PVC; the container filesystem
-# is ephemeral and read-only.
+# machine inside the pod: it can install packages (pip is pointed at
+# the PyPI-only registry proxy, apps/registry-proxy -- there is no
+# direct public egress), run commands, write files. Cluster reads go
+# through the grant-enforcing broker (apps/cluster-read-broker), never
+# direct to k8s-mcp. Its workspace is /workspace on the PVC; the
+# container filesystem is ephemeral and read-only.
 #
 # Image: python:3.13-slim, multi-arch index pinned by digest
 # (amd64 + arm64: thor is arm64, slate/flint amd64). The agent shell
@@ -80,6 +82,13 @@ spec:
               value: /workspace
             - name: TMPDIR
               value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
           volumeMounts:
             - name: workspace
               mountPath: /workspace

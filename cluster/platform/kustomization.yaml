@@ -25,5 +25,7 @@ resources:
   - dcgm-exporter.yaml
   - agents.yaml
   - agent-sandbox.yaml
+  - cluster-read-broker.yaml
+  - registry-proxy.yaml
   - ../../sources
 

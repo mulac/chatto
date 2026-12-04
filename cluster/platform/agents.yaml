@@ -11,6 +11,8 @@ spec:
   timeout: 5m
   dependsOn:
     - name: llm
+    - name: cluster-read-broker
+    - name: registry-proxy
   sourceRef:
     kind: GitRepository
     name: flux-system
