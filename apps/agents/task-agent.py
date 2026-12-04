@@ -462,9 +462,13 @@ def main():
                     continue
                 finally:
                     client.sock.settimeout(None)
-                if subject != deliver_subject:
-                    # Only the consumer's deliver subject carries tasks;
-                    # anything else (e.g. a late request reply) is ignored.
+                if subject != task_subject:
+                    # The worker subscribes only to the consumer's deliver
+                    # subject, so a MSG on agent.tasks.<agent> IS a
+                    # JetStream delivery: the server routes it to the
+                    # deliver subject but keeps the ORIGINAL subject in
+                    # the MSG header (and the ack reply-to in $JS.ACK.).
+                    # Anything else (e.g. a late request reply) is ignored.
                     continue
                 try:
                     task = json.loads(raw.decode())
