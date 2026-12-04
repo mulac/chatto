@@ -1,0 +1,273 @@
+# GitOps write broker v1 (design doc sections 4, 7, 10 step 4).
+#
+# A small broker service that lets a trusted agent write code and open PRs
+# against mulac/chatto and mulac/homelab, with Flux applying after merge
+# as the safe way to change cluster state. The agent never holds a GitHub
+# token: this broker holds it server-side (out-of-band Secret), scoped per
+# user via the grant table, logs every write, and refuses direct push to
+# main (PRs only, branches only). See broker.py for the full behaviour and
+# apps/gitops-broker/README.md for the credential setup.
+#
+# Image: stock python:3.12-slim, linux/arm64 manifest pinned by digest
+# (same image string as apps/agent-gateway/agent-gateway.yaml; thor is
+# arm64). The code is stdlib-only and arrives via ConfigMap from Git.
+#
+# Secrets are created out-of-band, never in Git:
+#   gitops-broker/gitops-broker-github key token
+#     Fine-grained GitHub token (see README.md for exactly what to
+#     create). Optional mount: the pod starts without it, /readyz fails,
+#     and every write returns 503 credential_not_configured — fail closed.
+# Audit log: JSON lines to stdout and to /data/audit.log on the PVC below
+# (1Gi local-path, not in the backup allowlist). Who, repo, branch, file
+# paths + sizes, result, PR number/URL. Never file contents or tokens.
+#
+# NetworkPolicy is enforced cluster-wide by kube-router. The policies
+# below are the whole access story: only the family-agent pod (Chatto)
+# and the agent-gateway pod may call the broker, and the broker may only
+# egress to cluster DNS, Pocket ID (443 via the tailnet, for token
+# verification) and the public internet on 443 (GitHub API only in
+# practice — the code calls no other host; tightening that to an
+# api.github.com allowlist needs an egress proxy and is a follow-up).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitops-broker
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitops-broker-audit
+  namespace: gitops-broker
+  annotations:
+    lab.mulac/accepted: local-path RWO for the broker audit log; this PVC is not in the backup allowlist
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The broker makes no Kubernetes API calls, so this ServiceAccount has no
+# Role or RoleBinding at all. automountServiceAccountToken is off.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitops-broker
+  namespace: gitops-broker
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitops-broker
+  namespace: gitops-broker
+  labels:
+    app: gitops-broker
+  annotations:
+    lab.mulac/accepted: pinned to thor because the local-path audit PVC binds to that node
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO audit volume: never two pods at once
+  selector:
+    matchLabels:
+      app: gitops-broker
+  template:
+    metadata:
+      labels:
+        app: gitops-broker
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534 # nobody (python:3.12-slim has no dedicated user)
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: python:3.12-slim@sha256:d85015f061f0c189e6cc615135bf107d344b9eedcfaaf9d13c45aca0377c6a35
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/config/broker.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: POCKET_ID_ISSUER
+              value: https://id.tail1bf2c0.ts.net
+            - name: GRANTS_PATH
+              value: /config/gitops-grants.json
+            - name: GITHUB_TOKEN_FILE
+              value: /secrets/github-token
+            - name: AUDIT_PATH
+              value: /data/audit.log
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          # Readiness is /healthz on purpose, NOT /readyz: the broker must
+          # be Reachable (and able to refuse writes with audited 401/403/
+          # 503 answers) before the GitHub credential exists. If readiness
+          # were /readyz, the Service would have zero endpoints until
+          # Calum creates the token, and no caller could reach the broker
+          # at all — including the unauthenticated checks. /readyz stays
+          # the operator signal: it reports 503 naming the missing
+          # credential until the Secret exists. The startup probe is
+          # /healthz too, so a missing credential never restart-loops
+          # the pod — fail closed, not fail flapping.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: gitops-broker-config
+        - name: secrets
+          secret:
+            secretName: gitops-broker-github
+            optional: true
+        - name: data
+          persistentVolumeClaim:
+            claimName: gitops-broker-audit
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://gitops-broker.gitops-broker.svc.cluster.local:8080 (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitops-broker
+  namespace: gitops-broker
+spec:
+  selector:
+    app: gitops-broker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only Chatto's pod (family-agent) and the agent gateway pod may call the
+# broker. Everything else in the cluster is refused.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gitops-broker-from-agents
+  namespace: gitops-broker
+spec:
+  podSelector:
+    matchLabels:
+      app: gitops-broker
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: family-agent
+          podSelector:
+            matchLabels:
+              app: family-agent
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-gateway
+          podSelector:
+            matchLabels:
+              app: agent-gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Egress from the broker pod. DNS is the cluster resolver. The 443 rule
+# to 100.64.0.0/10 is Pocket ID via the Tailscale network
+# (id.tail1bf2c0.ts.net, for token verification). The 443 rule to
+# 0.0.0.0/0 is the GitHub API (api.github.com) — the code calls no other
+# public host. See the header note: narrowing that to api.github.com
+# needs an egress proxy and is a follow-up, not a v1 blocker, because
+# the broker code itself only ever dials api.github.com and Pocket ID.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gitops-broker-egress
+  namespace: gitops-broker
+spec:
+  podSelector:
+    matchLabels:
+      app: gitops-broker
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
