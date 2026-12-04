@@ -139,7 +139,9 @@ private key, so the token is the v1 path.
    ```
 
    Then check readiness: `kubectl -n gitops-broker exec deploy/gitops-broker --
-   wget -qO- http://localhost:8080/readyz` should print `{"ok": true}`.
+   python3 -c "import json,urllib.request;print(urllib.request.urlopen('http://localhost:8080/readyz').read().decode())"`
+   should print `{"ok": true}`. (There is no wget or curl in the
+   `python:3.12-slim` image, so the check is a python one-liner.)
    (The pod is Ready before the Secret exists — readiness means "able
    to answer", and `/readyz` is the signal for "credential present".)
    No restart is needed: the broker re-reads the token file on every
