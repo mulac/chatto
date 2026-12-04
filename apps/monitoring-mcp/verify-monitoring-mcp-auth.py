@@ -170,13 +170,70 @@ def direct_checks():
 
 
 async def client_check():
-    """One real tool call through Open WebUI's own MCP client."""
+    """One real tool call through Open WebUI's own MCP client.
+
+    The live Open WebUI pod runs from main, where the monitoring
+    connection is not configured yet (it arrives with this PR), so
+    the branch's connection is appended to the live connection list
+    for this check only -- the same Config.upsert override pattern
+    apps/openwebui/verify-tools-access.py uses -- and restored
+    afterwards. Refuses while ENABLE_PERSISTENT_CONFIG is true.
+    """
     try:
+        from open_webui.config import ENABLE_PERSISTENT_CONFIG
+        from open_webui.models.config import Config
         from open_webui.models.users import UserModel
         from open_webui.utils.tools import connect_mcp_server
     except Exception as e:
         record("Open WebUI MCP client check", False, f"import failed: {type(e).__name__}")
         return
+    if ENABLE_PERSISTENT_CONFIG:
+        record("Open WebUI MCP client check", False, "refusing config override while ENABLE_PERSISTENT_CONFIG is true")
+        return
+    monitoring_conn = {
+        "type": "mcp",
+        "url": "http://monitoring-mcp.monitoring-mcp.svc.cluster.local:8080/mcp",
+        "path": "",
+        "auth_type": "none",
+        "key": "",
+        "config": {"enable": True, "access_grants": []},
+        "info": {
+            "id": "monitoring",
+            "name": "Monitoring (read-only)",
+            "description": "Lab power, GPU and temperatures from VictoriaMetrics. Admin only.",
+        },
+    }
+    added = False
+    try:
+        conns = await Config.get("tool_server.connections", []) or []
+        if not any(
+            c.get("type") == "mcp" and (c.get("info") or {}).get("id") == "monitoring"
+            for c in conns
+        ):
+            await Config.upsert({"tool_server.connections": [*conns, monitoring_conn]})
+            added = True
+    except Exception as e:
+        record("Open WebUI MCP client check", False, f"connection override failed: {type(e).__name__}: {str(e)[:100]}")
+        return
+    try:
+        await _client_call()
+    finally:
+        if added:
+            try:
+                conns = await Config.get("tool_server.connections", []) or []
+                kept = [
+                    c for c in conns
+                    if not (c.get("type") == "mcp" and (c.get("info") or {}).get("id") == "monitoring")
+                ]
+                await Config.upsert({"tool_server.connections": kept})
+            except Exception:
+                pass
+
+
+async def _client_call():
+    from open_webui.models.users import UserModel
+    from open_webui.utils.tools import connect_mcp_server
+
     now = int(time.time())
     user = UserModel(
         id="verify-admin", email="verify-admin@example.invalid",
