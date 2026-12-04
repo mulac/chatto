@@ -51,6 +51,17 @@ and returns only the logs to the agent.
 - A job pod could NOT reach the Kubernetes API or the llm
   endpoint (no egress to them). The exact matrix is in the PR body.
 
+## Rework verification (4 Dec 2026, after the review changes)
+
+Pre-merge apply of the reworked branch, `run-agent-job.sh` from the
+branch:
+
+- A trivial command ran and returned stdout (rc=0).
+- `pip install six` worked through the registry proxy (six 1.17.0).
+- Direct public HTTPS failed inside a job (URLError, job rc=1).
+- A job could NOT reach the cluster-read broker, k8s-mcp, or the
+  llm endpoint (all three TCP connects denied).
+
 ## Known limits (not hidden)
 
 - The allowlist is enforced by the wrapper script, not by

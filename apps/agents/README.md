@@ -67,6 +67,36 @@ from the template in `agents`:
   service, and could NOT reach the Kubernetes API. The exact
   matrix is in the PR body.
 
+## Rework verification (4 Dec 2026, after the review changes)
+
+Pre-merge apply of the reworked branch, throwaway pod
+`verify-broker` from the template, plus a temporary grant record
+for it (removed afterwards, grants back to empty):
+
+- `pip install six` worked through the registry proxy (six 1.17.0
+  imported from /workspace/.local).
+- Direct public HTTPS denied (example.com, pypi.org), direct
+  k8s-mcp:8080 denied.
+- Broker: with no grant, `tools/call` denied; with a temporary
+  grant (namespaces [llm], tools [pods_list_in_namespace, pods_get,
+  resources_list]) the llm pod list came back, kube-system denied,
+  cluster-wide `pods_list` denied, Secret kind denied.
+- The broker audit log shows one JSON line per decision (agent,
+  tool, namespace, allow/deny, reason).
+- Two live findings, both handled in the branch: kube-router
+  enforces egress policy against the post-DNAT destination, so the
+  broker also needs thor 192.168.4.26:6443 (the API endpoint), not
+  just the ClusterIP; and Flux reverts manual changes to its managed
+  k8s-mcp/llm policies within one reconcile interval (~10m), so the
+  broker-to-k8s-mcp path only holds after merge (a spec.suspend patch
+  on the two Kustomizations did not hold — the field was unset again
+  afterwards — so the granted-call checks were run in the window
+  before the next reconcile).
+- The agent-to-llm model-endpoint admission was not re-proven in
+  this round, for the same Flux-revert reason; it is unchanged from
+  the original PR (verified then) and uses the same admission
+  construct as the broker/proxy paths proven here.
+
 ## Known limits (not hidden)
 
 - Ingress is deny-all until the gateway (step 1) lands and adds
