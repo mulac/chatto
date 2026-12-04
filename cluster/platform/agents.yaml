@@ -1,0 +1,28 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agents
+  namespace: flux-system
+spec:
+  path: ./apps/agents
+  # The agents namespace holds task-agent workspace PVCs. Prune would
+  # delete them with the namespace, same reasoning as family-agent
+  # (step 6; the PR #70 rework inherited prune: true from step 3
+  # without deciding it -- the PVCs are the reason it stays false).
+  prune: false
+  interval: 10m
+  wait: true
+  timeout: 10m
+  dependsOn:
+    # nats: step 6's worker consumes tasks from the agent-events bus,
+    # so the agents app waits for it. llm / cluster-read-broker /
+    # registry-proxy: the namespace policy admits those services, so
+    # they must exist first (PR #70). family-agent is NOT a dependency:
+    # nothing in this app reads it (dropped in the PR #70 rework).
+    - name: nats
+    - name: llm
+    - name: cluster-read-broker
+    - name: registry-proxy
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

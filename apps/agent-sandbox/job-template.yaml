@@ -1,0 +1,77 @@
+# Ephemeral Job template for the sandbox runner (design section 6).
+#
+# TEMPLATE -- not in kustomization.yaml, so Flux does not apply it.
+# run-agent-job.sh fills in __JOB_NAME__, __IMAGE__ and COMMAND and applies
+# the result. Do not apply this file directly: it has placeholders.
+#
+# The agent only ever sees stdout and stderr back. The job cannot
+# reach the cluster, the model endpoint, or any tool service -- its
+# only egress is DNS and the PyPI-only registry proxy :8080
+# (apps/registry-proxy; pip is pointed at it below, so `pip install`
+# still works with no direct public egress) -- and its ServiceAccount
+# has no RBAC and no mounted token.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: agent-sandbox
+spec:
+  backoffLimit: 0 # a failed job does not retry; the agent sees the failure once
+  activeDeadlineSeconds: 600 # run-agent-job.sh overrides with --timeout
+  ttlSecondsAfterFinished: 3600 # logs survive an hour, then GC
+  template:
+    metadata:
+      labels:
+        app: agent-job
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      serviceAccountName: agent-job
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: job
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "COMMAND"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

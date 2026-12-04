@@ -1,9 +1,13 @@
 # Read-only Kubernetes tool for Open WebUI (admins only; see apps/openwebui/openwebui.yaml TOOL_SERVER_CONNECTIONS).
 # Server: containers/kubernetes-mcp-server v0.1.3, multi-arch, pinned by index digest. Runs in its own namespace,
-# ClusterIP only (no Ingress, no Funnel), and only the Open WebUI pod may connect (NetworkPolicy).
+# ClusterIP only (no Ingress, no Funnel), and only the Open WebUI pod and the cluster-read broker may connect (NetworkPolicy).
 # Access control, from the outside in:
 #   1. Open WebUI: the connection has no access_grants, which means admin-only (see apps/openwebui).
-#   2. NetworkPolicy: only pods labelled app=openwebui in namespace openwebui can reach port 8080.
+#   2. NetworkPolicy: only pods labelled app=openwebui in namespace openwebui, and the cluster-read broker pod,
+#      can reach port 8080. Agent pods NEVER call this server directly: it uses one read-only ServiceAccount for
+#      every caller, so it cannot tell agents apart or enforce per-agent namespace and tool grants. They call the
+#      broker (apps/cluster-read-broker), which identifies the calling pod and enforces its grant record first
+#      (Calum's review on PR #70).
 #   3. Server flags (config.toml): read-only tools only, no kubeconfig tool, Secret and ConfigMap denied.
 #   4. RBAC below (what Kubernetes itself enforces for this pod's ServiceAccount):
 #      - get/list/watch only, on a fixed list of kinds. No Secrets, no ConfigMaps, no ServiceAccounts, no RBAC kinds,
@@ -187,7 +191,10 @@ spec:
       port: 8080
       targetPort: http
 ---
-# Only the Open WebUI pod may call the tool server. Everything else in the cluster is refused.
+# Only the Open WebUI pod and the cluster-read broker may call the tool server.
+# Everything else in the cluster is refused. Agent pods are NOT admitted here:
+# they call the broker (apps/cluster-read-broker), which enforces each agent's
+# namespace and tool grants before forwarding (review on PR #70).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -206,6 +213,15 @@ spec:
           podSelector:
             matchLabels:
               app: openwebui
+      ports:
+        - port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cluster-read-broker
+          podSelector:
+            matchLabels:
+              app: cluster-read-broker
       ports:
         - port: 8080
 ---
@@ -386,3 +402,4 @@ subjects:
   - kind: ServiceAccount
     name: k8s-mcp
     namespace: k8s-mcp
+

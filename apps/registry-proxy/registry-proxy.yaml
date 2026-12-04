@@ -1,0 +1,207 @@
+# PyPI-only registry proxy (agent platform design, section 6).
+#
+# Calum's review on PR #70: the old 443 rule permitted public IPv4 HTTPS
+# generally, while the intended grant is package installation only. The
+# fix is this proxy, not a wider rule: agent pods and sandbox jobs reach
+# the public internet only through it, and only for PyPI.
+#
+# What Flux manages here (this kustomization):
+#   - the `registry-proxy` namespace (restricted Pod Security)
+#   - Deployment `pypi-proxy`: nginxinc/nginx-unprivileged 1.29-alpine,
+#     multi-arch index pinned by digest (amd64 + arm64: thor is arm64,
+#     slate/flint amd64), running as the nginx user (101) on :8080 with
+#     a read-only root filesystem. The server config comes from the
+#     `pypi-proxy-config` ConfigMap (nginx.conf, via configMapGenerator),
+#     mounted as /etc/nginx/conf.d/default.conf.
+#   - Service `pypi-proxy`: ClusterIP :8080, no Ingress, no Funnel.
+#   - `pypi-proxy-default-deny` NetworkPolicy: ingress only from the
+#     `agents` and `agent-sandbox` namespaces; egress only DNS and 443
+#     to 0.0.0.0/0 except the private ranges. That broad 443 rule is the
+#     one NetworkPolicy allows -- it cannot name hosts -- so the real
+#     allowlist is the nginx config: only pypi.org/simple/ and
+#     files.pythonhosted.org/packages/ are ever fetched, everything else
+#     404s. The proxy is the single place the broad rule lives; no agent
+#     pod or job pod has it any more.
+#
+# How clients use it: PIP_INDEX_URL + PIP_TRUSTED_HOST in the agent pod
+# template (apps/agents/agent-pod-template.yaml) and the job template
+# (apps/agent-sandbox/job-template.yaml) point pip at
+# http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/.
+# Container image pulls are unaffected: the kubelet pulls those, not the
+# pods. If a job needs a package that is not on PyPI, it belongs in a
+# prebuilt allowlisted image instead -- jobs have no other network.
+#
+# No secrets in Git. No credentials of any kind: the proxy serves public
+# PyPI, which needs no auth.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: registry-proxy
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pypi-proxy
+  namespace: registry-proxy
+  labels:
+    app: pypi-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pypi-proxy
+  template:
+    metadata:
+      labels:
+        app: pypi-proxy
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.29-alpine@sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+            - name: run
+              mountPath: /var/run
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: pypi-proxy-config
+            items:
+              - key: nginx.conf
+                path: default.conf
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: cache
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+---
+# http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+# (ClusterIP, never exposed). pip's index URL for agent pods and jobs.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pypi-proxy
+  namespace: registry-proxy
+spec:
+  selector:
+    app: pypi-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only agent pods and sandbox job pods may call the proxy. The proxy may
+# only reach DNS and public 443 -- and its nginx config is the allowlist
+# that makes that egress PyPI-only (see the header comment above).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pypi-proxy-default-deny
+  namespace: registry-proxy
+spec:
+  podSelector:
+    matchLabels:
+      app: pypi-proxy
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-sandbox
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # DNS only, to kube-dns.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # Public HTTPS only. Same private-range except-list as
+    # family-agent-egress: excludes pod/service CIDRs, LAN, Tailscale
+    # and link-local, so the proxy cannot reach anything in-cluster or
+    # on the home network. Only pypi.org and files.pythonhosted.org are
+    # ever requested -- that is enforced by nginx.conf, because
+    # NetworkPolicy cannot name hosts.
+    - ports:
+        - port: 443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16

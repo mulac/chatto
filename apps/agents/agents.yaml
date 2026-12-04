@@ -1,0 +1,176 @@
+# Per-agent pods (agent platform design, sections 5.1, 6, 10 step 3).
+#
+# Flux manages this file: the `agents` namespace (restricted Pod
+# Security, ResourceQuota, LimitRange) and `agents-default-deny`, a
+# namespace-wide NetworkPolicy applying to every agent pod.
+# Ingress: deny all (the gateway exception arrives with step 1).
+# Egress allowlist only: DNS, the NATS agent-events bus (dev :4222 --
+# agent-to-agent traffic goes via the bus, and step 6 workers consume
+# tasks from it; the namespace policy is the single place agent egress
+# is decided), llm/inference-proxy :8080, the cluster-read broker
+# :8080 (the grant-enforcing front door for cluster reads -- agent
+# pods NEVER call k8s-mcp directly, review on PR #70), and the
+# PyPI-only registry proxy :8080 (package installs -- there is NO
+# direct public egress any more, review on PR #70). NOT allowed: the
+# Kubernetes API, k8s-mcp, any other in-cluster Service, the LAN,
+# Tailscale, or the public internet direct.
+# The pod template itself is agent-pod-template.yaml (not applied
+# by Flux). No Ingress, no Funnel, no secrets in Git; agent pods
+# hold no credentials. See apps/agents/README.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agents-quota
+  namespace: agents
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 4Gi
+    limits.cpu: "4"
+    limits.memory: 8Gi
+    pods: "10"
+    persistentvolumeclaims: "10"
+    requests.storage: 20Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agents-limits
+  namespace: agents
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: "1"
+        memory: 1Gi
+---
+# Namespace-wide default deny for every agent pod. An agent pod can
+# reach only the egress allowlist below, and nothing can reach it.
+# Step 6 task agents share this policy: no per-agent NetworkPolicy is
+# added, because NetworkPolicy is union semantics -- a second policy
+# could only widen what a task agent may reach, never narrow it. A
+# task agent holds no credential for the llm or cluster-read broker
+# endpoints, so the wider namespace egress grants it no authority; its
+# worker code only ever talks to NATS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-default-deny
+  namespace: agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: [] # deny all; the gateway exception arrives with step 1
+  egress:
+    # DNS only, to kube-dns.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # Model endpoint.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm
+          podSelector:
+            matchLabels:
+              app: inference-proxy
+    # Agent-events bus (NATS). Every agent pod may reach it: delegation
+    # goes via the bus, and step 6 workers consume tasks from it.
+    - ports:
+        - port: 4222
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+    # Cluster reads go through the grant-enforcing broker, never direct
+    # to k8s-mcp (review on PR #70): k8s-mcp uses one read-only
+    # ServiceAccount for every caller, so it cannot tell agents apart.
+    # The broker (apps/cluster-read-broker) identifies the calling pod
+    # and enforces its namespace + tool grants before forwarding.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cluster-read-broker
+          podSelector:
+            matchLabels:
+              app: cluster-read-broker
+    # Package installs go through the PyPI-only registry proxy
+    # (apps/registry-proxy), never direct to the public internet
+    # (review on PR #70): pip is pointed at it (PIP_INDEX_URL in the
+    # pod template) and the proxy only ever fetches pypi.org +
+    # files.pythonhosted.org.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: registry-proxy
+          podSelector:
+            matchLabels:
+              app: pypi-proxy
+---
+# What the cluster-read broker may do in this namespace: get/list pods,
+# so it can identify a calling pod by its source IP (its ServiceAccount
+# name is the agent's name, and the grant key). This Role lives here, not
+# in apps/cluster-read-broker: it grants access inside THIS namespace, and
+# the broker's Kustomization must not depend on this one -- that would be
+# a cycle, since this namespace's policy depends on the broker. Read-only,
+# pods only, this namespace only; no Secrets, no other kinds.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-read-broker-pod-lookup
+  namespace: agents
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-read-broker-pod-lookup
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-read-broker-pod-lookup
+subjects:
+  - kind: ServiceAccount
+    name: cluster-read-broker
+    namespace: cluster-read-broker
