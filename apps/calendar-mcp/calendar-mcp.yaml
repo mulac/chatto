@@ -16,23 +16,45 @@
 #     closed with "not configured". Nothing is read until Calum
 #     creates this Secret, and the service never sees a password.
 #
-# Why it is NOT in Open WebUI's TOOL_SERVER_CONNECTIONS yet: Open
-# WebUI cannot scope an MCP connection to one admin, and this service
-# reads Calum's personal mailbox. Wiring it in would let any Open
-# WebUI admin (currently Calum and Evan) read Calum's mail through a
-# non-Chatto model, bypassing the per-user grant table. The
-# chatto-web adapter already enforces calendar_tools per user for
-# the Chatto path (explicit grant only, no admin-role bypass; only
-# Calum is granted). Wiring waits on per-user MCP gating or a
-# per-user token exchange -- see the step-2 PR.
+# Why it is NOT in Open WebUI's TOOL_SERVER_CONNECTIONS yet: the
+# per-user execution check now exists in this server (item 2 above),
+# so an ungranted admin would be denied at execution. But no Google
+# credentials are installed for this service yet, so wiring it would
+# only serve "not configured" errors. Wiring waits on Calum
+# installing the calendar-mcp-credentials Secret and a decision to
+# list it -- see the step-2 PR.
 #
 # Access control, from the outside in:
 #   1. chatto-web adapter: 403 unless explicitly granted
 #      calendar_tools (see above).
-#   2. NetworkPolicy below: ingress only from the Open WebUI pod,
+#   2. This server, on every tools/call: it verifies the signed
+#      per-request user JWT Open WebUI forwards
+#      (X-OpenWebUI-User-Jwt, HS256, same secret the adapter uses)
+#      and authorises the original requester against the same grant
+#      table. Only an explicitly granted calendar_tools user passes
+#      -- an admin without the grant is denied at execution, before
+#      anything is read. This check lands BEFORE any real account is
+#      connected: no Google credentials exist for this service yet.
+#   3. NetworkPolicy below: ingress only from the Open WebUI pod,
 #      egress only to DNS and to public HTTPS (Google APIs).
-#   3. The server itself: read endpoints only, result caps, no
+#   4. The server itself: read endpoints only, result caps, no
 #      caller-supplied URLs or credentials, fail-closed.
+#
+# Secrets are created out-of-band, never in Git (same values as the
+# adapter's Secrets, like openwebui-chatto-web):
+#   calendar-mcp/calendar-mcp-auth (keys forward-jwt-secret, identity.json)
+#     forward-jwt-secret: the HS256 secret Open WebUI uses to sign
+#       the X-OpenWebUI-User-Jwt header (same value as
+#       family-agent/chatto-web-secrets forward-jwt-secret).
+#     identity.json: {"emails": {"<Open WebUI account email>":
+#       "<Pocket ID username>"}} (same value as
+#       family-agent/chatto-web-identity). Without it, every user
+#       resolves to the grant-table defaults.
+# The grant table itself (grants.json) is a CI-checked copy of
+# apps/family-agent/chatto-web-grants.json, generated into a
+# ConfigMap by apps/calendar-mcp/kustomization.yaml.
+# The Google credentials Secret (calendar-mcp-credentials) is NOT
+# created by this change and no account is connected.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -85,9 +107,29 @@ spec:
               value: "8080"
             - name: CREDENTIALS_PATH
               value: /credentials/google-credentials.json
+            # Requester authorisation (apps/mcp_auth.py): the shared
+            # secret Open WebUI uses to sign X-OpenWebUI-User-Jwt.
+            # Optional here so a missing Secret fails in readyz
+            # (deny-all at execution) instead of crash-looping.
+            - name: FORWARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: calendar-mcp-auth
+                  key: forward-jwt-secret
+                  optional: true
+            - name: GRANTS_PATH
+              value: /grants/grants.json
+            - name: IDENTITY_PATH
+              value: /identity/identity.json
           volumeMounts:
             - name: calendar-mcp
               mountPath: /config
+              readOnly: true
+            - name: grants
+              mountPath: /grants
+              readOnly: true
+            - name: identity
+              mountPath: /identity
               readOnly: true
             - name: credentials
               mountPath: /credentials
@@ -132,6 +174,16 @@ spec:
         - name: calendar-mcp
           configMap:
             name: calendar-mcp
+        - name: grants
+          configMap:
+            name: calendar-mcp-grants
+        - name: identity
+          secret:
+            secretName: calendar-mcp-auth
+            optional: true
+            items:
+              - key: identity.json
+                path: identity.json
         - name: credentials
           secret:
             secretName: calendar-mcp-credentials

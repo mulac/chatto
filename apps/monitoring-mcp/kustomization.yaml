@@ -7,3 +7,13 @@ configMapGenerator:
     namespace: monitoring-mcp
     files:
       - monitoring-mcp.py
+      - mcp_auth.py
+  # Copy of apps/family-agent/chatto-web-grants.json (the master).
+  # Kustomize cannot read files outside this app dir, so each MCP
+  # app carries its own copy; ci/scripts/validate.py fails the
+  # build if a copy drifts from the master. Edit the master, then
+  # copy it here and to apps/calendar-mcp/grants.json.
+  - name: monitoring-mcp-grants
+    namespace: monitoring-mcp
+    files:
+      - grants.json

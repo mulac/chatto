@@ -27,10 +27,20 @@ Access control, from the outside in:
   2. chatto-web adapter: a chat request carrying one of these tools
      is 403 unless the user is an admin or granted monitoring_tools
      in apps/family-agent/chatto-web-grants.json.
-  3. NetworkPolicy: only pods labelled app=openwebui in namespace
+  3. This server, on every tools/call: it verifies the signed
+     per-request user JWT Open WebUI forwards
+     (X-OpenWebUI-User-Jwt, HS256, same secret the adapter uses)
+     and authorises the original requester against the same grant
+     table (apps/mcp_auth.py; grants.json is a CI-checked copy of
+     the adapter's table). An admin passes, or a user explicitly
+     granted monitoring_tools; anyone else -- including a caller
+     with no identity at all -- is denied at execution, before
+     any query runs. The plain X-OpenWebUI-User-* headers are
+     never trusted: without the shared secret they are forgeable.
+  4. NetworkPolicy: only pods labelled app=openwebui in namespace
      openwebui can reach port 8080, and this pod can only egress to
      DNS and to the VictoriaMetrics service.
-  4. This server: fixed queries only, result caps, no credentials.
+  5. This server: fixed queries only, result caps, no credentials.
 
 Image: stock python:3.13-slim, code arrives via ConfigMap from Git,
 the same pattern as the chatto-web adapter. No third-party packages.
@@ -44,6 +54,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import mcp_auth
+
+TOOL_CLASS = "monitoring"
 
 VM_BASE_URL = os.environ.get(
     "VM_BASE_URL", "http://vmsingle-vm.monitoring.svc.cluster.local:8428"
@@ -156,8 +170,13 @@ def fmt_temps(cpu_series, gpu_series):
     return lines
 
 
-def run_tool(name, args):
-    """Run one tool. Returns (text, is_error)."""
+def run_tool(name, args, auth):
+    """Run one tool. Returns (text, is_error).
+
+    auth is the mcp_auth.authorize() result for the original
+    requester; it is only used for the audit log (hashed user id,
+    role, chat id -- never email or name).
+    """
     if not isinstance(args, dict):
         return "arguments must be an object", True
     node = args.get("node")
@@ -197,6 +216,9 @@ def run_tool(name, args):
             decision="error",
             tool=name,
             node=node,
+            user_hash=mcp_auth.user_hash(auth["user_id"]),
+            role=auth["role"],
+            chat_id=auth["chat_id"],
             took_ms=int((time.time() - started) * 1000),
         )
         return "VictoriaMetrics query failed: " + str(e)[:150], True
@@ -205,6 +227,9 @@ def run_tool(name, args):
         decision="allow",
         tool=name,
         node=node,
+        user_hash=mcp_auth.user_hash(auth["user_id"]),
+        role=auth["role"],
+        chat_id=auth["chat_id"],
         series=len(lines),
         took_ms=int((time.time() - started) * 1000),
     )
@@ -279,8 +304,16 @@ def rpc_error(req_id, code, message):
     }
 
 
-def handle_rpc(req):
-    """Handle one JSON-RPC request. Returns (status, body-or-None)."""
+def handle_rpc(req, headers=None):
+    """Handle one JSON-RPC request. Returns (status, body-or-None).
+
+    headers is the HTTP request headers. tools/call is the only
+    method that executes anything, and it authorises the original
+    requester first (mcp_auth.authorize): a call with no verifiable
+    user JWT, or from a user with no monitoring grant, is denied
+    before any query runs. initialize / tools/list / ping stay open:
+    they execute nothing and Open WebUI calls them with no user.
+    """
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
         return 400, rpc_error(None, -32600, "request must be a JSON-RPC 2.0 object")
     method = req.get("method")
@@ -313,11 +346,30 @@ def handle_rpc(req):
         params = req.get("params") or {}
         name = params.get("name")
         args = params.get("arguments") or {}
+        try:
+            auth = mcp_auth.authorize(headers, TOOL_CLASS)
+        except mcp_auth.AuthError as e:
+            audit(
+                "tool.denied",
+                decision="deny",
+                reason=e.message,
+                tool=name if isinstance(name, str) else None,
+                user_hash=e.user_hash,
+                role=e.role,
+                chat_id=mcp_auth._header(headers, "X-OpenWebUI-Chat-Id"),
+            )
+            if is_notification:
+                return 202, None
+            return 200, rpc_error(
+                req_id,
+                -32000,
+                "forbidden: the requesting user is not authorised for this tool",
+            )
         if name not in TOOL_NAMES:
             if is_notification:
                 return 202, None
             return 200, rpc_error(req_id, -32602, "unknown tool: " + str(name)[:64])
-        text, is_error = run_tool(name, args)
+        text, is_error = run_tool(name, args, auth)
         result = {
             "content": [{"type": "text", "text": text}],
             "isError": is_error,
@@ -359,13 +411,22 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/healthz":
                 self._send_json(200, {"ok": True})
             elif self.path == "/readyz":
+                problems = []
+                if not mcp_auth.FORWARD_JWT_SECRET:
+                    # Without the shared secret no requester can be
+                    # verified, so every tools/call would deny: fail
+                    # the rollout loudly instead of serving denials.
+                    problems.append("forward JWT secret is not configured")
                 try:
                     vm_query("up")
-                    self._send_json(200, {"ok": True})
                 except Exception as e:
+                    problems.append(str(e)[:150])
+                if problems:
                     self._send_json(
-                        503, {"ok": False, "problems": [str(e)[:150]]}
+                        503, {"ok": False, "problems": problems}
                     )
+                else:
+                    self._send_json(200, {"ok": True})
             elif self.path == "/mcp":
                 self._sse_stream()
             else:
@@ -427,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                     rpc_error(None, -32700, "body is not valid JSON"),
                 )
                 return
-            status, body = handle_rpc(req)
+            status, body = handle_rpc(req, self.headers)
             extra = None
             if (
                 isinstance(req, dict)
@@ -449,7 +510,8 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
     print(
-        f"monitoring-mcp listening on :{PORT} vm={VM_BASE_URL}",
+        f"monitoring-mcp listening on :{PORT} vm={VM_BASE_URL} "
+        f"forward_jwt={'configured' if mcp_auth.FORWARD_JWT_SECRET else 'MISSING'}",
         flush=True,
     )
     try:

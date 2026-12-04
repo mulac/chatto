@@ -13,6 +13,8 @@ resources:
   - openwebui.yaml
   - searxng.yaml
   - k8s-mcp.yaml
+  - monitoring-mcp.yaml
+  - calendar-mcp.yaml
   - health.yaml
   - vaultwarden.yaml
   - uptime-kuma.yaml

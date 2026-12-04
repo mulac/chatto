@@ -34,17 +34,30 @@ Access control, from the outside in:
      apps/family-agent/chatto-web-grants.json. There is NO admin-role
      bypass here, because this service reads Calum's personal mailbox
      and Evan is an Open WebUI admin too. Only Calum is granted.
-  2. Open WebUI: this connection is deliberately NOT wired into
-     TOOL_SERVER_CONNECTIONS yet. Open WebUI cannot scope an MCP
-     connection to one admin, so wiring it would let any Open WebUI
-     admin read Calum's mail through a non-Chatto model. Wiring it
-     waits on per-user MCP gating (or a per-user token exchange).
-     Until then the tool is verified directly at the MCP layer.
-  3. NetworkPolicy: only pods labelled app=openwebui in namespace
+  2. This server, on every tools/call: it verifies the signed
+     per-request user JWT Open WebUI forwards
+     (X-OpenWebUI-User-Jwt, HS256, same secret the adapter uses)
+     and authorises the original requester against the same grant
+     table (apps/mcp_auth.py; grants.json is a CI-checked copy of
+     the adapter's table). Only an explicitly granted calendar_tools
+     user passes -- an admin without the grant is denied at
+     execution, before anything is read. The plain
+     X-OpenWebUI-User-* headers are never trusted: without the
+     shared secret they are forgeable. This check lands BEFORE any
+     real account is connected: no Google credentials exist for
+     this service yet, and none are created by this change.
+  3. Open WebUI: this connection is deliberately NOT wired into
+     TOOL_SERVER_CONNECTIONS yet. The per-user execution check
+     above now exists, but there are still no credentials, so
+     wiring it would only serve "not configured" errors. Wiring
+     waits on Calum installing the credentials Secret and a
+     decision to list it. Until then the tool is verified directly
+     at the MCP layer.
+  4. NetworkPolicy: only pods labelled app=openwebui in namespace
      openwebui can reach port 8080 (the verify pod runs with that
      label), and this pod can only egress to DNS and to public
      HTTPS (Google APIs).
-  4. This server: read endpoints only, result caps, no caller-
+  5. This server: read endpoints only, result caps, no caller-
      supplied URLs, hosts, or credentials.
 
 Image: stock python:3.13-slim, code arrives via ConfigMap from Git,
@@ -60,6 +73,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import mcp_auth
+
+TOOL_CLASS = "calendar"
 
 CREDENTIALS_PATH = os.environ.get(
     "CREDENTIALS_PATH", "/credentials/google-credentials.json"
@@ -206,8 +223,15 @@ def _cap(text):
     return text[:MAX_CHARS] + "\n[truncated: output capped at 8000 chars]"
 
 
-def run_tool(name, args):
-    """Run one tool. Returns (text, is_error)."""
+def run_tool(name, args, auth):
+    """Run one tool. Returns (text, is_error).
+
+    auth is the mcp_auth.authorize() result for the original
+    requester; it is only used for the audit log (hashed user id,
+    role, chat id -- never email or name). Authorisation already
+    happened before this is called, so a granted call with no
+    credentials still returns "not configured" here.
+    """
     if _credentials is None:
         return NOT_CONFIGURED, True
     if not isinstance(args, dict):
@@ -282,15 +306,34 @@ def run_tool(name, args):
         else:
             return "unknown tool: " + str(name)[:64], True
     except ValueError as e:
-        audit("tool.error", decision="error", tool=name, took_ms=int((time.time() - started) * 1000))
+        audit(
+            "tool.error",
+            decision="error",
+            tool=name,
+            user_hash=mcp_auth.user_hash(auth["user_id"]),
+            role=auth["role"],
+            chat_id=auth["chat_id"],
+            took_ms=int((time.time() - started) * 1000),
+        )
         return "Calendar/email read failed: " + str(e)[:150], True
     except Exception as e:
-        audit("tool.error", decision="error", tool=name, took_ms=int((time.time() - started) * 1000))
+        audit(
+            "tool.error",
+            decision="error",
+            tool=name,
+            user_hash=mcp_auth.user_hash(auth["user_id"]),
+            role=auth["role"],
+            chat_id=auth["chat_id"],
+            took_ms=int((time.time() - started) * 1000),
+        )
         return "Calendar/email read failed: " + type(e).__name__, True
     audit(
         "tool.ok",
         decision="allow",
         tool=name,
+        user_hash=mcp_auth.user_hash(auth["user_id"]),
+        role=auth["role"],
+        chat_id=auth["chat_id"],
         results=count,
         took_ms=int((time.time() - started) * 1000),
     )
@@ -352,7 +395,15 @@ def rpc_error(req_id, code, message):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def handle_rpc(req):
+def handle_rpc(req, headers=None):
+    """Handle one JSON-RPC request. Returns (status, body-or-None).
+
+    tools/call authorises the original requester first
+    (mcp_auth.authorize): only an explicitly granted calendar_tools
+    user passes, admin role or not. A denied call never reaches
+    run_tool, so no Google call is ever made for it. initialize /
+    tools/list / ping execute nothing and stay open.
+    """
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
         return 400, rpc_error(None, -32600, "request must be a JSON-RPC 2.0 object")
     method = req.get("method")
@@ -385,11 +436,30 @@ def handle_rpc(req):
         params = req.get("params") or {}
         name = params.get("name")
         args = params.get("arguments") or {}
+        try:
+            auth = mcp_auth.authorize(headers, TOOL_CLASS)
+        except mcp_auth.AuthError as e:
+            audit(
+                "tool.denied",
+                decision="deny",
+                reason=e.message,
+                tool=name if isinstance(name, str) else None,
+                user_hash=e.user_hash,
+                role=e.role,
+                chat_id=mcp_auth._header(headers, "X-OpenWebUI-Chat-Id"),
+            )
+            if is_notification:
+                return 202, None
+            return 200, rpc_error(
+                req_id,
+                -32000,
+                "forbidden: the requesting user is not authorised for this tool",
+            )
         if name not in TOOL_NAMES:
             if is_notification:
                 return 202, None
             return 200, rpc_error(req_id, -32602, "unknown tool: " + str(name)[:64])
-        text, is_error = run_tool(name, args)
+        text, is_error = run_tool(name, args, auth)
         result = {"content": [{"type": "text", "text": text}], "isError": is_error}
         if is_notification:
             return 202, None
@@ -430,8 +500,26 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/readyz":
                 # Ready even when unconfigured: the pod runs and fails
                 # closed per tool call, rather than crash-looping.
-                # configured=false is reported, not hidden.
-                self._send_json(200, {"ok": True, "configured": _credentials is not None})
+                # configured=false is reported, not hidden. But the
+                # forward JWT secret is required: without it no
+                # requester can be verified, so every tools/call
+                # would deny -- fail the rollout loudly instead.
+                problems = []
+                if not mcp_auth.FORWARD_JWT_SECRET:
+                    problems.append("forward JWT secret is not configured")
+                if problems:
+                    self._send_json(
+                        503,
+                        {
+                            "ok": False,
+                            "configured": _credentials is not None,
+                            "problems": problems,
+                        },
+                    )
+                else:
+                    self._send_json(
+                        200, {"ok": True, "configured": _credentials is not None}
+                    )
             elif self.path == "/mcp":
                 self._sse_stream()
             else:
@@ -487,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeDecodeError):
                 self._send_json(400, rpc_error(None, -32700, "body is not valid JSON"))
                 return
-            status, body = handle_rpc(req)
+            status, body = handle_rpc(req, self.headers)
             extra = None
             if (
                 isinstance(req, dict)
@@ -508,7 +596,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     load_credentials()
     print(
-        f"calendar-mcp listening on :{PORT} configured={_credentials is not None}",
+        f"calendar-mcp listening on :{PORT} configured={_credentials is not None} "
+        f"forward_jwt={'configured' if mcp_auth.FORWARD_JWT_SECRET else 'MISSING'}",
         flush=True,
     )
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

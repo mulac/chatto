@@ -13,12 +13,34 @@
 #   2. chatto-web adapter: a chat request carrying one of these tools
 #      is 403 unless the user is an admin or granted monitoring_tools
 #      in apps/family-agent/chatto-web-grants.json.
-#   3. NetworkPolicy below: ingress only from the Open WebUI pod,
+#   3. This server, on every tools/call: it verifies the signed
+#      per-request user JWT Open WebUI forwards
+#      (X-OpenWebUI-User-Jwt, HS256, same secret the adapter uses)
+#      and authorises the original requester against the same grant
+#      table. An admin passes, or a user explicitly granted
+#      monitoring_tools; anyone else is denied at execution, before
+#      any query runs. The plain X-OpenWebUI-User-* headers are
+#      never trusted.
+#   4. NetworkPolicy below: ingress only from the Open WebUI pod,
 #      egress only to DNS and to the vmsingle pod.
-#   4. The server itself: fixed query allowlist, node filter validated
+#   5. The server itself: fixed query allowlist, node filter validated
 #      against thor/slate/flint, result caps. No credentials of any
 #      kind: VictoriaMetrics is unauthenticated in-cluster, and this
 #      pod holds no Secret.
+#
+# Secrets are created out-of-band, never in Git (same values as the
+# adapter's Secrets, like openwebui-chatto-web):
+#   monitoring-mcp/monitoring-mcp-auth (keys forward-jwt-secret, identity.json)
+#     forward-jwt-secret: the HS256 secret Open WebUI uses to sign
+#       the X-OpenWebUI-User-Jwt header (same value as
+#       family-agent/chatto-web-secrets forward-jwt-secret).
+#     identity.json: {"emails": {"<Open WebUI account email>":
+#       "<Pocket ID username>"}} (same value as
+#       family-agent/chatto-web-identity). Without it, every user
+#       resolves to the grant-table defaults.
+# The grant table itself (grants.json) is a CI-checked copy of
+# apps/family-agent/chatto-web-grants.json, generated into a
+# ConfigMap by apps/monitoring-mcp/kustomization.yaml.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -71,9 +93,29 @@ spec:
               value: "8080"
             - name: VM_BASE_URL
               value: http://vmsingle-vm.monitoring.svc.cluster.local:8428
+            # Requester authorisation (apps/mcp_auth.py): the shared
+            # secret Open WebUI uses to sign X-OpenWebUI-User-Jwt.
+            # Optional here so a missing Secret fails in readyz
+            # (deny-all at execution) instead of crash-looping.
+            - name: FORWARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-mcp-auth
+                  key: forward-jwt-secret
+                  optional: true
+            - name: GRANTS_PATH
+              value: /grants/grants.json
+            - name: IDENTITY_PATH
+              value: /identity/identity.json
           volumeMounts:
             - name: monitoring-mcp
               mountPath: /config
+              readOnly: true
+            - name: grants
+              mountPath: /grants
+              readOnly: true
+            - name: identity
+              mountPath: /identity
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -115,6 +157,16 @@ spec:
         - name: monitoring-mcp
           configMap:
             name: monitoring-mcp
+        - name: grants
+          configMap:
+            name: monitoring-mcp-grants
+        - name: identity
+          secret:
+            secretName: monitoring-mcp-auth
+            optional: true
+            items:
+              - key: identity.json
+                path: identity.json
         - name: tmp
           emptyDir:
             sizeLimit: 32Mi

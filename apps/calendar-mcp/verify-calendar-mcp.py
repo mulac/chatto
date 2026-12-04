@@ -9,15 +9,21 @@ summary.
 With no Google credentials installed, the expected result is:
 healthz/readyz answer, MCP initialize works, tools/list returns
 exactly the three read tools (calendar_events, email_search,
-email_read), and every tools/call fails closed with a "not
-configured" error. There must be no write tool listed at all (no
+email_read), and every tools/call WITHOUT a signed forward user JWT
+is denied at execution ("forbidden") -- the authorisation happens
+before the credentials check, so this pod cannot tell whether
+credentials exist. There must be no write tool listed at all (no
 send, create, update, delete, or label tool).
 
-  python3 verify-calendar-mcp.py
-
+The granted path (a granted user gets "not configured", proving the
+call passed authorisation and then failed closed on credentials) is
+covered by verify-calendar-mcp-auth.py, which runs inside the
+calendar-mcp pod itself so it can use the real mapped identity.
 Re-run after Calum installs the calendar-mcp-credentials Secret to
 prove the live read path; that run needs Calum and is out of scope
 for this check.
+
+  python3 verify-calendar-mcp.py
 """
 import json
 import sys
@@ -66,6 +72,13 @@ def tool_call(name, args=None):
     return status, bool(result.get("isError")), text
 
 
+def tool_error_text(name, args=None):
+    """tools/call error text (JSON-RPC error message), or ''."""
+    status, doc = rpc("tools/call", {"name": name, "arguments": args or {}}, req_id=2)
+    err = doc.get("error") or {}
+    return status, str(err.get("message") or "")
+
+
 def main():
     s, _ = call("GET", "/healthz")
     record("healthz 200", s == 200, f"status={s}")
@@ -99,11 +112,11 @@ def main():
         ("email_search", {"query": "test"}),
         ("email_read", {"message_id": "x"}),
     ):
-        s, err, text = tool_call(tool, args)
+        s, msg = tool_error_text(tool, args)
         record(
-            f"{tool} fails closed with no credentials",
-            s == 200 and err and "not configured" in text,
-            f"status={s} err={err}",
+            f"{tool} with no identity is denied at execution",
+            s == 200 and "forbidden" in msg,
+            f"status={s} msg={msg[:60]}",
         )
 
     s, err, text = tool_call("email_send", {"to": "x", "body": "y"})
