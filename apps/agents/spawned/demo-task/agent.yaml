@@ -1,0 +1,204 @@
+# Task-agent pod template -- DO NOT apply directly and DO NOT list in a
+# kustomization. Rendered by spawn-agent.py from an entry in
+# agents-registry.json, which fills in the __PLACEHOLDERS__ below.
+#
+# Ownership (PR #67 review): step 3 owns the pod shape
+# (agent-pod-template.yaml) and the namespace policy (agents.yaml);
+# this file is derived from that template and adds ONLY what the
+# step-6 worker needs: the task-agent.py command, the agent-code
+# ConfigMap mount, the identity env (AGENT_*, TASK_SIGNING_KEY), and
+# the heartbeat probes. Same image digest, same securityContext,
+# same 2Gi workspace PVC shape. If the step-3 template changes,
+# this file must be re-derived from it, not edited independently.
+# (Re-derived in the PR #67 rebase onto the PR #70 head: pip now
+# points at the PyPI-only registry proxy, like the step-3 template.)
+#
+# Spawning an agent (design doc section 8) is these three objects plus
+# the grant record in Git:
+#   - Deployment: one pod, the agent's shell/workspace. Stock
+#     python:3.13-slim (same pinned digest as the step-3 template),
+#     stdlib-only task-agent.py from the agent-code ConfigMap.
+#   - PersistentVolumeClaim: 2Gi local-path workspace (same size as
+#     the step-3 template). The pod is replaceable; the PVC is the
+#     persistent bit. Retiring the agent deletes the PVC by design
+#     (the conversation log is the durable record, design section 5.1).
+#   - ServiceAccount: named, with no RoleBinding -- the agent has no
+#     Kubernetes API access at all. automountServiceAccountToken is false.
+# No per-agent NetworkPolicy: the namespace-wide agents-default-deny
+# (step 3, agents.yaml) already governs these pods, and NetworkPolicy
+# is union semantics, so a second policy could only widen what a task
+# agent may reach, never narrow it. The worker code only talks to NATS
+# and holds no credential for the llm or cluster-read broker endpoints.
+# Cluster reads, when a later step wires them, go through the
+# grant-enforcing broker (apps/cluster-read-broker), never direct
+# to k8s-mcp; spawning a k8s.read agent also writes its broker grant
+# record (see spawn-agent.py).
+#
+# TASK_SIGNING_KEY comes from the out-of-band Secret `agent-task-signing`
+# (namespace agents, key `signing-key`), created by the operator -- it
+# is never in Git. Without it the worker refuses all tasks (fail closed).
+# The same key is held by the gateway/supervisor side, which stamps
+# every task envelope; see task-agent.py.
+#
+# Rendered by spawn-agent.py from an entry in agents-registry.json.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-demo-task-workspace
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: demo-task
+  annotations:
+    lab.mulac/accepted: local-path RWO on whichever node the pod lands on (WaitForFirstConsumer); the PVC is the agent's persistent workspace, not in the backup allowlist -- the conversation log is the durable record; deleted when the agent is retired
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-demo-task
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: demo-task
+  annotations:
+    lab.mulac/accepted: own ServiceAccount with effectively no RBAC -- no Role or RoleBinding references it, and the token is not mounted
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-demo-task
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: demo-task
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one workspace volume: never two writers
+  selector:
+    matchLabels:
+      app: task-agent
+      agent: demo-task
+  template:
+    metadata:
+      labels:
+        app: task-agent
+        agent: demo-task
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      serviceAccountName: agent-demo-task
+      # Agent pods and sandbox jobs run only on flint and slate (amd64),
+      # never on thor (control plane, shared services, GPU). Calum, 5 Dec 2026.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["flint", "slate"]
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/task-agent.py"]
+          env:
+            - name: AGENT_NAME
+              value: demo-task
+            - name: AGENT_OWNER
+              value: wallbridge.calum@gmail.com
+            - name: AGENT_SUPERVISOR
+              value: chatto
+            - name: AGENT_TOOLS
+              value: '["echo", "memory.read", "memory.write", "memory.list", "memory.forget"]' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: TASK_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agent-task-signing
+                  key: signing-key
+            - name: NATS_URL
+              value: "nats://nats.dev.svc.cluster.local:4222"
+            - name: MEMORY_DIR
+              value: /workspace/memory
+            - name: HOME
+              value: /workspace
+            - name: TMPDIR
+              value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          volumeMounts:
+            - name: code
+              mountPath: /config
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp-volume
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: code
+          configMap:
+            name: agent-code
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-demo-task-workspace
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 64Mi
