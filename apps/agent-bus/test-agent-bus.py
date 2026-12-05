@@ -60,6 +60,12 @@ class Render(unittest.TestCase):
                 open(os.path.join(HERE, "..", "agents", "ed25519.py"), "rb") as b:
             self.assertEqual(a.read(), b.read())
 
+    def test_agents_copies_match(self):
+        for name in ("busclient.py", "nkeys.py"):
+            with open(os.path.join(HERE, name), "rb") as a, \
+                    open(os.path.join(HERE, "..", "agents", name), "rb") as b:
+                self.assertEqual(a.read(), b.read(), name)
+
     def test_sentinel_always_present_and_denied(self):
         users = ra.users(self.registry, {})
         self.assertEqual(len(users), 1)

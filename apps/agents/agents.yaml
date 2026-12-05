@@ -4,7 +4,7 @@
 # Security, ResourceQuota, LimitRange) and `agents-default-deny`, a
 # namespace-wide NetworkPolicy applying to every agent pod.
 # Ingress: deny all (the gateway exception arrives with step 1).
-# Egress allowlist only: DNS, the NATS agent-events bus (dev :4222 --
+# Egress allowlist only: DNS, the agent-bus NATS (agent-bus :4222 --
 # agent-to-agent traffic goes via the bus, and step 6 workers consume
 # tasks from it; the namespace policy is the single place agent egress
 # is decided), llm/inference-proxy :8080, the cluster-read broker
@@ -101,22 +101,11 @@ spec:
           podSelector:
             matchLabels:
               app: inference-proxy
-    # Agent-events bus (NATS). Every agent pod may reach it: delegation
-    # goes via the bus, and step 6 workers consume tasks from it.
-    - ports:
-        - port: 4222
-          protocol: TCP
-      to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: dev
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: nats
-    # agent-bus (dedicated NATS, M4). Every client authenticates with
-    # its own nkey and the server enforces per-agent subject
-    # permissions (apps/agent-bus). The dev rule above is removed once
-    # the workers have moved here.
+    # agent-bus (dedicated NATS, M4). Every agent pod may reach it:
+    # delegation goes via the bus, and workers pull tasks from it. Every
+    # client authenticates with its own nkey and the server enforces
+    # per-agent subject permissions (apps/agent-bus). dev/nats is no
+    # longer reachable from agent pods.
     - ports:
         - port: 4222
           protocol: TCP

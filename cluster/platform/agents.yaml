@@ -14,12 +14,14 @@ spec:
   wait: true
   timeout: 10m
   dependsOn:
-    # nats: step 6's worker consumes tasks from the agent-events bus,
-    # so the agents app waits for it. llm / cluster-read-broker /
+    # agent-bus: workers pull tasks from it (M4; was dev nats).
+    # gvisor: spawned agents run with runtimeClassName gvisor, so the
+    # RuntimeClass must exist first. llm / cluster-read-broker /
     # registry-proxy: the namespace policy admits those services, so
     # they must exist first (PR #70). family-agent is NOT a dependency:
     # nothing in this app reads it (dropped in the PR #70 rework).
-    - name: nats
+    - name: agent-bus
+    - name: gvisor
     - name: llm
     - name: cluster-read-broker
     - name: registry-proxy
