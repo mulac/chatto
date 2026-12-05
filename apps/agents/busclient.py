@@ -117,7 +117,11 @@ class Bus:
             if line == b"PONG":
                 self.errors += errs
                 return errs
-            if line.startswith(b"-ERR"):
+            if line == b"PING":
+                # Answer server keepalives, or a long-lived client that
+                # only ever flushes is dropped after two missed PINGs.
+                self.sock.sendall(b"PONG\r\n")
+            elif line.startswith(b"-ERR"):
                 errs.append(line.decode(errors="replace"))
             elif line.startswith(b"MSG ") or line.startswith(b"HMSG "):
                 self._skip_msg(line)

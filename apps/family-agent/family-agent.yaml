@@ -29,6 +29,12 @@
 #     degrades the sidecar instead of blocking the gateway pod.
 #   family-agent/chatto-web-identity key identity.json (optional)
 #     email -> Pocket ID username map for the sidecar's grant table.
+#   family-agent/gateway-signing-key key private.pem (optional mount)
+#     Ed25519 gateway signing key (public half gateway-1 in
+#     apps/agents/keys.json). Only the agent-gateway sidecar mounts it.
+#   family-agent/agent-bus-nkey-gateway key private.pem (optional mount)
+#     the gateway's agent-bus NATS user key (public nkey in
+#     apps/agent-bus/nkeys.json). Only the agent-gateway sidecar mounts it.
 # No cloud model keys are mounted. OPENCLAW_CONFIG_READONLY is not set.
 #
 # The gateway listens on 127.0.0.1 only. There is no Service for it,
@@ -329,6 +335,10 @@ spec:
               value: /identity/identity.json
             - name: POCKET_ID_EXPECTED_AUD
               value: https://chatto-web.tail1bf2c0.ts.net
+            # agent-gateway sidecar below (M4). Fire-and-forget: chat
+            # never waits for or fails on it.
+            - name: AGENT_GATEWAY_URL
+              value: http://127.0.0.1:18790
             - name: OPENCLAW_GATEWAY_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -406,6 +416,63 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
+        # agent-gateway (M4): publishes signed reference envelopes for
+        # authenticated web requests to agent-bus (in.web.<user>), and is
+        # the only holder of the gateway signing key and the gateway's
+        # agent-bus nkey. Loopback listener 127.0.0.1:18790, no Service,
+        # no port declared. Both key Secrets are optional mounts: without
+        # them it reports degraded on /status and publishes nothing. It
+        # has no probes and no readiness gate, so it can never make the
+        # pod unready or touch the OpenClaw (WhatsApp) container; a
+        # crash restarts only this container.
+        - name: agent-gateway
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/gateway/agent-gateway.py", "serve"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: NATS_URL
+              value: nats://agent-bus-nats.agent-bus.svc.cluster.local:4222
+            - name: BUS_KEY_PATH
+              value: /bus-key/private.pem
+            - name: SIGNING_KEY_PATH
+              value: /signing-key/private.pem
+            - name: IDENTITY_KEYS
+              value: /gateway/keys.json
+          volumeMounts:
+            - name: agent-gateway
+              mountPath: /gateway
+              readOnly: true
+            - name: gateway-signing-key
+              mountPath: /signing-key
+              readOnly: true
+            - name: agent-bus-nkey-gateway
+              mountPath: /bus-key
+              readOnly: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -420,6 +487,20 @@ spec:
           secret:
             secretName: chatto-web-identity
             optional: true
+        - name: agent-gateway
+          configMap:
+            name: agent-gateway
+        # Readable through the pod fsGroup (1000), never world-readable.
+        - name: gateway-signing-key
+          secret:
+            secretName: gateway-signing-key
+            optional: true
+            defaultMode: 0440
+        - name: agent-bus-nkey-gateway
+          secret:
+            secretName: agent-bus-nkey-gateway
+            optional: true
+            defaultMode: 0440
         - name: tmp-volume
           emptyDir:
             sizeLimit: 256Mi
