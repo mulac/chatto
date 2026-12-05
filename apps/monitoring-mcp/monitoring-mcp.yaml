@@ -24,9 +24,8 @@
 #   4. NetworkPolicy below: ingress only from the Open WebUI pod,
 #      egress only to DNS and to the vmsingle pod.
 #   5. The server itself: fixed query allowlist, node filter validated
-#      against thor/slate/flint, result caps. No credentials of any
-#      kind: VictoriaMetrics is unauthenticated in-cluster, and this
-#      pod holds no Secret.
+#      against thor/slate/flint, and result caps. VictoriaMetrics is
+#      unauthenticated in-cluster.
 #
 # Secrets are created out-of-band, never in Git (same values as the
 # adapter's Secrets, like openwebui-chatto-web):
@@ -38,6 +37,9 @@
 #       "<Pocket ID username>"}} (same value as
 #       family-agent/chatto-web-identity). Without it, every user
 #       resolves to the grant-table defaults.
+# The signing key is required for readiness. Verify that an admin can
+# run a monitoring query in Open WebUI and that a regular user cannot
+# access the monitoring connection.
 # The grant table itself (grants.json) is a CI-checked copy of
 # apps/family-agent/chatto-web-grants.json, generated into a
 # ConfigMap by apps/monitoring-mcp/kustomization.yaml.

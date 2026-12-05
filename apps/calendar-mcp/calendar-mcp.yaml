@@ -16,13 +16,9 @@
 #     closed with "not configured". Nothing is read until Calum
 #     creates this Secret, and the service never sees a password.
 #
-# Why it is NOT in Open WebUI's TOOL_SERVER_CONNECTIONS yet: the
-# per-user execution check now exists in this server (item 2 above),
-# so an ungranted admin would be denied at execution. But no Google
-# credentials are installed for this service yet, so wiring it would
-# only serve "not configured" errors. Wiring waits on Calum
-# installing the calendar-mcp-credentials Secret and a decision to
-# list it -- see the step-2 PR.
+# Calendar and mail are held back from the monitoring rollout.
+# Add the Flux registration, Open WebUI connection and Google
+# credentials after service-specific requester authentication is ready.
 #
 # Access control, from the outside in:
 #   1. chatto-web adapter: 403 unless explicitly granted

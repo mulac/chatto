@@ -9,6 +9,8 @@ spec:
   interval: 10m
   wait: true
   timeout: 5m
+  dependsOn:
+    - name: monitoring
   sourceRef:
     kind: GitRepository
     name: flux-system
