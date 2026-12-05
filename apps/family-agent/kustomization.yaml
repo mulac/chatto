@@ -16,3 +16,15 @@ configMapGenerator:
     files:
       - chatto-web.py
       - grants.json=chatto-web-grants.json
+  # agent-gateway sidecar (M4). busclient.py / nkeys.py / ed25519.py /
+  # idtoken.py / keys.json are copies of apps/agent-bus and apps/agents;
+  # test-agent-gateway.py checks they stay identical. Public keys only.
+  - name: agent-gateway
+    namespace: family-agent
+    files:
+      - agent-gateway.py
+      - busclient.py
+      - nkeys.py
+      - ed25519.py
+      - idtoken.py
+      - keys.json

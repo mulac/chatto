@@ -94,6 +94,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections import deque
@@ -118,6 +119,8 @@ POCKET_ID_EXPECTED_AUD = os.environ.get(
     "POCKET_ID_EXPECTED_AUD", "https://chatto-web.tail1bf2c0.ts.net"
 )
 PORT = int(os.environ.get("PORT", "8080"))
+# agent-gateway sidecar (M4), loopback in this pod. Empty = disabled.
+AGENT_GATEWAY_URL = os.environ.get("AGENT_GATEWAY_URL", "")
 MODEL_NAME = "chatto"
 UPSTREAM_MODEL = "openclaw/default"
 MAX_BODY = 1_048_576
@@ -139,6 +142,38 @@ def audit(event, **fields):
 
 def _sha(s):
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- agent-bus
+
+
+def notify_gateway(chan, username, run_id, chars, auth_mode):
+    """Tell the agent-gateway sidecar about an authenticated, granted
+    request so it can publish a signed reference envelope to agent-bus
+    (in.<chan>.<user>). Fire-and-forget on a daemon thread with a short
+    timeout: the chat path never waits for, or fails on, the bus. Sends
+    ids and sizes only, never message content."""
+    if not AGENT_GATEWAY_URL or not username:
+        return
+    body = json.dumps({"chan": chan, "username": username,
+                       "ref": {"run_id": run_id, "chars": chars,
+                               "auth": auth_mode}}).encode("utf-8")
+
+    def _send():
+        status = None
+        try:
+            req = urllib.request.Request(
+                AGENT_GATEWAY_URL.rstrip("/") + "/inbound", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        except Exception:
+            status = "unreachable"
+        audit("gateway.notify", run_id=run_id, status=status)
+
+    threading.Thread(target=_send, daemon=True).start()
 
 
 # ---------------------------------------------------------------- grants
@@ -744,6 +779,7 @@ class Handler(BaseHTTPRequestHandler):
                 session_user = f"web:{identity['user_id']}:{chat_id}"
             else:
                 session_user = "direct:" + _sha(identity["email"])[:16]
+            notify_gateway("web", username, run_id, total_chars, auth_mode)
             upstream_body = {"model": UPSTREAM_MODEL, "messages": messages, "user": session_user}
             for key in (
                 "stream",
