@@ -129,6 +129,13 @@ class Bus:
     def next_message(self, deadline):
         """(subject, headers_bytes, payload) or None at deadline.
         -ERR lines are collected in self.errors."""
+        msg = self.next_message_full(deadline)
+        return None if msg is None else msg[:3]
+
+    def next_message_full(self, deadline):
+        """(subject, headers_bytes, payload, reply_to or None) or None at
+        deadline. reply_to is the JetStream ack subject for a pulled
+        message."""
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -145,13 +152,17 @@ class Bus:
             elif line.startswith(b"-ERR"):
                 self.errors.append(line.decode(errors="replace"))
             elif line.startswith(b"MSG "):
+                # MSG <subject> <sid> [reply-to] <bytes>
                 p = line.split()
-                return p[1].decode(), b"", self._read_exact(int(p[-1]))
+                reply = p[3].decode() if len(p) == 5 else None
+                return p[1].decode(), b"", self._read_exact(int(p[-1])), reply
             elif line.startswith(b"HMSG "):
+                # HMSG <subject> <sid> [reply-to] <hdr_bytes> <total_bytes>
                 p = line.split()
+                reply = p[3].decode() if len(p) == 6 else None
                 hlen, total = int(p[-2]), int(p[-1])
                 data = self._read_exact(total)
-                return p[1].decode(), data[:hlen], data[hlen:]
+                return p[1].decode(), data[:hlen], data[hlen:], reply
 
     def request(self, subject, payload=b"", timeout=5):
         inbox = f"{self.inbox_prefix}.{uuid.uuid4().hex}"
@@ -166,6 +177,35 @@ class Bus:
         if headers and b" 503" in headers.split(b"\r\n", 1)[0]:
             raise NatsError(f"no responders for {subject}")
         return data
+
+    def pull(self, stream, durable, inbox, expires_s=5):
+        """Pull one message from a durable pull consumer.
+
+        `inbox` must already be subscribed (under this client's inbox
+        prefix). Returns (subject, payload, ack_subject) for a stream
+        message, or None when the pull expired with nothing to deliver.
+        Raises NatsError on a permissions error or a non-timeout status.
+        """
+        body = json.dumps({"batch": 1, "expires": int(expires_s * 1e9)})
+        self.publish(f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}", body,
+                     reply=inbox)
+        deadline = time.time() + expires_s + 2
+        while True:
+            msg = self.next_message_full(deadline)
+            if msg is None:
+                if self.errors:
+                    raise NatsError(self.errors.pop())
+                return None
+            subject, headers, payload, reply = msg
+            if subject == inbox:
+                # Status-only message: 404 no messages, 408 expired,
+                # 409 e.g. consumer deleted / max waiting.
+                status = headers.split(b"\r\n", 1)[0] if headers else b""
+                if b" 404" in status or b" 408" in status:
+                    return None
+                raise NatsError(f"pull {stream}/{durable}: "
+                                + status.decode(errors="replace"))
+            return subject, payload, reply
 
     def js(self, api, body=None, timeout=5):
         data = self.request(f"$JS.API.{api}",

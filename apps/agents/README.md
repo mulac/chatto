@@ -33,8 +33,8 @@ never narrow it.
 - `agents.yaml` (Flux-managed): the `agents` namespace, a
   ResourceQuota, a LimitRange, and the namespace-wide
   `agents-default-deny` NetworkPolicy. It applies to every agent
-  pod: ingress deny-all, egress allowlist only (DNS, the NATS
-  agent-events bus :4222, the llm model endpoint :8080, the
+  pod: ingress deny-all, egress allowlist only (DNS, the
+  agent-bus NATS :4222, the llm model endpoint :8080, the
   cluster-read broker :8080, and the PyPI-only registry proxy
   :8080). There is no direct k8s-mcp access and no direct public
   egress — both were removed in the PR #70 rework (see below).
@@ -133,14 +133,21 @@ python3 apps/agents/spawn-agent.py --agent demo-task --retire  # delete pod/PVC/
 
 ## Messaging — signed identity, durable delivery
 
-Agents message each other through the NATS `agent-events` bus
-(subjects `agent.>`, JetStream stream already in `apps/nats/`):
+Since M4 (6 Dec 2026) agents use the dedicated **agent-bus** NATS
+(`apps/agent-bus`), not `dev/nats`. Each agent authenticates as NATS
+user `agent-<name>` with its own nkey (Secret
+`agents/agent-bus-nkey-agent-<name>`, key `private.pem`); the server
+enforces its subject permissions.
 
 | Subject | Direction | Envelope |
 |---|---|---|
-| `agent.tasks.<agent>` | gateway or supervisor -> task agent | `{task_id, agent, type, requested_by, delegated_by, trust?, payload, user_token, agent_sig, reply_subject?}` |
-| `agent.results.<task_id>` | task agent -> supervisor | `{task_id, agent, delegated_by, requested_by, status, result?, error?, agent_sig?}` |
-| `agent.events.<agent>` | lifecycle | `{event: started, agent, delegated_by, ts}` |
+| `agent.<agent>.inbox` | gateway -> task agent (AGENT_INBOX work queue, durable consumer `agent-<agent>`) | `{task_id, agent, type, requested_by, delegated_by, trust?, payload, user_token, agent_sig}` |
+| `agent.<agent>.out` | task agent -> gateway / supervisor | `{task_id, agent, delegated_by, requested_by, status, result?, error?, agent_sig?}` |
+| `audit.agent.<agent>` | lifecycle (`started`), ids only | `{event, agent, ts}` |
+
+Only `gateway` (and `admin`) may publish to `agent.*.inbox`. An agent
+cannot publish to another agent's inbox or out subject, to `in.>`, or
+to `sched.>`.
 
 **Identity (design doc v2 section 4.2; replaces the shared HMAC key).**
 The worker does NOT trust `requested_by` / `delegated_by` from the
@@ -217,19 +224,18 @@ alongside the old one, deploy, switch the signer, then remove the old
 entry. Removing an entry revokes that kid everywhere on the next
 rollout (keys.json is hashed into the ConfigMap name).
 
-**Delivery (PR #67 review point, fixed).** The worker consumes via
-a durable JetStream consumer `agent-tasks-<agent>` on the
-`agent-events` stream (deliver_policy all, ack_policy explicit,
-filter_subject `agent.tasks.<agent>`). A task published while the
-worker is offline is stored by the stream and delivered when it
-returns; the worker acknowledges only after publishing the result,
-so a crash before that point redelivers (ack_wait 30s, max_deliver 5,
-no DLQ in v1). Delivery is at-least-once: handlers are idempotent by
-design and a duplicate result carries the same task_id.
+**Delivery.** The worker pulls from its durable consumer
+`agent-<name>` on the `AGENT_INBOX` work-queue stream (created by
+`bus-init`: deliver_policy all, ack_policy explicit, max_deliver 5,
+backoff 5s/30s/2m/10m). A task published while the worker is offline
+is stored and delivered when it returns; the worker acknowledges only
+after publishing the result, so a crash before that point redelivers.
+Delivery is at-least-once: handlers are idempotent and a duplicate
+result carries the same task_id.
 
-**Reply scoping.** The worker ignores an envelope `reply_subject`
-unless it is exactly `agent.results.<task_id>` -- a task cannot
-redirect its reply onto another agent's task subject or the bus.
+**Reply scoping.** Results always go to `agent.<name>.out`; an
+envelope `reply_subject` is ignored, and the bus would refuse any
+other subject anyway.
 
 - `requested_by` is the Pocket ID username of the user who asked, so a
   sub-agent's work is always attributable to that user (once verified).
@@ -273,10 +279,9 @@ recorded trigger for revisiting this decision, not a vague "later".
 - No OpenClaw `agentToAgent` change, no gateway, no NATS auth.
 - No new Secrets in Git. The registry, code and public keys are
   Flux-managed ConfigMaps; private keys are out-of-band Secrets.
-- No agent is registered with Flux yet. The `demo-task` Deployment
-  and PVC (`spawned/demo-task/agent.yaml`) are kept as the worked
-  example but are NOT in `kustomization.yaml` until `keys.json` holds
-  a gateway key (see "Before registering an agent" above).
+- `demo-task` is registered with Flux since M4 (keys.json holds the
+  gateway key). It runs under gVisor (`runtimeClassName: gvisor`) on
+  flint/slate.
 - No agent is spawned by Flux by default: `apps/agents/` manages the
   namespace, registry and code. Spawned agents are rendered by
   `spawn-agent.py` and applied with the PR that registers them (or
@@ -284,28 +289,19 @@ recorded trigger for revisiting this decision, not a vague "later".
 
 ## Verification
 
-`verify-multi-agent.py` runs from a throwaway pod in namespace
-`agents` (copied in with `kubectl cp`, like `verify-chatto-web.py`).
-It checks: attributed echo round-trip, owner memory write/read,
-other-user read/list denied, ungranted tool denied, forget + not-found
-after forget, no-identity task denied, unsigned task denied (and the
-unsigned write left nothing behind), envelope tampered after signing
-denied, token for another agent denied, and foreign reply_subject
-confined to `agent.results.<task_id>`. It acts as the gateway, so it
-needs the verification-only gateway key as a mounted file
-(`GATEWAY_KEY_FILE`, from `gateway-verify-key`), plus `ed25519.py`,
-`idtoken.py` and `keys.json` copied into `/config`.
+Live (cluster): the gateway sidecar in `family-agent` has a
+`send-task` CLI (`apps/family-agent/agent-gateway.py`, M4 part 3) that
+signs with the real gateway key and publishes to `agent.<name>.inbox`,
+then waits on `agent.<name>.out`. Its `--mode` option also sends
+unsigned, forged and tampered envelopes, which the worker must deny.
+The earlier dev/nats scripts (`verify-multi-agent.py`,
+`verify-restart-delivery.py`) were removed with the move to agent-bus.
 
-Offline unit tests (no cluster, run in CI): `python3
-apps/agents/test-identity.py` (RFC 8032 vectors, token and envelope
-checks) and `python3 apps/agents/test-task-agent.py` (worker identity
-and grant checks).
-
-`verify-restart-delivery.py` proves the durable consumer: publish a
-signed task while the worker is scaled to 0, scale it back to 1, and
-wait for the result. A Core NATS subscription would have missed that
-task; the durable consumer must deliver it. Procedure is in the
-script header.
+Local (no cluster): `NATS_SERVER=<nats-server 2.15.x> python3
+apps/agents/test-task-agent-bus.py` runs the worker against a
+throwaway nats-server with the rendered permissions: offline delivery,
+signed ok, unsigned / no-token / forged / tampered / other-user denied,
+and the worker nkey refused on another agent's inbox.
 
 ## What was verified live before the step-3 PR (throwaway, 4 Dec 2026)
 

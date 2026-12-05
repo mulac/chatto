@@ -99,6 +99,11 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: agent-demo-task
+      # gVisor (runsc) user-space kernel: installed on flint and slate by
+      # the homelab Ansible role `gvisor` (5 Dec 2026). The RuntimeClass
+      # (apps/gvisor) only schedules onto nodes labelled
+      # lab.mulac/gvisor=true, which is the same flint/slate set.
+      runtimeClassName: gvisor
       # Agent pods and sandbox jobs run only on flint and slate (amd64),
       # never on thor (control plane, shared services, GPU). Calum, 5 Dec 2026.
       affinity:
@@ -139,7 +144,9 @@ spec:
             - name: AGENT_KEY_PATH
               value: /keys/private.pem
             - name: NATS_URL
-              value: "nats://nats.dev.svc.cluster.local:4222"
+              value: "nats://agent-bus-nats.agent-bus.svc.cluster.local:4222"
+            - name: BUS_KEY_PATH
+              value: /bus-key/private.pem
             - name: MEMORY_DIR
               value: /workspace/memory
             - name: HOME
@@ -163,6 +170,9 @@ spec:
               readOnly: true
             - name: agent-key
               mountPath: /keys
+              readOnly: true
+            - name: bus-key
+              mountPath: /bus-key
               readOnly: true
             - name: workspace
               mountPath: /workspace
@@ -205,6 +215,12 @@ spec:
           secret:
             secretName: agent-key-demo-task
             optional: true # absent = results unsigned; tasks still verified
+            defaultMode: 0440
+        # agent-bus NATS user nkey (M4). Required: without it the agent
+        # cannot authenticate to the bus, so the pod waits for the Secret.
+        - name: bus-key
+          secret:
+            secretName: agent-bus-nkey-agent-demo-task
             defaultMode: 0440
         - name: workspace
           persistentVolumeClaim:
