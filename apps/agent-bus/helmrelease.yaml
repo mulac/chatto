@@ -95,6 +95,49 @@
                   }
                 },
                 {
+                  "nkey": "UCH7UU6JL2GEUSKHL2KKZH4WZ2ZZVUIEIR2MXXOFFRN5XWVKNG27SPV5",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "$JS.API.STREAM.NAMES",
+                        "$JS.API.STREAM.INFO.*",
+                        "$JS.API.CONSUMER.NAMES.*",
+                        "$JS.API.CONSUMER.INFO.*.*"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "_INBOX.backup.>"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "nkey": "UD74IRFOB5OPV7GOCVJ5MGMFL5A5WN5RPVKUEJGQRR4OEFGO23XEIWBP",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "$JS.API.CONSUMER.MSG.NEXT.ADVISORIES.dlq-forwarder",
+                        "$JS.API.CONSUMER.INFO.ADVISORIES.dlq-forwarder",
+                        "$JS.ACK.ADVISORIES.dlq-forwarder.>",
+                        "$JS.API.STREAM.MSG.GET.INBOUND",
+                        "$JS.API.STREAM.MSG.GET.AGENT_INBOX",
+                        "$JS.API.STREAM.MSG.GET.AGENT_OUT",
+                        "$JS.API.STREAM.MSG.GET.JOBS_REQ",
+                        "$JS.API.STREAM.MSG.GET.JOBS_RESULT",
+                        "$JS.API.STREAM.MSG.GET.SCHED",
+                        "dlq.>",
+                        "audit.dlq-forwarder"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "_INBOX.dlq-forwarder.>"
+                      ]
+                    }
+                  }
+                },
+                {
                   "nkey": "UAQD3RMQAE5EX4U4RK4Q34G3NVGJBKRY6EAENLQDLE65WY5FQ7D4WIUH",
                   "permissions": {
                     "publish": {
