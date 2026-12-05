@@ -58,6 +58,21 @@
                       ]
                     }
                   }
+                },
+                {
+                  "nkey": "UAMSIIVL6J4IBBPEPI66E4XD3PV2NJG4HI4K45D745PDYCSFQIS2PN3O",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        ">"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        ">"
+                      ]
+                    }
+                  }
                 }
               ]
             }
