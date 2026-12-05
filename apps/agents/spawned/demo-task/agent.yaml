@@ -96,6 +96,19 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: agent-demo-task
+      # Agent pods and sandbox jobs run only on flint and slate (amd64),
+      # never on thor (control plane, shared services, GPU). Calum, 5 Dec 2026.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["flint", "slate"]
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

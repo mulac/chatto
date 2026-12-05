@@ -67,6 +67,16 @@ removed in the PR #70 rework (Calum's review).
 
 ## Step 6 — spawning an agent
 
+### Placement
+
+Agent pods (`agent-pod-template.yaml`, `task-agent-template.yaml`, every
+rendered `spawned/*/agent.yaml`) and sandbox jobs
+(`apps/agent-sandbox/job-template.yaml`) carry a required node affinity:
+`kubernetes.io/hostname In [flint, slate]` and `kubernetes.io/arch=amd64`.
+They never run on thor (Calum, 5 Dec 2026). A taint on thor would be a
+second guard but is a cluster change; it is proposed in the design doc,
+not applied.
+
 ### Before registering an agent
 
 A spawned worker refuses every task without its signing key, and its pod
