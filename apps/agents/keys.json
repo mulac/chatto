@@ -1,5 +1,20 @@
 {
   "version": 1,
   "_comment": "Ed25519 PUBLIC verification keys only (design doc v2 section 4.2). Principals: 'gateway' (issues user tokens and signs gateway envelopes) and 'agent:<id>' (signs that agent's envelopes). Add entries with: openssl pkey -pubout ... | python3 idtoken.py pubkey-entry <kid>. Empty = every task is refused (fail closed). Private keys live only in out-of-band Secrets.",
-  "principals": {}
+  "principals": {
+    "gateway": [
+      {
+        "kid": "gateway-1",
+        "alg": "EdDSA",
+        "x": "p3u1urq1NSwGuq7dgl3mIFMxVVGSt6gNWQIp5JeTwug"
+      }
+    ],
+    "agent:demo-task": [
+      {
+        "kid": "demo-task-1",
+        "alg": "EdDSA",
+        "x": "q0RSTpcncs6xpNs6AiDDlsC1sgvFO8tXMXn94v7JDTY"
+      }
+    ]
+  }
 }
