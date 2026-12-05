@@ -73,6 +73,47 @@
                       ]
                     }
                   }
+                },
+                {
+                  "nkey": "UC4THAA4F675MWBULGS3HTN65SSN6NSU7WGEFVELODTTZSRRB6RPI76W",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "agent.demo-task.out",
+                        "job.demo-task.>",
+                        "audit.agent.demo-task",
+                        "$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.agent-demo-task",
+                        "$JS.API.CONSUMER.INFO.AGENT_INBOX.agent-demo-task",
+                        "$JS.ACK.AGENT_INBOX.agent-demo-task.>"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "_INBOX.agent-demo-task.>"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "nkey": "UAQD3RMQAE5EX4U4RK4Q34G3NVGJBKRY6EAENLQDLE65WY5FQ7D4WIUH",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "in.>",
+                        "agent.*.inbox",
+                        "audit.gateway",
+                        "$JS.API.CONSUMER.MSG.NEXT.AGENT_OUT.gateway",
+                        "$JS.API.CONSUMER.INFO.AGENT_OUT.gateway",
+                        "$JS.ACK.AGENT_OUT.gateway.>"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "agent.*.out",
+                        "_INBOX.gateway.>"
+                      ]
+                    }
+                  }
                 }
               ]
             }

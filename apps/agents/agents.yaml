@@ -113,6 +113,21 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: nats
+    # agent-bus (dedicated NATS, M4). Every client authenticates with
+    # its own nkey and the server enforces per-agent subject
+    # permissions (apps/agent-bus). The dev rule above is removed once
+    # the workers have moved here.
+    - ports:
+        - port: 4222
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-bus
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+              app.kubernetes.io/instance: agent-bus
     # Cluster reads go through the grant-enforcing broker, never direct
     # to k8s-mcp (review on PR #70): k8s-mcp uses one read-only
     # ServiceAccount for every caller, so it cannot tell agents apart.
