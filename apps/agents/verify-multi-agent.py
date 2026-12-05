@@ -5,12 +5,14 @@ allows outbound to NATS; this pod only makes outbound connections),
 with task-agent.py + memory.py copied in at /config (same pattern as
 verify-chatto-web.py, which is copied in with kubectl cp). It prints
 no memory values, no payload content, no tokens -- only PASS/FAIL per
-check and ids. The signing key comes from the environment
-(TASK_SIGNING_KEY, read from the agent-task-signing Secret by the
-operator running the check); it is never stored in Git.
+check and ids. It acts as the gateway (design v2 section 4.2), so it
+needs the gateway's private key as a FILE mounted from the out-of-band
+Secret (GATEWAY_KEY_FILE, default /keys/gateway/private.pem); the key
+is never in Git, argv or the environment, and is never printed. Copy
+ed25519.py, idtoken.py and keys.json into /config too.
 
-  TASK_SIGNING_KEY=<from the Secret> python3 verify-multi-agent.py \
-      --agent demo-task --owner <calum-pocket-id-username> --other ejames
+  python3 verify-multi-agent.py \
+      --agent demo-task --owner calum --other ejames
 
 Checks:
   1. echo: supervisor-style signed task to agent.tasks.<agent> gets a
@@ -26,11 +28,11 @@ Checks:
      not_found, and the tombstone exists in the agent's audit log
      (checked via the agent pod's stdout, by the operator, not here).
   6. A task with no requested_by identity is denied.
-  7. A task with NO gateway-issued identity at all (no `auth`) is
-     denied -- the worker never trusts bare envelope names.
-  8. A task whose `auth` identity disagrees with the envelope's
-     requested_by is denied (signed for the owner, envelope claims
-     the other user): the verified identity is authoritative.
+  7. A task with NO gateway-issued identity at all (no `user_token`,
+     no `agent_sig`) is denied -- the worker never trusts bare names.
+  8. A signed task whose requested_by is changed after signing is
+     denied (the envelope signature covers it).
+ 10. A task token addressed to a different agent is denied.
   9. A task naming a foreign reply_subject (agent.tasks.<agent>)
      still has its result delivered on agent.results.<task_id>:
      replies cannot be redirected onto another agent's task subject.
@@ -48,13 +50,52 @@ import uuid
 
 import importlib.util
 
+sys.path.insert(0, "/config")
+
 _spec = importlib.util.spec_from_file_location(
     "task_agent", "/config/task-agent.py"
 )
 task_agent = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(task_agent)
 
-SIGNING_KEY = os.environ.get("TASK_SIGNING_KEY", "")
+
+import idtoken  # noqa: E402  (copied into /config next to task-agent.py)
+
+# The gateway's private key, mounted into the throwaway verify pod from
+# the out-of-band Secret by the operator (README, "Identity keys"). Read
+# from a file, never from argv or the environment; never printed.
+GATEWAY_KEY_FILE = os.environ.get("GATEWAY_KEY_FILE",
+                                  "/keys/gateway/private.pem")
+GATEWAY_KID = os.environ.get("GATEWAY_KID", "")
+
+
+def load_gateway_key():
+    """(seed, kid) or None. The kid must be in keys.json as 'gateway'."""
+    try:
+        with open(GATEWAY_KEY_FILE, "rb") as fh:
+            seed = idtoken.ed25519.seed_from_pem(fh.read())
+    except (OSError, ValueError):
+        return None
+    pub = idtoken.ed25519.public_key(seed)
+    registry = idtoken.load_registry("/config/keys.json")
+    for kid, known in registry.get("gateway", {}).items():
+        if known == pub and (not GATEWAY_KID or kid == GATEWAY_KID):
+            return seed, kid
+    return None
+
+
+GATEWAY_KEY = None
+
+
+def gateway_sign(envelope, user, aud, ttl=120):
+    """Act as the gateway: issue a user token for `user` addressed to
+    `aud` and sign the envelope (design v2 section 4.2, direct path)."""
+    seed, kid = GATEWAY_KEY
+    envelope = dict(envelope)
+    envelope["user_token"] = idtoken.issue_user_token(
+        seed, kid, user, "web", aud, ttl=ttl)
+    return idtoken.sign_envelope(seed, kid, envelope)
+
 
 RESULTS = []
 
@@ -83,7 +124,7 @@ def wait_result(client, task_id, timeout=60):
 
 
 def build_envelope(agent, task_id, task_type, requested_by, payload,
-                   delegated_by="chatto", reply_subject=None):
+                   delegated_by="gateway", reply_subject=None):
     envelope = {
         "task_id": task_id,
         "agent": agent,
@@ -93,12 +134,11 @@ def build_envelope(agent, task_id, task_type, requested_by, payload,
         "payload": payload,
         "reply_subject": reply_subject or f"agent.results.{task_id}",
     }
-    envelope["auth"] = task_agent.sign_task(envelope, SIGNING_KEY)
-    return envelope
+    return gateway_sign(envelope, requested_by, agent)
 
 
 def send(client, agent, task_id, task_type, requested_by, payload,
-         delegated_by="chatto", reply_subject=None):
+         delegated_by="gateway", reply_subject=None):
     envelope = build_envelope(agent, task_id, task_type, requested_by,
                               payload, delegated_by, reply_subject)
     client.publish(f"agent.tasks.{agent}", envelope)
@@ -113,10 +153,12 @@ def main():
     parser.add_argument("--nats-url", default="nats://nats.dev.svc.cluster.local:4222")
     args = parser.parse_args()
 
-    if not SIGNING_KEY:
-        print("TASK_SIGNING_KEY is not set (read it from the "
-              "agent-task-signing Secret); refusing to run unsigned",
-              file=sys.stderr)
+    global GATEWAY_KEY
+    GATEWAY_KEY = load_gateway_key()
+    if GATEWAY_KEY is None:
+        print(f"no usable gateway key at {GATEWAY_KEY_FILE} (it must match "
+              "a 'gateway' entry in /config/keys.json); refusing to run "
+              "unsigned", file=sys.stderr)
         return 2
 
     client = task_agent.NatsClient(args.nats_url)
@@ -131,7 +173,7 @@ def main():
         res and res.get("status") == "ok"
         and res.get("result", {}).get("echo") == marker
         and res.get("requested_by") == args.owner
-        and res.get("delegated_by") == "chatto"
+        and res.get("delegated_by") == "gateway"
         and res.get("agent") == args.agent
     )
     record("echo task returns attributed result", ok, f"task={task_id[:8]}")
@@ -182,7 +224,7 @@ def main():
     task_id = str(uuid.uuid4())
     client.publish(f"agent.tasks.{args.agent}", {
         "task_id": task_id, "agent": args.agent, "type": "echo",
-        "delegated_by": "chatto", "payload": {"text": "no-identity"},
+        "delegated_by": "gateway", "payload": {"text": "no-identity"},
         "reply_subject": f"agent.results.{task_id}",
     })
     res = wait_result(client, task_id)
@@ -190,20 +232,20 @@ def main():
            bool(res and res.get("status") == "denied"),
            f"status={res.get('status') if res else 'no-reply'}")
 
-    # 7. No gateway-issued identity at all (no `auth`): denied, and
+    # 7. No gateway-issued identity at all (no user_token / agent_sig): denied, and
     # memory is never touched (the note from check 2 is already
     # forgotten, so re-check with a fresh write attempt instead).
     task_id = str(uuid.uuid4())
     unsigned_key = f"unsigned-{task_id[:8]}"
     client.publish(f"agent.tasks.{args.agent}", {
         "task_id": task_id, "agent": args.agent, "type": "memory.write",
-        "requested_by": args.owner, "delegated_by": "chatto",
+        "requested_by": args.owner, "delegated_by": "gateway",
         "payload": {"scope": "private", "key": unsigned_key,
                     "value": "must-not-land"},
         "reply_subject": f"agent.results.{task_id}",
     })
     res = wait_result(client, task_id)
-    record("unsigned task denied (no auth)",
+    record("unsigned task denied (no user_token)",
            bool(res and res.get("status") == "denied"),
            f"status={res.get('status') if res else 'no-reply'}")
     # ... and the unsigned write really did not land: a signed read
@@ -214,15 +256,16 @@ def main():
            bool(res and res.get("status") == "error"),
            f"status={res.get('status') if res else 'no-reply'}")
 
-    # 8. auth identity disagrees with the envelope: signed as the
-    # owner, envelope claims the other user. Denied either way.
+    # 8. Envelope altered after signing: signed for the owner, then
+    # requested_by switched to the other user. agent_sig no longer
+    # verifies, so it is denied before any identity is considered.
     task_id = str(uuid.uuid4())
     envelope = build_envelope(args.agent, task_id, "echo", args.owner,
                               {"text": "mismatch"})
     envelope["requested_by"] = args.other  # tamper after signing
     client.publish(f"agent.tasks.{args.agent}", envelope)
     res = wait_result(client, task_id)
-    record("auth/envelope identity mismatch denied",
+    record("envelope tampered after signing denied",
            bool(res and res.get("status") == "denied"),
            f"status={res.get('status') if res else 'no-reply'}")
 
@@ -236,6 +279,19 @@ def main():
               and res.get("result", {}).get("echo") == "reply-escape")
     record("foreign reply_subject confined to agent.results.<task_id>",
            ok, f"status={res.get('status') if res else 'no-reply'}")
+
+    # 10. A valid token for another audience is not accepted here.
+    task_id = str(uuid.uuid4())
+    envelope = {"task_id": task_id, "agent": args.agent, "type": "echo",
+                "requested_by": args.owner, "delegated_by": "gateway",
+                "payload": {"text": "wrong-aud"},
+                "reply_subject": f"agent.results.{task_id}"}
+    client.publish(f"agent.tasks.{args.agent}",
+                   gateway_sign(envelope, args.owner, "not-" + args.agent))
+    res = wait_result(client, task_id)
+    record("token for another agent denied",
+           bool(res and res.get("status") == "denied"),
+           f"status={res.get('status') if res else 'no-reply'}")
 
     failed = [name for name, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

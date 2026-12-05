@@ -3,11 +3,10 @@ kind: Kustomization
 resources:
   - agents.yaml
   # spawned/demo-task/agent.yaml is deliberately NOT registered here yet.
-  # Its Deployment reads TASK_SIGNING_KEY from the out-of-band Secret
-  # `agent-task-signing` (namespace agents, key signing-key), which does not
-  # exist, and this app's Flux Kustomization waits for health. Register it
-  # (spawn-agent.py --apply does so, or add the line back) only after the
-  # Secret has been created. See README, "Before registering an agent".
+  # The worker refuses every task until keys.json holds a gateway public
+  # key (design v2 section 4.2), so there is nothing for it to do. Register
+  # it (spawn-agent.py --apply does so, or add the line back) after the
+  # gateway key exists. See README, "Identity keys".
 configMapGenerator:
   # Grant record in Git (design doc section 4): who may use which agents
   # with which tools. The spawner and the workers read this, not a Secret.
@@ -24,3 +23,8 @@ configMapGenerator:
     files:
       - task-agent.py
       - memory.py
+      - ed25519.py
+      - idtoken.py
+      # Public verification keys only (no secrets). Rotating a key
+      # changes the hash and rolls the workers.
+      - keys.json

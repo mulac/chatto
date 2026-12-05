@@ -79,21 +79,18 @@ not applied.
 
 ### Before registering an agent
 
-A spawned worker refuses every task without its signing key, and its pod
-cannot start without the Secret. Create `agent-task-signing`
-(`agents` namespace, key `signing-key`) out of band first (see "Identity"
-below). The `agents` Flux Kustomization waits for health, so registering
-an agent before the Secret exists leaves it not-Ready
-(CreateContainerConfigError). `demo-task` is currently unregistered for
-that reason; `spawn-agent.py --agent demo-task --apply` adds it back
-to `kustomization.yaml`.
+A spawned worker refuses every task until `keys.json` holds the
+gateway's public key (see "Identity keys" below). Its pod now starts
+without any Secret (the agent's own signing key is optional), but
+there is nothing for it to do yet, so `demo-task` stays unregistered;
+`spawn-agent.py --agent demo-task --apply` adds it back to
+`kustomization.yaml`.
 
-Known gaps before private memory is enabled (PR #67 re-review): workers
-share one HMAC signing key, so any worker could forge identity (target:
-gateway-only signing, public verification key in workers), and NATS has
-no per-subject publish/subscribe authorisation (including result
-subjects). Until both are addressed, no one should rely on memory
-scoping against a compromised worker.
+Remaining gap before private memory is relied on: NATS has no
+per-subject publish/subscribe authorisation yet (design v2 gap 3,
+milestone M4: the dedicated `agent-bus` NATS with per-agent nkey
+users). Signed identity (gap 2) is in place: workers hold public keys
+only and cannot mint user tokens.
 
 Spawning = pod + workspace PVC + identity + grant record in Git:
 
@@ -141,37 +138,84 @@ Agents message each other through the NATS `agent-events` bus
 
 | Subject | Direction | Envelope |
 |---|---|---|
-| `agent.tasks.<agent>` | supervisor -> task agent | `{task_id, agent, type, requested_by, delegated_by, payload, auth, reply_subject?}` |
-| `agent.results.<task_id>` | task agent -> supervisor | `{task_id, agent, delegated_by, requested_by, status, result?, error?}` |
+| `agent.tasks.<agent>` | gateway or supervisor -> task agent | `{task_id, agent, type, requested_by, delegated_by, trust?, payload, user_token, agent_sig, reply_subject?}` |
+| `agent.results.<task_id>` | task agent -> supervisor | `{task_id, agent, delegated_by, requested_by, status, result?, error?, agent_sig?}` |
 | `agent.events.<agent>` | lifecycle | `{event: started, agent, delegated_by, ts}` |
 
-**Identity (PR #67 review blocker, fixed).** The worker does NOT
-trust `requested_by` / `delegated_by` from the envelope. Every task
-carries `auth`: an HMAC-SHA256 over the canonical envelope fields,
-keyed by `TASK_SIGNING_KEY` and stamped by the gateway/supervisor
-side -- the gateway (step 1) once it lands; until then the supervisor
-side holding the key. The worker verifies the signature, the issuer,
-and that `auth.requested_by` agrees with the envelope, and only then
-uses the *verified* identity as the acting user for memory. A task
-with no `auth`, a bad signature, or a mismatched identity is denied
-and memory is never touched. A worker with no signing key refuses all
-tasks (fail closed).
+**Identity (design doc v2 section 4.2; replaces the shared HMAC key).**
+The worker does NOT trust `requested_by` / `delegated_by` from the
+envelope. Every task carries:
 
-The key lives in the out-of-band Secret `agent-task-signing`
-(namespace `agents`, key `signing-key`) -- never in Git. Create it
-before applying a spawned agent (operator step, same pattern as the
-chatto-web API key Secret):
+- `user_token`: a compact JWS (alg EdDSA, Ed25519) issued **only by the
+  gateway**: `iss=gateway`, `sub`=Pocket ID username, `chan`
+  (`web`|`whatsapp`), `aud`=target agent, `iat`/`exp` (at most 300 s),
+  `jti`. See `idtoken.py`.
+- `agent_sig`: the Ed25519 signature of the sender over the canonical
+  envelope (token, type, payload, trust label, everything except the
+  signature itself).
+
+The worker accepts the token's audience only as itself (envelope
+signed by the gateway: `delegated_by: gateway`) or as its supervisor
+(envelope signed by `agent:<supervisor>`: delegation). It then
+requires `requested_by`, if present, to equal the token's `sub`, and
+uses only that verified `sub` for memory. Anything else is `denied`
+and memory is never touched. A worker with no gateway key in
+`keys.json` refuses all tasks (fail closed).
+
+Workers hold **public keys only** (`keys.json`, shipped in the
+`agent-code` ConfigMap), so no worker, and no other pod that can reach
+NATS, can mint a user token. A worker signs its results with its own
+key when the optional Secret `agent-key-<name>` is mounted.
+
+Replay: `agent_sig` stops alteration and the token expires within
+5 minutes. Inside that window a byte-identical redelivery is the same
+`task_id`, which handlers treat idempotently (JetStream redelivery
+needs that anyway). A redelivery after expiry is answered `denied`
+and the supervisor asks again with a fresh token.
+
+### Identity keys (Calum runs these; Faber never sees a private key)
+
+Run from a machine with `kubectl` and this repo checked out (OpenSSL
+1.1.1 or later). Each private key goes straight from `openssl` into a
+Secret through a pipe: it is never written to disk, argv, chat or Git.
+Only the **public** key comes back out, as a `keys.json` entry, which
+is safe to paste into a PR or send to Faber.
+
+Gateway key (needed when the gateway starts issuing tokens, M4; the
+gateway runs in `family-agent`):
 
 ```
-kubectl create secret generic agent-task-signing -n agents \
-  --from-literal=signing-key=<generated value>
+openssl genpkey -algorithm ed25519 | kubectl -n family-agent create secret generic gateway-signing-key --from-file=private.pem=/dev/stdin
+kubectl -n family-agent get secret gateway-signing-key -o jsonpath='{.data.private\.pem}' | base64 -d | openssl pkey -pubout | python3 apps/agents/idtoken.py pubkey-entry gateway-1
 ```
 
-Rotate it by replacing the Secret and restarting the spawned agents
-and the signer together; tasks signed with the old key are denied
-after the worker restarts. NATS itself has no auth in this cluster,
-so envelope identity is only as strong as who holds this key: only
-the gateway/supervisor side and the workers hold it.
+Per-agent key (optional; signs that agent's results):
+
+```
+openssl genpkey -algorithm ed25519 | kubectl -n agents create secret generic agent-key-demo-task --from-file=private.pem=/dev/stdin
+kubectl -n agents get secret agent-key-demo-task -o jsonpath='{.data.private\.pem}' | base64 -d | openssl pkey -pubout | python3 apps/agents/idtoken.py pubkey-entry demo-task-1
+```
+
+Verification-only gateway key (for the live verify scripts below, which
+act as the gateway from a throwaway pod in `agents`; a Secret cannot be
+mounted across namespaces). Give it its own kid and remove that kid from
+`keys.json` (and delete the Secret) once verification is done:
+
+```
+openssl genpkey -algorithm ed25519 | kubectl -n agents create secret generic gateway-verify-key --from-file=private.pem=/dev/stdin
+kubectl -n agents get secret gateway-verify-key -o jsonpath='{.data.private\.pem}' | base64 -d | openssl pkey -pubout | python3 apps/agents/idtoken.py pubkey-entry gateway-verify-1
+```
+
+Each second command prints one JSON line such as
+`{"kid": "gateway-1", "alg": "EdDSA", "x": "..."}`. Add it to
+`keys.json` under `principals` (`"gateway"` for gateway keys,
+`"agent:demo-task"` for the agent key) in a PR. The `pubkey-entry` helper
+refuses private-key input.
+
+Rotation: create the new Secret under a new kid, add the new entry
+alongside the old one, deploy, switch the signer, then remove the old
+entry. Removing an entry revokes that kid everywhere on the next
+rollout (keys.json is hashed into the ConfigMap name).
 
 **Delivery (PR #67 review point, fixed).** The worker consumes via
 a durable JetStream consumer `agent-tasks-<agent>` on the
@@ -227,13 +271,12 @@ recorded trigger for revisiting this decision, not a vague "later".
 
 - No change to Chatto, WhatsApp, or the Open WebUI adapter (PR #66).
 - No OpenClaw `agentToAgent` change, no gateway, no NATS auth.
-- No new Secrets in Git. The registry and code are Flux-managed
-  ConfigMaps; the one Secret (`agent-task-signing`) is out-of-band.
+- No new Secrets in Git. The registry, code and public keys are
+  Flux-managed ConfigMaps; private keys are out-of-band Secrets.
 - No agent is registered with Flux yet. The `demo-task` Deployment
   and PVC (`spawned/demo-task/agent.yaml`) are kept as the worked
-  example but are NOT in `kustomization.yaml` until the out-of-band
-  Secret `agent-task-signing` exists (see "Before registering an
-  agent" below).
+  example but are NOT in `kustomization.yaml` until `keys.json` holds
+  a gateway key (see "Before registering an agent" above).
 - No agent is spawned by Flux by default: `apps/agents/` manages the
   namespace, registry and code. Spawned agents are rendered by
   `spawn-agent.py` and applied with the PR that registers them (or
@@ -246,10 +289,17 @@ recorded trigger for revisiting this decision, not a vague "later".
 It checks: attributed echo round-trip, owner memory write/read,
 other-user read/list denied, ungranted tool denied, forget + not-found
 after forget, no-identity task denied, unsigned task denied (and the
-unsigned write left nothing behind), auth/envelope identity mismatch
-denied, and foreign reply_subject confined to
-`agent.results.<task_id>`. It needs `TASK_SIGNING_KEY` from the
-out-of-band Secret. See the PR body for the live results.
+unsigned write left nothing behind), envelope tampered after signing
+denied, token for another agent denied, and foreign reply_subject
+confined to `agent.results.<task_id>`. It acts as the gateway, so it
+needs the verification-only gateway key as a mounted file
+(`GATEWAY_KEY_FILE`, from `gateway-verify-key`), plus `ed25519.py`,
+`idtoken.py` and `keys.json` copied into `/config`.
+
+Offline unit tests (no cluster, run in CI): `python3
+apps/agents/test-identity.py` (RFC 8032 vectors, token and envelope
+checks) and `python3 apps/agents/test-task-agent.py` (worker identity
+and grant checks).
 
 `verify-restart-delivery.py` proves the durable consumer: publish a
 signed task while the worker is scaled to 0, scale it back to 1, and
@@ -317,10 +367,10 @@ for it (removed afterwards, grants back to empty):
   no authority by itself: the proxy API key and the broker's grant
   table still decide per call, and agent pods hold neither
   credential.
-- The task-signing key is symmetric: anyone holding it can stamp
-  tasks. That is the v1 stand-in until the step-1 gateway issues
-  identity itself; the worker side of the contract does not change
-  when that lands, only who holds the key.
+- Ed25519 signing in `ed25519.py` is pure Python and not constant-time.
+  It is fine for verification anywhere and for signing in pods that hold
+  only their own key; the gateway can swap in a native library later
+  without changing the token format.
 - Durable delivery is at-least-once with max_deliver 5 and no
   dead-letter queue in v1: a task that fails handling five times
   stops being redelivered. Handlers are idempotent, so a duplicate

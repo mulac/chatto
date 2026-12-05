@@ -1,5 +1,5 @@
 {
-  "comment": "Agent-platform grant record, step 6 (design doc sections 4, 8). Flux-managed. Keys are Pocket ID preferred_username values, the same key space as chatto-web-grants.json -- never phone numbers, never emails as identity (the one Calum entry below reuses the exact key chatto-web-grants.json already uses for him; the email -> username map lives in the out-of-band chatto-web-identity Secret). Anyone not listed may not spawn agents and may not be served by a task agent. A task agent's tools MUST be a subset of its supervisor's tools, never a superset -- spawn-agent.py enforces this and refuses to spawn otherwise. An agent granted k8s.read must also carry a k8s_read scope object (namespaces + k8s-mcp tool names, optional cluster_tools): spawn-agent.py writes that scope as the agent's broker grant record in apps/cluster-read-broker/grants.json, and refuses to spawn without it -- cluster reads go through the grant-enforcing broker, never direct to k8s-mcp.",
+  "comment": "Agent-platform grant record, step 6 (design doc sections 4, 8). Flux-managed. Keys are Pocket ID preferred_username values, the same key space as chatto-web-grants.json -- never phone numbers, never emails as identity (design v2 gap 5: owners are Pocket ID usernames, matching gitops-grants.json; signed user tokens carry the username as `sub`, so an email owner could never be served). Anyone not listed may not spawn agents and may not be served by a task agent. A task agent's tools MUST be a subset of its supervisor's tools, never a superset -- spawn-agent.py enforces this and refuses to spawn otherwise. An agent granted k8s.read must also carry a k8s_read scope object (namespaces + k8s-mcp tool names, optional cluster_tools): spawn-agent.py writes that scope as the agent's broker grant record in apps/cluster-read-broker/grants.json, and refuses to spawn without it -- cluster reads go through the grant-enforcing broker, never direct to k8s-mcp.",
   "supervisor": {
     "comment": "Supervisor agent. Its OpenClaw tools are currently deny-all (openclaw.json) plus chat; the k8s.read tool here is the web-path grant from chatto-web-grants.json (Calum and Evan). Task agents delegate from this set, so as Chatto gains tools in later steps, the subset rule is what keeps a task agent from gaining more than its supervisor.",
     "name": "chatto",
@@ -17,7 +17,7 @@
   "task_agents": {
     "demo-task": {
       "comment": "Example / verification task agent, owned by Calum. Spawning it is: pod + 2Gi workspace PVC + ServiceAccount with no RBAC + this record (network policy is the namespace-wide agents-default-deny from step 3, not per-agent). It serves its owner only; any other requested_by is denied. Delete it with spawn-agent.py --retire demo-task (that also deletes its workspace PVC by design -- the conversation log, not the pod, is the durable record). No other task agents are registered yet.",
-      "owner": "wallbridge.calum@gmail.com",
+      "owner": "calum",
       "status": "example",
       "supervisor": "chatto",
       "tools": [
