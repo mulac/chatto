@@ -111,6 +111,8 @@ metadata:
   namespace: agent-bus
   labels:
     app: bus-init
+  annotations:
+    lab.mulac/accepted: pinned to flint/slate (amd64) like all agent-platform pods
 spec:
   schedule: "37 * * * *"
   concurrencyPolicy: Forbid
@@ -124,8 +126,6 @@ spec:
         metadata:
           labels:
             app: bus-init
-          annotations:
-            lab.mulac/accepted: pinned to flint/slate (amd64) like all agent-platform pods
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false

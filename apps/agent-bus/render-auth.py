@@ -213,8 +213,9 @@ def render(registry, public):
                     "seccompProfile": {"type": "RuntimeDefault"}},
             },
         },
-        "podTemplate": {"merge": {"metadata": {"annotations": {
-            "lab.mulac/accepted": "pinned to flint/slate (amd64) like all agent-platform pods; local-path RWO JetStream PVC by design (single replica)"}},
+        "statefulSet": {"merge": {"metadata": {"annotations": {
+            "lab.mulac/accepted": "pinned to flint/slate (amd64) like all agent-platform pods; local-path RWO JetStream PVC by design (single replica)"}}}},
+        "podTemplate": {"merge": {
             "spec": {
             "automountServiceAccountToken": False,
             "securityContext": {
