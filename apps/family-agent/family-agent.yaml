@@ -451,6 +451,10 @@ spec:
 # container port 1411) to validate direct Pocket ID tokens locally. The
 # gateway container gains the same route because the policy is pod-wide;
 # it does not use it.
+# The gitops-broker rule (step 4) lets this pod call the GitOps write
+# broker at gitops-broker.gitops-broker:8080 so a trusted agent can open
+# PRs. The broker itself verifies the Pocket ID token and the grant
+# table; this rule is only the network path, not the authorisation.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -494,6 +498,16 @@ spec:
       ports:
         - protocol: TCP
           port: 1411
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gitops-broker
+          podSelector:
+            matchLabels:
+              app: gitops-broker
+      ports:
+        - protocol: TCP
+          port: 8080
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

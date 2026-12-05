@@ -8,6 +8,7 @@ resources:
   - tailscale-operator.yaml
   - telepresence.yaml
   - pocket-id.yaml
+  - gitops-broker.yaml
   - llm.yaml
   - family-agent.yaml
   - openwebui.yaml
