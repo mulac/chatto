@@ -67,6 +67,12 @@ spec:
         - podSelector:
             matchLabels:
               app: bus-init
+        - podSelector:
+            matchLabels:
+              app: dlq-forwarder
+        - podSelector:
+            matchLabels:
+              app: bus-backup
       ports:
         - port: 4222
           protocol: TCP
@@ -193,3 +199,241 @@ spec:
                 secretName: agent-bus-nkey-admin
                 optional: true # absent = bus-init logs "skipped", exits 0
                 defaultMode: 0440
+---
+# Dead-letter forwarder (M4 leftover, design doc v2 section 6.3): pulls
+# MAX_DELIVERIES advisories from the ADVISORIES stream and copies the
+# dead-lettered message to dlq.<stream>. Runs as NATS user
+# `dlq-forwarder` (key: Secret agent-bus-nkey-dlq-forwarder). Logs ids
+# and counts only, never message bodies.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dlq-forwarder
+  namespace: agent-bus
+  labels:
+    app: dlq-forwarder
+  annotations:
+    lab.mulac/accepted: pinned to flint/slate (amd64); trusted platform pod, runc like bus-init
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dlq-forwarder
+  template:
+    metadata:
+      labels:
+        app: dlq-forwarder
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["flint", "slate"]
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dlq-forwarder
+          image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/dlq-forwarder.py"]
+          env:
+            - name: NATS_URL
+              value: nats://agent-bus-nats.agent-bus.svc.cluster.local:4222
+            - name: KEY_PATH
+              value: /keys/private.pem
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          volumeMounts:
+            - name: code
+              mountPath: /config
+              readOnly: true
+            - name: key
+              mountPath: /keys
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: code
+          configMap:
+            name: bus-ops
+        - name: key
+          secret:
+            secretName: agent-bus-nkey-dlq-forwarder
+            defaultMode: 0440
+---
+# Backup target: a local-path PVC on slate (the NATS volume is on flint, so
+# this is the off-node copy). Config and state records only (no message
+# payloads, pending Calum's decision on chat text on the bus). The slate
+# host path is /var/lib/rancher/k3s/storage/<pv>_agent-bus_bus-backup;
+# the Ansible `backup` role (design doc section 11) adds it to restic.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bus-backup
+  namespace: agent-bus
+  annotations:
+    lab.mulac/accepted: local-path PVC bound on slate on purpose, off-node from the NATS volume on flint
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Nightly configuration/state record of every stream, KV bucket and
+# consumer (bus-backup.py). NOT a message backup. Check freshness with
+# the mtime of /backup/last-ok; run now with:
+#   kubectl -n agent-bus create job --from=cronjob/bus-backup bus-backup-now
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bus-backup
+  namespace: agent-bus
+  labels:
+    app: bus-backup
+  annotations:
+    lab.mulac/accepted: pinned to slate (off-node from NATS on flint); local-path PVC is node-local
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 172800
+      template:
+        metadata:
+          labels:
+            app: bus-backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: kubernetes.io/hostname
+                        operator: In
+                        values: ["slate"]
+                      - key: kubernetes.io/arch
+                        operator: In
+                        values: ["amd64"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: bus-backup
+              image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-u", "/config/bus-backup.py", "backup"]
+              env:
+                - name: NATS_URL
+                  value: nats://agent-bus-nats.agent-bus.svc.cluster.local:4222
+                - name: KEY_PATH
+                  value: /keys/private.pem
+                - name: OUT_DIR
+                  value: /backup
+                - name: KEEP
+                  value: "14"
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              volumeMounts:
+                - name: code
+                  mountPath: /config
+                  readOnly: true
+                - name: key
+                  mountPath: /keys
+                  readOnly: true
+                - name: backup
+                  mountPath: /backup
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+          volumes:
+            - name: code
+              configMap:
+                name: bus-ops
+            - name: key
+              secret:
+                secretName: agent-bus-nkey-backup
+                defaultMode: 0440
+            - name: backup
+              persistentVolumeClaim:
+                claimName: bus-backup
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bus-ops-egress
+  namespace: agent-bus
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["dlq-forwarder", "bus-backup"]
+  policyTypes: ["Egress"]
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+    - ports:
+        - port: 4222
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+              app.kubernetes.io/instance: agent-bus

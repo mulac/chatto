@@ -14,3 +14,11 @@ configMapGenerator:
       - ed25519.py
       - nkeys.py
       - bus-config.json
+  - name: bus-ops
+    namespace: agent-bus
+    files:
+      - dlq-forwarder.py
+      - bus-backup.py
+      - busclient.py
+      - ed25519.py
+      - nkeys.py

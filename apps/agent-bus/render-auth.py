@@ -69,6 +69,31 @@ def static_roles():
                 "$JS.ACK.AGENT_OUT.gateway.>"]},
             "subscribe": {"allow": ["agent.*.out", "_INBOX.gateway.>"]},
         },
+        # Copies dead-lettered messages (MAX_DELIVERIES advisories) to dlq.<stream>.
+        "dlq-forwarder": {
+            "publish": {"allow": [
+                "$JS.API.CONSUMER.MSG.NEXT.ADVISORIES.dlq-forwarder",
+                "$JS.API.CONSUMER.INFO.ADVISORIES.dlq-forwarder",
+                "$JS.ACK.ADVISORIES.dlq-forwarder.>",
+                "$JS.API.STREAM.MSG.GET.INBOUND",
+                "$JS.API.STREAM.MSG.GET.AGENT_INBOX",
+                "$JS.API.STREAM.MSG.GET.AGENT_OUT",
+                "$JS.API.STREAM.MSG.GET.JOBS_REQ",
+                "$JS.API.STREAM.MSG.GET.JOBS_RESULT",
+                "$JS.API.STREAM.MSG.GET.SCHED",
+                "dlq.>", "audit.dlq-forwarder"]},
+            "subscribe": {"allow": ["_INBOX.dlq-forwarder.>"]},
+        },
+        # Nightly configuration/state record (bus-backup.py): list streams
+        # and consumers and read their info. No message read, no snapshot,
+        # no publish: the record never holds message payloads.
+        "backup": {
+            "publish": {"allow": ["$JS.API.STREAM.NAMES",
+                                  "$JS.API.STREAM.INFO.*",
+                                  "$JS.API.CONSUMER.NAMES.*",
+                                  "$JS.API.CONSUMER.INFO.*.*"]},
+            "subscribe": {"allow": ["_INBOX.backup.>"]},
+        },
         "scheduler": {
             "publish": {"allow": ["sched.>", "audit.scheduler"]},
             "subscribe": {"allow": ["_INBOX.scheduler.>"]},
@@ -154,6 +179,9 @@ def bus_config(registry):
         _stream("SCHED", ["sched.>"], 1, 64),
         _stream("AUDIT", ["audit.>"], 90, 2048),
         _stream("DLQ", ["dlq.>"], 30, 256),
+        # MAX_DELIVERIES advisories, captured so the dlq-forwarder cannot
+        # miss one while it is down (Core NATS advisories are not stored).
+        _stream("ADVISORIES", ["$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"], 7, 16),
         _kv("agent-state", 5),
         _kv("routing", 1),
         _kv("idtoken-jti", 1, ttl_s=600),
@@ -162,6 +190,11 @@ def bus_config(registry):
         registry.get("task_agents", {}))
     consumers = [_consumer("AGENT_INBOX", f"agent-{a}", f"agent.{a}.inbox")
                  for a in agents]
+    forwarder = _consumer("ADVISORIES", "dlq-forwarder",
+                          "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>")
+    forwarder["config"].update(max_deliver=-1, ack_wait=30 * 10**9)
+    forwarder["config"].pop("backoff")  # never dead-letter the forwarder itself
+    consumers += [forwarder]
     consumers += [_consumer("AGENT_OUT", "gateway", "agent.*.out"),
                   _consumer("AUDIT", "archiver", "audit.>")]
     return {"version": 1, "streams": streams, "consumers": consumers}

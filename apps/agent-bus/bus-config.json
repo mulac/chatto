@@ -39,6 +39,18 @@
     {
       "config": {
         "ack_policy": "explicit",
+        "ack_wait": 30000000000,
+        "deliver_policy": "all",
+        "durable_name": "dlq-forwarder",
+        "filter_subject": "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>",
+        "max_ack_pending": 100,
+        "max_deliver": -1
+      },
+      "stream": "ADVISORIES"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
         "ack_wait": 5000000000,
         "backoff": [
           5000000000,
@@ -184,6 +196,20 @@
       "storage": "file",
       "subjects": [
         "dlq.>"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 604800000000000,
+      "max_bytes": 16777216,
+      "max_msg_size": 262144,
+      "name": "ADVISORIES",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"
       ]
     },
     {
