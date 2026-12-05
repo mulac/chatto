@@ -196,6 +196,50 @@ def write_single_doc(path: Path, obj: dict[str, Any]) -> None:
     path.write_text(yaml.safe_dump(obj, sort_keys=False), encoding="utf-8")
 
 
+def check_mcp_grants(repo: Path) -> list[str]:
+    """The MCP servers authorise the requester against copies of the
+    chatto-web grant table. Kustomize cannot read files outside an
+    app dir, so each MCP app carries its own copy of
+    apps/family-agent/chatto-web-grants.json, and both servers share
+    one mcp_auth.py. A drift would silently authorise against stale
+    grants (or divergent auth code), so the copies must match the
+    master byte-for-byte. Returns a list of error strings.
+    """
+    errors: list[str] = []
+    master = repo / "apps/family-agent/chatto-web-grants.json"
+    if not master.exists():
+        return ["apps/family-agent/chatto-web-grants.json is missing"]
+    master_bytes = master.read_bytes()
+    for rel in ("apps/monitoring-mcp/grants.json", "apps/calendar-mcp/grants.json"):
+        copy = repo / rel
+        if not copy.exists():
+            errors.append(
+                f"{rel} is missing: copy it from "
+                "apps/family-agent/chatto-web-grants.json"
+            )
+        elif copy.read_bytes() != master_bytes:
+            errors.append(
+                f"{rel} differs from apps/family-agent/chatto-web-grants.json; "
+                "copy the master over it (edit the master, not the copy)"
+            )
+    auth_copies = [
+        repo / "apps/monitoring-mcp/mcp_auth.py",
+        repo / "apps/calendar-mcp/mcp_auth.py",
+    ]
+    if not all(p.exists() for p in auth_copies):
+        errors.append(
+            "mcp_auth.py is missing from apps/monitoring-mcp or "
+            "apps/calendar-mcp"
+        )
+    elif auth_copies[0].read_bytes() != auth_copies[1].read_bytes():
+        errors.append(
+            "apps/monitoring-mcp/mcp_auth.py differs from "
+            "apps/calendar-mcp/mcp_auth.py; the shared auth module "
+            "must be identical in both servers"
+        )
+    return errors
+
+
 def render(repo: Path, out: Path) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     (out / "kustomizations").mkdir(exist_ok=True)
@@ -204,6 +248,8 @@ def render(repo: Path, out: Path) -> dict[str, Any]:
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
     built: list[str] = []
+
+    errors.extend(check_mcp_grants(repo))
 
     sources = discover_sources(repo)
     kustomizations = discover_flux_kustomizations(repo)

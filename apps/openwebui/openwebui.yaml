@@ -232,15 +232,20 @@ spec:
               value: "20000"
             - name: CONTEXT_COMPACTION_RETENTION_PERCENTAGE
               value: "40"
-            # Read-only Kubernetes tool (apps/k8s-mcp, containers/kubernetes-mcp-server, in-cluster only).
+            # Read-only tool servers (apps/k8s-mcp, apps/monitoring-mcp, in-cluster only).
             # ADMIN-ONLY: a connection with empty config.access_grants is visible to and usable by admins
             # (homelab-admins) only. Open WebUI v0.13.5 checks this in has_connection_access for the tool list,
             # for the chat path (connect_mcp_server) and for model-attached tools. Do NOT add grants here.
+            # The monitoring MCP server verifies the signed X-OpenWebUI-User-Jwt on every tools/call
+            # and checks the same grant table as the Chatto adapter. The Kubernetes connection
+            # relies on Open WebUI's admin check and the MCP server's read-only RBAC.
+            # Deploy calendar/email separately once it has service-specific requester authentication.
             # Settings come from this env on every start (ENABLE_PERSISTENT_CONFIG=false), so a change made in the
-            # admin panel is lost on restart. Check with apps/openwebui/verify-tools-access.py after any change.
+            # admin panel is lost on restart. Check with apps/openwebui/verify-tools-access.py after any change
+            # (it takes VERIFY_SERVER_ID=k8s or monitoring).
             - name: TOOL_SERVER_CONNECTIONS
               value: |-
-                [{"type":"mcp","url":"http://k8s-mcp.k8s-mcp.svc.cluster.local:8080/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"k8s","name":"Kubernetes (read-only)","description":"Read-only view of the k3s cluster: pods, logs, events, workloads, Flux status. Admin only."}}]
+                [{"type":"mcp","url":"http://k8s-mcp.k8s-mcp.svc.cluster.local:8080/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"k8s","name":"Kubernetes (read-only)","description":"Read-only view of the k3s cluster: pods, logs, events, workloads, Flux status. Admin only."}},{"type":"mcp","url":"http://monitoring-mcp.monitoring-mcp.svc.cluster.local:8080/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"monitoring","name":"Monitoring (read-only)","description":"Lab power, GPU and temperatures from VictoriaMetrics. Admin only."}}]
             - name: ENABLE_COMMUNITY_SHARING
               value: "false"
             - name: ENABLE_VERSION_UPDATE_CHECK

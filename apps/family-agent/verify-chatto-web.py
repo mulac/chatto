@@ -17,6 +17,14 @@ User ids/emails come from Open WebUI (Admin > Users, or webui.db);
 the script mints the same signed forward JWT Open WebUI mints, with
 the mounted secret, so it proves exactly what Open WebUI will send.
 
+Step 2 adds the monitoring and calendar/email grant checks: a
+non-admin gets 403 on both tool classes; Calum (admin, granted both)
+passes the adapter on both; Evan (admin role, granted monitoring but
+NOT calendar -- the calendar grant is explicit-only, with no admin
+bypass) passes monitoring but gets 403 on calendar. Pass
+--evan-id/--evan-email to run the Evan checks; without them those
+two are skipped with a note.
+
 With --pocket-id-test it also runs the Pocket ID device-code flow
 with the public Conduit client: it prints a user code for approval,
 polls for the token (token stays in memory, never printed), and calls
@@ -146,6 +154,8 @@ def main():
     ap.add_argument("--admin-email", required=True)
     ap.add_argument("--user-id", required=True)
     ap.add_argument("--user-email", required=True)
+    ap.add_argument("--evan-id", default="")
+    ap.add_argument("--evan-email", default="")
     ap.add_argument("--pocket-id-test", action="store_true")
     args = ap.parse_args()
 
@@ -153,6 +163,7 @@ def main():
     fwd_secret = read_secret("forward-jwt-secret")
     admin_jwt = mint_forward_jwt(fwd_secret, args.admin_id, args.admin_email, "Admin", "admin")
     user_jwt = mint_forward_jwt(fwd_secret, args.user_id, args.user_email, "User", "user")
+    evan_jwt = mint_forward_jwt(fwd_secret, args.evan_id, args.evan_email, "Evan", "admin") if args.evan_email else None
 
     s, _, _ = call("GET", "/healthz")
     record("healthz 200", s == 200, f"status={s}")
@@ -192,6 +203,34 @@ def main():
     # Admin + Kubernetes tool: passes the adapter (OpenClaw decides the call).
     s, raw, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=admin_jwt, chat_id="c3", body=body)
     record("admin k8s tool passes adapter", s == 200, f"status={s}")
+
+    # Step 2: monitoring and calendar/email tools, same pattern.
+    def tool_body(tool_name):
+        b = chat_body("MARKER-A")
+        b["tools"] = [{
+            "type": "function",
+            "function": {"name": tool_name, "description": "x", "parameters": {"type": "object", "properties": {}}},
+        }]
+        return b
+
+    s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=user_jwt, chat_id="c4", body=tool_body("monitoring_power"))
+    record("non-admin monitoring tool is 403", s == 403, f"status={s}")
+    s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=admin_jwt, chat_id="c5", body=tool_body("monitoring_power"))
+    record("admin monitoring tool passes adapter", s == 200, f"status={s}")
+    s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=user_jwt, chat_id="c6", body=tool_body("calendar_events"))
+    record("non-admin calendar tool is 403", s == 403, f"status={s}")
+    s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=admin_jwt, chat_id="c7", body=tool_body("calendar_events"))
+    record("admin (Calum) calendar tool passes adapter", s == 200, f"status={s}")
+    if evan_jwt is not None:
+        # Evan is an admin in Open WebUI and is granted monitoring,
+        # but calendar_tools is explicit-grant only with no admin
+        # bypass, so his calendar request must still be 403.
+        s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=evan_jwt, chat_id="c8", body=tool_body("monitoring_gpu"))
+        record("Evan monitoring tool passes adapter", s == 200, f"status={s}")
+        s, _, _ = call("POST", "/v1/chat/completions", api_key=api_key, jwt=evan_jwt, chat_id="c9", body=tool_body("email_search"))
+        record("Evan calendar tool is 403 despite admin role", s == 403, f"status={s}")
+    else:
+        print("SKIP: Evan checks (no --evan-email)")
 
     # Plain chat round-trip, streaming, admin.
     s, matched, run_id, _ = stream_chat(api_key, admin_jwt, "chat-A", "MARKER-A")

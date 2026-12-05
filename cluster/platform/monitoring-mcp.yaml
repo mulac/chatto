@@ -1,0 +1,16 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-mcp
+  namespace: flux-system
+spec:
+  path: ./apps/monitoring-mcp
+  prune: true # stateless: removing it from Git also removes the service
+  interval: 10m
+  wait: true
+  timeout: 5m
+  dependsOn:
+    - name: monitoring
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

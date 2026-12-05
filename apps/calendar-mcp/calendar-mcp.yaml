@@ -1,0 +1,275 @@
+# Read-only Google Calendar + Gmail tool for Open WebUI (NOT wired
+# into Open WebUI yet -- see below). Server:
+# apps/calendar-mcp/calendar-mcp.py, stdlib-only Python 3.13, stock
+# python:3.13-slim, MCP Streamable HTTP on :8080 (/mcp). Runs in its
+# own namespace, ClusterIP only (no Ingress, no Funnel), and only the
+# Open WebUI pod may connect (NetworkPolicy). It answers exactly three
+# tools -- calendar_events, email_search, email_read -- all reads.
+# There is no send, create, update, or delete code path.
+#
+# Credentials are created out-of-band, never in Git:
+#   calendar-mcp/calendar-mcp-credentials (key google-credentials.json)
+#     {"client_id", "client_secret", "refresh_token"} -- a Google
+#     OAuth client whose refresh token carries read-only scopes only
+#     (calendar.readonly, gmail.readonly). The Secret is optional:
+#     with no credentials the pod runs and every tool call fails
+#     closed with "not configured". Nothing is read until Calum
+#     creates this Secret, and the service never sees a password.
+#
+# Calendar and mail are held back from the monitoring rollout.
+# Add the Flux registration, Open WebUI connection and Google
+# credentials after service-specific requester authentication is ready.
+#
+# Access control, from the outside in:
+#   1. chatto-web adapter: 403 unless explicitly granted
+#      calendar_tools (see above).
+#   2. This server, on every tools/call: it verifies the signed
+#      per-request user JWT Open WebUI forwards
+#      (X-OpenWebUI-User-Jwt, HS256, same secret the adapter uses)
+#      and authorises the original requester against the same grant
+#      table. Only an explicitly granted calendar_tools user passes
+#      -- an admin without the grant is denied at execution, before
+#      anything is read. This check lands BEFORE any real account is
+#      connected: no Google credentials exist for this service yet.
+#   3. NetworkPolicy below: ingress only from the Open WebUI pod,
+#      egress only to DNS and to public HTTPS (Google APIs).
+#   4. The server itself: read endpoints only, result caps, no
+#      caller-supplied URLs or credentials, fail-closed.
+#
+# Secrets are created out-of-band, never in Git (same values as the
+# adapter's Secrets, like openwebui-chatto-web):
+#   calendar-mcp/calendar-mcp-auth (keys forward-jwt-secret, identity.json)
+#     forward-jwt-secret: the HS256 secret Open WebUI uses to sign
+#       the X-OpenWebUI-User-Jwt header (same value as
+#       family-agent/chatto-web-secrets forward-jwt-secret).
+#     identity.json: {"emails": {"<Open WebUI account email>":
+#       "<Pocket ID username>"}} (same value as
+#       family-agent/chatto-web-identity). Without it, every user
+#       resolves to the grant-table defaults.
+# The grant table itself (grants.json) is a CI-checked copy of
+# apps/family-agent/chatto-web-grants.json, generated into a
+# ConfigMap by apps/calendar-mcp/kustomization.yaml.
+# The Google credentials Secret (calendar-mcp-credentials) is NOT
+# created by this change and no account is connected.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: calendar-mcp
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: calendar-mcp
+  namespace: calendar-mcp
+  labels:
+    app: calendar-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: calendar-mcp
+  template:
+    metadata:
+      labels:
+        app: calendar-mcp
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: calendar-mcp
+          image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/calendar-mcp.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PORT
+              value: "8080"
+            - name: CREDENTIALS_PATH
+              value: /credentials/google-credentials.json
+            # Requester authorisation (apps/mcp_auth.py): the shared
+            # secret Open WebUI uses to sign X-OpenWebUI-User-Jwt.
+            # Optional here so a missing Secret fails in readyz
+            # (deny-all at execution) instead of crash-looping.
+            - name: FORWARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: calendar-mcp-auth
+                  key: forward-jwt-secret
+                  optional: true
+            - name: GRANTS_PATH
+              value: /grants/grants.json
+            - name: IDENTITY_PATH
+              value: /identity/identity.json
+          volumeMounts:
+            - name: calendar-mcp
+              mountPath: /config
+              readOnly: true
+            - name: grants
+              mountPath: /grants
+              readOnly: true
+            - name: identity
+              mountPath: /identity
+              readOnly: true
+            - name: credentials
+              mountPath: /credentials
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: calendar-mcp
+          configMap:
+            name: calendar-mcp
+        - name: grants
+          configMap:
+            name: calendar-mcp-grants
+        - name: identity
+          secret:
+            secretName: calendar-mcp-auth
+            optional: true
+            items:
+              - key: identity.json
+                path: identity.json
+        - name: credentials
+          secret:
+            secretName: calendar-mcp-credentials
+            optional: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+# http://calendar-mcp.calendar-mcp.svc.cluster.local:8080/mcp (ClusterIP, never exposed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: calendar-mcp
+  namespace: calendar-mcp
+spec:
+  selector:
+    app: calendar-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only the Open WebUI pod may call the tool server. Everything else in
+# the cluster is refused. (The verify pod runs in namespace openwebui
+# with label app=openwebui, the same pattern as the chatto-web verify.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: calendar-mcp-from-openwebui
+  namespace: calendar-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: calendar-mcp
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openwebui
+          podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8080
+---
+# Egress from the tool server. DNS is the cluster resolver, not a
+# public resolver. The 443 rule is internet HTTPS for the Google APIs
+# (oauth2.googleapis.com, www.googleapis.com, gmail.googleapis.com):
+# TCP/443 to IPv4 addresses outside the excluded CIDRs. NetworkPolicy
+# cannot match a DNS name, so this is not a Google allowlist. A name
+# that resolves into an excluded range is denied; any other public
+# IPv4 on 443 is allowed. IPv6 is not listed, so it is not allowed.
+# RFC1918 covers LAN addresses and, on this lab's usual k3s addressing,
+# the pod CIDR, the service CIDR, and an API server on a node or
+# ClusterIP in those ranges. 100.64.0.0/10 is Tailscale CGNAT.
+# 169.254.0.0/16 is link-local. Port 6443 is not allowed by any rule.
+# This policy does not name the API server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: calendar-mcp-egress
+  namespace: calendar-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: calendar-mcp
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

@@ -28,14 +28,23 @@ What it does, per request to POST /v1/chat/completions:
         ID itself would accept it -- this is the fix for the PR #63
         flaw where userinfo alone accepted any live Pocket ID token.
   2. Checks the grant table (grants.json, from Git): chat for the
-     user, plus whether the user may use the read-only Kubernetes
-     tools. The table is keyed by Pocket ID preferred_username; the
-     web identity carries an email, so an out-of-band identity Secret
-     maps email -> username (same pattern as the WhatsApp allowlist),
-     and unmapped users get the defaults. The Kubernetes tools
-     themselves are enforced twice more downstream: Open WebUI only
-     offers the k8s MCP connection to admins, and the k8s MCP server
-     is read-only by RBAC.
+     user, plus whether the user may use the read-only Kubernetes,
+     monitoring, and calendar/email tools. The table is keyed by
+     Pocket ID preferred_username; the web identity carries an email,
+     so an out-of-band identity Secret maps email -> username (same
+     pattern as the WhatsApp allowlist), and unmapped users get the
+     defaults. Monitoring follows the Kubernetes pattern (an Open
+     WebUI admin role also passes). Calendar/email is explicit-grant
+     only: the adapter does not let an admin role bypass it, because
+     the calendar service reads Calum's personal mailbox and Evan is
+     an Open WebUI admin too. The Kubernetes tools themselves are
+     enforced twice more downstream: Open WebUI only offers the k8s
+     and monitoring MCP connections to admins, and the k8s MCP
+     server is read-only by RBAC while the monitoring MCP server
+     only runs fixed queries. The calendar MCP connection is
+     deliberately not wired into Open WebUI yet (see the PR): Open
+     WebUI cannot scope a connection to one admin, so wiring it
+     would let any admin read Calum's mail.
   3. Maps the conversation to one OpenClaw session: the upstream
      `user` field is derived from the verified user id and the
      Open WebUI chat id (X-OpenWebUI-Chat-Id), so one Open WebUI
@@ -52,11 +61,12 @@ What it does, per request to POST /v1/chat/completions:
 
 Tools: `tools` / `tool_choice` from the client are passed through to
 OpenClaw, which returns them as client tool calls for Open WebUI to
-execute (the k8s MCP tools live in Open WebUI, not in Chatto -- Chatto
-itself still has no tools). If the request carries a read-only
-Kubernetes tool and the user is not an admin (and not granted
-k8s_tools in the grant table), the adapter rejects the request with
-403 before calling OpenClaw at all.
+execute (the k8s and monitoring MCP tools live in Open WebUI, not in
+Chatto -- Chatto itself still has no tools). If the request carries a
+read-only Kubernetes or monitoring tool and the user is not an admin
+(and not granted that tool class in the grant table), or a calendar /
+email tool and the user is not explicitly granted it, the adapter
+rejects the request with 403 before calling OpenClaw at all.
 
 Audit: one JSON line per decision to stdout. Sizes, ids and tool
 names only -- never message or reply content, tokens, emails, or
@@ -171,6 +181,8 @@ def effective_grants(grants, username):
     return {
         "chat": bool(entry.get("chat", True)),
         "k8s_tools": bool(entry.get("k8s_tools", False)),
+        "monitoring_tools": bool(entry.get("monitoring_tools", False)),
+        "calendar_tools": bool(entry.get("calendar_tools", False)),
         "limits": {
             "messages_per_hour": int(limits.get("messages_per_hour", 60)),
             "max_body_chars": int(limits.get("max_body_chars", 100000)),
@@ -178,12 +190,24 @@ def effective_grants(grants, username):
     }
 
 
-def k8s_tool_names(grants):
-    names = grants.get("k8s_tool_names") or []
+def tool_names_for(grants, key):
+    names = grants.get(key) or []
     return {n for n in names if isinstance(n, str)}
 
 
-def _is_k8s_tool(name, known):
+def k8s_tool_names(grants):
+    return tool_names_for(grants, "k8s_tool_names")
+
+
+def monitoring_tool_names(grants):
+    return tool_names_for(grants, "monitoring_tool_names")
+
+
+def calendar_tool_names(grants):
+    return tool_names_for(grants, "calendar_tool_names")
+
+
+def _is_named_tool(name, known):
     if not isinstance(name, str):
         return False
     if name in known:
@@ -194,6 +218,10 @@ def _is_k8s_tool(name, known):
         if name.endswith("_" + known_name):
             return True
     return False
+
+
+def _is_k8s_tool(name, known):
+    return _is_named_tool(name, known)
 
 
 # ---------------------------------------------------------------- rate limit
@@ -681,25 +709,34 @@ class Handler(BaseHTTPRequestHandler):
                     fn = (tool.get("function") or {}).get("name")
                     if isinstance(fn, str):
                         tool_names.append(fn)
-            known_k8s = k8s_tool_names(grants_doc)
-            wants_k8s = any(_is_k8s_tool(n, known_k8s) for n in tool_names)
-            if wants_k8s and identity.get("role") != "admin" and not grants["k8s_tools"]:
-                audit(
-                    "chat.denied",
-                    decision="deny",
-                    reason="tool_forbidden",
-                    auth=auth_mode,
-                    user_hash=_sha(identity["user_id"])[:16],
-                    role=identity.get("role"),
-                    chat_id=chat_id,
-                    tools=tool_names,
-                    run_id=run_id,
-                )
-                raise ApiError(
-                    403,
-                    "forbidden",
-                    "user may not use the Kubernetes tools",
-                )
+            # Read-tool classes, each gated on its own grant. Kubernetes
+            # and monitoring follow the same rule (admin role or an
+            # explicit grant passes); calendar/email is explicit-grant
+            # only, with no admin-role bypass, because it reaches
+            # Calum's personal mailbox and Evan is an Open WebUI
+            # admin too. The first forbidden class denies the whole
+            # request before OpenClaw is called.
+            is_admin = identity.get("role") == "admin"
+            tool_classes = (
+                ("k8s", k8s_tool_names(grants_doc), is_admin or grants["k8s_tools"], "user may not use the Kubernetes tools"),
+                ("monitoring", monitoring_tool_names(grants_doc), is_admin or grants["monitoring_tools"], "user may not use the monitoring tools"),
+                ("calendar", calendar_tool_names(grants_doc), grants["calendar_tools"], "user may not use the calendar/email tools"),
+            )
+            for tool_class, known, allowed, message in tool_classes:
+                if any(_is_named_tool(n, known) for n in tool_names) and not allowed:
+                    audit(
+                        "chat.denied",
+                        decision="deny",
+                        reason="tool_forbidden",
+                        tool_class=tool_class,
+                        auth=auth_mode,
+                        user_hash=_sha(identity["user_id"])[:16],
+                        role=identity.get("role"),
+                        chat_id=chat_id,
+                        tools=tool_names,
+                        run_id=run_id,
+                    )
+                    raise ApiError(403, "forbidden", message)
             # One OpenClaw session per (verified user, Open WebUI
             # conversation). Direct-path callers have no chat id, so
             # their session is per user.
