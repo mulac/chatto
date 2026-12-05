@@ -4,11 +4,14 @@
 # Security, ResourceQuota, LimitRange) and `agents-default-deny`, a
 # namespace-wide NetworkPolicy applying to every agent pod.
 # Ingress: deny all (the gateway exception arrives with step 1).
-# Egress allowlist only: DNS, llm/inference-proxy :8080, the
-# cluster-read broker :8080 (the grant-enforcing front door for cluster
-# reads -- agent pods NEVER call k8s-mcp directly, review on PR #70),
-# and the PyPI-only registry proxy :8080 (package installs -- there is
-# NO direct public egress any more, review on PR #70). NOT allowed: the
+# Egress allowlist only: DNS, the NATS agent-events bus (dev :4222 --
+# agent-to-agent traffic goes via the bus, and step 6 workers consume
+# tasks from it; the namespace policy is the single place agent egress
+# is decided), llm/inference-proxy :8080, the cluster-read broker
+# :8080 (the grant-enforcing front door for cluster reads -- agent
+# pods NEVER call k8s-mcp directly, review on PR #70), and the
+# PyPI-only registry proxy :8080 (package installs -- there is NO
+# direct public egress any more, review on PR #70). NOT allowed: the
 # Kubernetes API, k8s-mcp, any other in-cluster Service, the LAN,
 # Tailscale, or the public internet direct.
 # The pod template itself is agent-pod-template.yaml (not applied
@@ -58,11 +61,12 @@ spec:
 ---
 # Namespace-wide default deny for every agent pod. An agent pod can
 # reach only the egress allowlist below, and nothing can reach it.
-# Note: step 6 (multi-agent spawning) also installs a policy in this
-# namespace selecting all pods; NetworkPolicy is union semantics, so
-# the effective rules are the union of both policies. If step 6 ever
-# adds an egress section, it widens what agent pods may reach -- keep
-# the two policies reviewed together.
+# Step 6 task agents share this policy: no per-agent NetworkPolicy is
+# added, because NetworkPolicy is union semantics -- a second policy
+# could only widen what a task agent may reach, never narrow it. A
+# task agent holds no credential for the llm or cluster-read broker
+# endpoints, so the wider namespace egress grants it no authority; its
+# worker code only ever talks to NATS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -97,6 +101,18 @@ spec:
           podSelector:
             matchLabels:
               app: inference-proxy
+    # Agent-events bus (NATS). Every agent pod may reach it: delegation
+    # goes via the bus, and step 6 workers consume tasks from it.
+    - ports:
+        - port: 4222
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
     # Cluster reads go through the grant-enforcing broker, never direct
     # to k8s-mcp (review on PR #70): k8s-mcp uses one read-only
     # ServiceAccount for every caller, so it cannot tell agents apart.
