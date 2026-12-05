@@ -22,6 +22,18 @@ reach the public internet only through this proxy, and only for PyPI.
   egress rule lives on this one purpose-built pod only, and the nginx
   config is what makes it PyPI-only.
 
+## Upstream TLS is verified
+
+The proxy checks the upstream certificate on every request
+(`proxy_ssl_verify on`, `proxy_ssl_server_name on`, `proxy_ssl_name` set
+to `pypi.org` / `files.pythonhosted.org` per location,
+`proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt`,
+chain depth 3). nginx's default is to not verify, which PR #70's
+re-review flagged. The CA bundle is the one in the digest-pinned
+`nginx-unprivileged` image; checked that the file exists in that image
+and that both hosts verify against it. If the image pin changes, re-check
+the path: nginx refuses to start when the file is missing.
+
 ## How clients use it
 
 `PIP_INDEX_URL` + `PIP_TRUSTED_HOST` in the agent pod template

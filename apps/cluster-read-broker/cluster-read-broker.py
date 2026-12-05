@@ -24,9 +24,19 @@ Access control, from the outside in:
   3. Grant table (grants.json, in Git, Flux-managed): per agent, the MCP
      tools it may call and the namespaces it may call them in, plus
      cluster-scoped tools it may call. Default deny everywhere:
-       - a tools/call is allowed only if the tool is in the agent's
-         `tools` (and any `namespace` argument is in `namespaces`), or
-         in `cluster_tools` when the call carries no namespace;
+       - a `namespace` argument only counts for tools that are
+         genuinely namespace-bound (NAMESPACED_TOOLS) and, for the generic
+         resources_get / resources_list, only for kinds that are
+         genuinely namespaced (NAMESPACED_KINDS, matched on apiVersion
+         AND kind). k8s-mcp ignores `namespace` for everything else, so
+         the broker never lets a namespace grant stand in for a
+         cluster-wide read: cluster-scoped kinds (Node, Namespace,
+         PersistentVolume, ClusterRole, CRDs, ...) and tools without a
+         namespace concept (nodes_top, namespaces_list, pods_list, ...)
+         are allowed only through `cluster_tools`;
+       - a namespaced call is allowed only if the tool is in the agent's
+         `tools` and the namespace is in `namespaces`; any other call
+         needs the tool in `cluster_tools`;
        - Secret and ConfigMap kinds are always denied;
        - destructive-looking tools (exec/delete/create/update/...) are
          always denied, on top of k8s-mcp's own read-only mode.
@@ -68,7 +78,39 @@ SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 K8S_API = "https://kubernetes.default.svc"
 
 # Kinds this broker never forwards, whatever the grant says.
-DENIED_KINDS = {"secret", "configmap"}
+DENIED_KINDS = {"secret", "secrets", "configmap", "configmaps"}
+# k8s-mcp (core toolset) tools whose `namespace` argument really scopes the
+# call. Every other tool ignores `namespace` upstream (nodes_top,
+# namespaces_list, api_resources_list, pods_list), so a namespace grant must
+# never authorise it. events_list and pods_top accept an optional namespace:
+# with one they are namespaced, without one they are cluster-wide and need
+# `cluster_tools`.
+NAMESPACED_TOOLS = frozenset({
+    "pods_get", "pods_log", "pods_list_in_namespace", "pods_top",
+    "events_list",
+})
+# Generic tools that take apiVersion + kind. Upstream applies `namespace`
+# only if the kind is namespaced and silently ignores it for cluster-scoped
+# kinds, so the broker decides from this allowlist, not from the argument.
+GENERIC_RESOURCE_TOOLS = frozenset({"resources_get", "resources_list"})
+# (apiVersion, kind), lower-cased, of built-in namespaced kinds a namespace
+# grant may read through the generic tools. Anything not listed (every
+# cluster-scoped kind, every CRD, namespaced RBAC objects, ServiceAccounts)
+# is denied there and reachable only through `cluster_tools`.
+# Secret and ConfigMap are namespaced but are in DENIED_KINDS below.
+NAMESPACED_KINDS = frozenset({
+    ("v1", "pod"), ("v1", "service"), ("v1", "endpoints"),
+    ("v1", "persistentvolumeclaim"), ("v1", "event"),
+    ("v1", "resourcequota"), ("v1", "limitrange"),
+    ("apps/v1", "deployment"), ("apps/v1", "replicaset"),
+    ("apps/v1", "statefulset"), ("apps/v1", "daemonset"),
+    ("batch/v1", "job"), ("batch/v1", "cronjob"),
+    ("networking.k8s.io/v1", "ingress"),
+    ("networking.k8s.io/v1", "networkpolicy"),
+    ("autoscaling/v2", "horizontalpodautoscaler"),
+    ("policy/v1", "poddisruptionbudget"),
+    ("discovery.k8s.io/v1", "endpointslice"),
+})
 # Tool-name fragments that are never read-only. k8s-mcp's read_only mode
 # already blocks these; this is defence in depth at the broker.
 DESTRUCTIVE_FRAGMENTS = (
@@ -146,17 +188,59 @@ def identify_caller(ip):
 
 
 def authorize(grant, tool, args):
-    """Return (allowed, reason) for one tools/call."""
+    """Return (allowed, reason) for one tools/call.
+
+    A `namespace` argument is only trusted where k8s-mcp really applies it:
+    NAMESPACED_TOOLS, and the generic resources_* tools for kinds in
+    NAMESPACED_KINDS. Everything else is cluster-wide in effect and needs
+    the tool in the agent's `cluster_tools`.
+    """
     if not isinstance(args, dict):
         args = {}
+    if not isinstance(tool, str) or not tool:
+        return False, "tool name missing"
     for frag in DESTRUCTIVE_FRAGMENTS:
         if frag in tool:
             return False, "tool %s looks destructive" % tool
-    kind = str(args.get("kind") or args.get("resourceType") or "")
+    kind = args.get("kind") or args.get("resourceType") or ""
+    if not isinstance(kind, str):
+        return False, "kind must be a string"
     if kind.lower() in DENIED_KINDS:
         return False, "kind %s is denied" % kind
+    api_version = args.get("apiVersion") or ""
+    if not isinstance(api_version, str):
+        return False, "apiVersion must be a string"
     ns = args.get("namespace")
-    if isinstance(ns, str) and ns:
+    if ns is not None and not isinstance(ns, str):
+        return False, "namespace must be a string"
+    ns = ns or ""
+    cluster_tools = grant.get("cluster_tools", [])
+
+    # Which scope does this call really have upstream?
+    if tool in GENERIC_RESOURCE_TOOLS:
+        namespaced = bool(ns) and (
+            (api_version.lower(), kind.lower()) in NAMESPACED_KINDS)
+        if ns and not namespaced:
+            # A namespace was supplied for a kind we cannot prove is
+            # namespaced (cluster-scoped, CRD, unknown). Upstream would
+            # ignore the namespace; never let it count as a namespace read.
+            if tool in cluster_tools:
+                return True, ""
+            return False, (
+                "%s/%s is not a known namespaced kind: a namespace grant "
+                "does not cover it (needs cluster_tools)"
+                % (api_version or "?", kind or "?"))
+    else:
+        namespaced = bool(ns) and tool in NAMESPACED_TOOLS
+        if ns and not namespaced:
+            # Tool ignores `namespace` upstream (nodes_top, pods_list, ...).
+            if tool in cluster_tools:
+                return True, ""
+            return False, (
+                "tool %s is not namespace-bound: a namespace grant does not "
+                "cover it (needs cluster_tools)" % tool)
+
+    if namespaced:
         if tool not in grant.get("tools", []):
             return False, "tool %s not granted to this agent" % tool
         if ns not in grant.get("namespaces", []):
@@ -164,7 +248,7 @@ def authorize(grant, tool, args):
         return True, ""
     # No namespace on the call: only an explicitly granted
     # cluster-scoped tool may run cluster-wide.
-    if tool in grant.get("cluster_tools", []):
+    if tool in cluster_tools:
         return True, ""
     return False, (
         "tool %s needs a namespace in a granted namespace, "

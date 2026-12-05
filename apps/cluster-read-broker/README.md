@@ -50,9 +50,27 @@ broker can, because it identifies the calling pod before forwarding.
 - `tools`: k8s-mcp core tool names the agent may call, each only with
   a `namespace` argument that is in `namespaces`. A call with no
   namespace is denied unless the tool is in `cluster_tools`.
-- `cluster_tools`: cluster-scoped tools the agent may call without a
-  namespace (e.g. `namespaces_list`). Empty by default; grant
-  sparingly — a cluster-wide list sees every namespace.
+- A `namespace` argument only counts where k8s-mcp really applies it
+  (PR #70 re-review: the upstream generic tools silently ignore it for
+  cluster-scoped kinds):
+  - namespace-bound tools: `pods_get`, `pods_log`,
+    `pods_list_in_namespace`, `pods_top`, `events_list`;
+  - `resources_get` / `resources_list`: only for built-in namespaced
+    kinds matched on apiVersion **and** kind (Pod, Service, Endpoints,
+    PVC, Event, ResourceQuota, LimitRange, Deployment, ReplicaSet,
+    StatefulSet, DaemonSet, Job, CronJob, Ingress, NetworkPolicy, HPA,
+    PodDisruptionBudget, EndpointSlice). Cluster-scoped kinds (Node,
+    Namespace, PersistentVolume, ClusterRole, CRDs, StorageClass, ...),
+    CRDs, ServiceAccounts, RBAC objects and kinds with no apiVersion are
+    not covered by a namespace grant, even when a namespace is supplied;
+  - every other tool (`nodes_top`, `namespaces_list`, `pods_list`,
+    `api_resources_list`, anything new) ignores the namespace and is
+    allowed only through `cluster_tools`.
+- `cluster_tools`: tools the agent may call without a namespace, or
+  that are cluster-wide in effect (e.g. `namespaces_list`,
+  `nodes_top`). Empty by default; grant sparingly — a cluster-wide list
+  sees every namespace. Secret and ConfigMap are still denied here.
+- Offline tests: `python3 apps/cluster-read-broker/test-authorize.py`.
 - Always denied, whatever the grant says: Secret and ConfigMap kinds,
   and destructive-looking tools (exec/delete/create/update/...).
   k8s-mcp enforces the same limits with its own RBAC and read-only
@@ -71,6 +89,13 @@ broker can, because it identifies the calling pod before forwarding.
   the user behind it.
 
 ## Known limits (not hidden)
+
+- The broker's check is the only per-agent namespace enforcement:
+  k8s-mcp's ServiceAccount can read cluster-wide, so a broker bug would
+  expose that. The PR #70 reviewer's stronger fix, Kubernetes
+  credentials that are themselves confined to the permitted namespaces,
+  is not built. Until it is, keep `grants.json` empty unless an agent
+  genuinely needs cluster reads, and review any grant as a privilege.
 
 - Caller identification is by source pod IP, resolved through the API.
   That is the same trust NetworkPolicy itself uses (policies match by
