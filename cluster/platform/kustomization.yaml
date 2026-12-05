@@ -29,5 +29,6 @@ resources:
   - agent-sandbox.yaml
   - cluster-read-broker.yaml
   - registry-proxy.yaml
+  - agent-bus.yaml
   - ../../sources
 

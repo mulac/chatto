@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "_comment": "PUBLIC NATS user nkeys only (design doc v2 section 6.5). Users: gateway, scheduler, audit-archiver, admin, agent-<id> (from agents-registry.json). A user with no entry does not exist on the bus (fail closed). Get a value with: openssl pkey -pubout ... | python3 apps/agent-bus/render-auth.py nkey-from-pem. Then run render-auth.py and commit helmrelease.yaml.",
+  "users": {}
+}

@@ -1,0 +1,242 @@
+{
+  "consumers": [
+    {
+      "config": {
+        "ack_policy": "explicit",
+        "ack_wait": 5000000000,
+        "backoff": [
+          5000000000,
+          30000000000,
+          120000000000,
+          600000000000
+        ],
+        "deliver_policy": "all",
+        "durable_name": "agent-chatto",
+        "filter_subject": "agent.chatto.inbox",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "AGENT_INBOX"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
+        "ack_wait": 5000000000,
+        "backoff": [
+          5000000000,
+          30000000000,
+          120000000000,
+          600000000000
+        ],
+        "deliver_policy": "all",
+        "durable_name": "agent-demo-task",
+        "filter_subject": "agent.demo-task.inbox",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "AGENT_INBOX"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
+        "ack_wait": 5000000000,
+        "backoff": [
+          5000000000,
+          30000000000,
+          120000000000,
+          600000000000
+        ],
+        "deliver_policy": "all",
+        "durable_name": "gateway",
+        "filter_subject": "agent.*.out",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "AGENT_OUT"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
+        "ack_wait": 5000000000,
+        "backoff": [
+          5000000000,
+          30000000000,
+          120000000000,
+          600000000000
+        ],
+        "deliver_policy": "all",
+        "durable_name": "archiver",
+        "filter_subject": "audit.>",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "AUDIT"
+    }
+  ],
+  "streams": [
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 604800000000000,
+      "max_bytes": 536870912,
+      "max_msg_size": 262144,
+      "name": "INBOUND",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "in.>"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 604800000000000,
+      "max_bytes": 268435456,
+      "max_msg_size": 262144,
+      "name": "AGENT_INBOX",
+      "num_replicas": 1,
+      "retention": "workqueue",
+      "storage": "file",
+      "subjects": [
+        "agent.*.inbox"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 604800000000000,
+      "max_bytes": 536870912,
+      "max_msg_size": 262144,
+      "name": "AGENT_OUT",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "agent.*.out"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 259200000000000,
+      "max_bytes": 134217728,
+      "max_msg_size": 262144,
+      "name": "JOBS_REQ",
+      "num_replicas": 1,
+      "retention": "workqueue",
+      "storage": "file",
+      "subjects": [
+        "job.*.req"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 259200000000000,
+      "max_bytes": 268435456,
+      "max_msg_size": 262144,
+      "name": "JOBS_RESULT",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "job.*.result"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 86400000000000,
+      "max_bytes": 67108864,
+      "max_msg_size": 262144,
+      "name": "SCHED",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "sched.>"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 7776000000000000,
+      "max_bytes": 2147483648,
+      "max_msg_size": 262144,
+      "name": "AUDIT",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "audit.>"
+      ]
+    },
+    {
+      "discard": "old",
+      "duplicate_window": 120000000000,
+      "max_age": 2592000000000000,
+      "max_bytes": 268435456,
+      "max_msg_size": 262144,
+      "name": "DLQ",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "dlq.>"
+      ]
+    },
+    {
+      "allow_direct": true,
+      "allow_rollup_hdrs": true,
+      "deny_delete": true,
+      "discard": "new",
+      "max_age": 0,
+      "max_bytes": 67108864,
+      "max_msg_size": 65536,
+      "max_msgs_per_subject": 5,
+      "name": "KV_agent-state",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "$KV.agent-state.>"
+      ]
+    },
+    {
+      "allow_direct": true,
+      "allow_rollup_hdrs": true,
+      "deny_delete": true,
+      "discard": "new",
+      "max_age": 0,
+      "max_bytes": 67108864,
+      "max_msg_size": 65536,
+      "max_msgs_per_subject": 1,
+      "name": "KV_routing",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "$KV.routing.>"
+      ]
+    },
+    {
+      "allow_direct": true,
+      "allow_rollup_hdrs": true,
+      "deny_delete": true,
+      "discard": "new",
+      "max_age": 600000000000,
+      "max_bytes": 67108864,
+      "max_msg_size": 65536,
+      "max_msgs_per_subject": 1,
+      "name": "KV_idtoken-jti",
+      "num_replicas": 1,
+      "retention": "limits",
+      "storage": "file",
+      "subjects": [
+        "$KV.idtoken-jti.>"
+      ]
+    }
+  ],
+  "version": 1
+}
