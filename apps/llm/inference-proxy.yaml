@@ -141,8 +141,13 @@ spec:
       port: 8080
       targetPort: http
 ---
-# Only the family-agent gateway pod may connect. vmagent is not a client:
-# this process does not export Prometheus metrics.
+# Only the family-agent gateway pod and agent pods may connect.
+# Agent pods are admitted at the network layer so the agents
+# namespace egress allowlist (apps/agents/agents.yaml) is real;
+# authorisation still happens per call at the proxy (API key the
+# agent pods do not hold -- the gateway/tool layer presents it).
+# vmagent is not a client: this process does not export Prometheus
+# metrics.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -161,6 +166,13 @@ spec:
           podSelector:
             matchLabels:
               app: family-agent
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
       ports:
         - protocol: TCP
           port: 8080
@@ -198,3 +210,4 @@ spec:
       ports:
         - protocol: TCP
           port: 8000
+
