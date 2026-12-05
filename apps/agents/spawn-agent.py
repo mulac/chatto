@@ -13,11 +13,12 @@ them, Flux applies the namespace/registry, and the spawned manifests
 are applied with the PR) or applies them directly with kubectl
 (--apply, for pre-merge verification only).
 
-Prerequisite, out-of-band (not in Git): the Secret `agent-task-signing`
-in namespace `agents` (key `signing-key`). The rendered Deployment
-reads TASK_SIGNING_KEY from it, and the worker refuses all tasks
-without it. The same key must be held by the gateway/supervisor side
-that stamps task envelopes.
+Prerequisites (design doc v2 section 4.2): keys.json must hold the
+gateway's PUBLIC key, or the worker refuses every task. Optional,
+out-of-band (not in Git): the Secret `agent-key-<name>` in namespace
+`agents` (key `private.pem`), the agent's own Ed25519 key for signing
+its results; its public key goes into keys.json as `agent:<name>`.
+The owner must be a Pocket ID username (checked below).
 
 Rules enforced here, before anything is created:
   - the agent must be registered in agents-registry.json;
@@ -166,6 +167,11 @@ def validate(registry, name):
         )
     if not entry.get("owner"):
         raise SystemExit(f"agent {name!r} has no owner in the registry")
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,62}$", entry["owner"]):
+        raise SystemExit(
+            f"agent {name!r} owner {entry['owner']!r} is not a Pocket ID "
+            "username (lower-case, no '@'): signed user tokens carry the "
+            "username, so this agent could never be served")
     if entry.get("supervisor", supervisor.get("name")) != supervisor.get("name"):
         raise SystemExit(f"agent {name!r} names a supervisor that is not the registry supervisor")
     return entry, supervisor
@@ -251,7 +257,8 @@ def main(argv=None):
     else:
         with open(kust_path, encoding="utf-8") as fh:
             kust = fh.read()
-        if rel not in kust:
+        # Match a resources entry, not a mention in a comment.
+        if f"\n  - {rel}\n" not in kust:
             kust = kust.replace(
                 "resources:\n  - agents.yaml\n",
                 f"resources:\n  - agents.yaml\n  - {rel}\n",

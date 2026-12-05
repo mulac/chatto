@@ -6,7 +6,7 @@
 # (agent-pod-template.yaml) and the namespace policy (agents.yaml);
 # this file is derived from that template and adds ONLY what the
 # step-6 worker needs: the task-agent.py command, the agent-code
-# ConfigMap mount, the identity env (AGENT_*, TASK_SIGNING_KEY), and
+# ConfigMap mount, the identity env (AGENT_*, IDENTITY_KEYS), and
 # the heartbeat probes. Same image digest, same securityContext,
 # same 2Gi workspace PVC shape. If the step-3 template changes,
 # this file must be re-derived from it, not edited independently.
@@ -34,11 +34,14 @@
 # to k8s-mcp; spawning a k8s.read agent also writes its broker grant
 # record (see spawn-agent.py).
 #
-# TASK_SIGNING_KEY comes from the out-of-band Secret `agent-task-signing`
-# (namespace agents, key `signing-key`), created by the operator -- it
-# is never in Git. Without it the worker refuses all tasks (fail closed).
-# The same key is held by the gateway/supervisor side, which stamps
-# every task envelope; see task-agent.py.
+# Identity (design doc v2 section 4.2): the worker verifies gateway-
+# issued Ed25519 user tokens and envelope signatures with PUBLIC keys
+# only, from keys.json in the agent-code ConfigMap (Git). It never holds
+# the gateway key. Without a gateway key in keys.json it refuses all
+# tasks (fail closed). Its own signing key, for signing results, is the
+# OPTIONAL out-of-band Secret `agent-key-<name>` (key `private.pem`),
+# created by the operator and never in Git; without it results go out
+# unsigned and the pod still starts.
 #
 # Rendered by spawn-agent.py from an entry in agents-registry.json.
 ---
@@ -126,16 +129,15 @@ spec:
             - name: AGENT_NAME
               value: demo-task
             - name: AGENT_OWNER
-              value: wallbridge.calum@gmail.com
+              value: calum
             - name: AGENT_SUPERVISOR
               value: chatto
             - name: AGENT_TOOLS
               value: '["echo", "memory.read", "memory.write", "memory.list", "memory.forget"]' # JSON list, single-quoted: the JSON itself holds double quotes
-            - name: TASK_SIGNING_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: agent-task-signing
-                  key: signing-key
+            - name: IDENTITY_KEYS
+              value: /config/keys.json
+            - name: AGENT_KEY_PATH
+              value: /keys/private.pem
             - name: NATS_URL
               value: "nats://nats.dev.svc.cluster.local:4222"
             - name: MEMORY_DIR
@@ -158,6 +160,9 @@ spec:
           volumeMounts:
             - name: code
               mountPath: /config
+              readOnly: true
+            - name: agent-key
+              mountPath: /keys
               readOnly: true
             - name: workspace
               mountPath: /workspace
@@ -196,6 +201,11 @@ spec:
         - name: code
           configMap:
             name: agent-code
+        - name: agent-key
+          secret:
+            secretName: agent-key-demo-task
+            optional: true # absent = results unsigned; tasks still verified
+            defaultMode: 0440
         - name: workspace
           persistentVolumeClaim:
             claimName: agent-demo-task-workspace

@@ -8,27 +8,33 @@ implementation (CONNECT / SUB / PUB / PING / PONG / MSG) plus the
 JetStream API calls the worker needs (consumer create via request /
 reply). It does not need a NATS library.
 
-Identity (the PR #67 review blocker -- fixed here, not documented away):
-  Every task envelope carries `auth`, stamped by the issuer -- the
-  gateway (step 1) once it lands, and until then the supervisor side
-  that holds the signing key. `auth` is an HMAC-SHA256 over the
-  canonical envelope fields (task_id, agent, type, requested_by,
-  delegated_by, payload), keyed by TASK_SIGNING_KEY, an out-of-band
-  Secret (`agent-task-signing` in namespace `agents`; never in Git,
-  same pattern as the chatto-web API key Secret). The worker:
-    - rejects any task with no `auth`, a bad signature, an issuer
-      that is not its supervisor, or an `auth.requested_by` that
-      disagrees with the envelope's `requested_by`;
-    - treats ONLY the verified `requested_by` as the acting user for
-      memory -- the envelope's names are never trusted on their own;
-    - refuses all tasks (fail closed) when it has no signing key.
-  NATS itself has no auth in this cluster, so envelope identity is
-  only as strong as who holds the key: only the gateway/supervisor
-  side and the workers hold it. A pod that can reach NATS but does
-  not hold the key cannot forge a task, and cannot make a worker
-  read or change another user's memory. When step 1's gateway lands
-  it becomes the signer; the worker side of this contract does not
-  change, only who holds the key.
+Identity (design doc v2 section 4.2; replaces the step-6 shared HMAC key):
+  Every task envelope carries `user_token`, a short-lived (<= 300 s)
+  Ed25519 token issued ONLY by the gateway (idtoken.py), and
+  `agent_sig`, the Ed25519 signature of the principal that sent the
+  envelope over its canonical JSON (which includes the token, payload,
+  type and trust label). The worker holds PUBLIC keys only
+  (keys.json, from Git via the agent-code ConfigMap), so it cannot mint
+  a token, and neither can any other pod that reaches NATS. The worker:
+    - rejects any task with no token, a token that fails signature,
+      issuer, lifetime, audience, channel or username checks, or an
+      unknown/revoked kid;
+    - accepts the token's audience only as (a) itself, when the
+      envelope is signed by the gateway, or (b) its supervisor, when
+      the envelope is signed by the supervisor agent (delegation);
+    - rejects an envelope whose `requested_by` disagrees with the
+      token's `sub`, and treats ONLY the verified `sub` as the acting
+      user for memory;
+    - refuses all tasks (fail closed) when keys.json holds no gateway
+      key.
+  Replay: a captured envelope cannot be altered (agent_sig covers it)
+  and expires with its token. Within that window a byte-identical
+  redelivery is the same task_id, which the handlers already treat as
+  idempotent (JetStream redelivery needs this anyway). A redelivery
+  after the token expired is answered "denied"; the supervisor re-asks
+  with a fresh token.
+  Results are signed with this agent's own key (`agent:<name>`) when
+  the optional Secret agent-key-<name> is mounted; unsigned otherwise.
 
 Delivery (the second PR #67 review point -- fixed here):
   The worker does NOT use a Core NATS subscription. It creates (or
@@ -89,11 +95,9 @@ type and status only -- never payload, memory values, or usernames.
 Env: AGENT_NAME, AGENT_OWNER (Pocket ID username), AGENT_TOOLS (JSON
 list), AGENT_SUPERVISOR (default "chatto"), NATS_URL (default
 nats://nats.dev.svc.cluster.local:4222), MEMORY_DIR (/workspace/memory),
-TASK_SIGNING_KEY (from the agent-task-signing Secret; worker refuses
-all tasks without it).
+IDENTITY_KEYS (default /config/keys.json; public keys), AGENT_KEY_PATH
+(default /keys/private.pem; optional, from Secret agent-key-<name>).
 """
-import hashlib
-import hmac
 import json
 import os
 import socket
@@ -101,6 +105,7 @@ import sys
 import time
 import uuid
 
+import idtoken
 import memory
 
 AGENT_NAME = os.environ.get("AGENT_NAME", "demo-task")
@@ -109,7 +114,8 @@ AGENT_SUPERVISOR = os.environ.get("AGENT_SUPERVISOR", "chatto")
 NATS_URL = os.environ.get("NATS_URL", "nats://nats.dev.svc.cluster.local:4222")
 MEMORY_DIR = os.environ.get("MEMORY_DIR", "/workspace/memory")
 HEARTBEAT_PATH = os.path.join(MEMORY_DIR, ".heartbeat")
-TASK_SIGNING_KEY = os.environ.get("TASK_SIGNING_KEY", "")
+IDENTITY_KEYS = os.environ.get("IDENTITY_KEYS", "/config/keys.json")
+AGENT_KEY_PATH = os.environ.get("AGENT_KEY_PATH", "/keys/private.pem")
 
 STREAM_NAME = "agent-events"
 CONSUMER_PREFIX = "agent-tasks-"
@@ -130,55 +136,71 @@ def audit(event, **fields):
 
 # ---------------------------------------------------------------- identity
 
-SIGNED_FIELDS = ("task_id", "agent", "type", "requested_by",
-                 "delegated_by", "payload")
+GATEWAY = "gateway"
 
 
-def _canonical(task):
-    """Canonical bytes of the signed envelope fields (sorted, compact)."""
-    signed = {k: task.get(k) for k in SIGNED_FIELDS if k in task}
-    return json.dumps(signed, sort_keys=True, separators=(",", ":")).encode()
+def load_identity():
+    """(registry, own (seed, kid) or None). Registry is public keys only;
+    an unreadable keys.json yields {} and every task is denied."""
+    registry = idtoken.load_registry(IDENTITY_KEYS)
+    own = None
+    try:
+        with open(AGENT_KEY_PATH, "rb") as fh:
+            seed = idtoken.ed25519.seed_from_pem(fh.read())
+        pub = idtoken.ed25519.public_key(seed)
+        for kid, known in registry.get(f"agent:{AGENT_NAME}", {}).items():
+            if known == pub:
+                own = (seed, kid)
+    except (OSError, ValueError):
+        own = None
+    return registry, own
 
 
-def sign_task(task, key):
-    """Stamp a task envelope. The signer is the gateway/supervisor side
-    (the only side holding the key). Returns the `auth` dict to attach
-    to the envelope; the envelope body itself is unchanged."""
-    if not key:
-        raise ValueError("no signing key: cannot stamp a task")
-    sig = hmac.new(key.encode(), _canonical(task),
-                   hashlib.sha256).hexdigest()
-    return {"issuer": task.get("delegated_by"),
-            "requested_by": task.get("requested_by"), "sig": sig}
+REGISTRY, OWN_KEY = load_identity()
 
 
-def verify_task(task, key):
+def verify_task(task, registry, now=None):
     """Verify a task envelope's gateway-issued identity.
 
     Returns (requested_by, None) on success, where requested_by is the
-    VERIFIED Pocket ID username to act as. Returns (None, reason) on
-    any failure; the caller must deny the task and touch no memory.
+    VERIFIED Pocket ID username (token `sub`) to act as. Returns
+    (None, reason) on any failure; the caller must deny the task and
+    touch no memory.
     """
-    if not key:
-        return None, "worker has no signing key configured"
-    auth = task.get("auth")
-    if not isinstance(auth, dict):
-        return None, "task carries no gateway-issued identity (auth)"
-    if auth.get("issuer") != AGENT_SUPERVISOR:
-        return None, "auth issuer is not this agent's supervisor"
-    sig = auth.get("sig")
-    if not isinstance(sig, str) or not sig:
-        return None, "auth carries no signature"
-    expected = hmac.new(key.encode(), _canonical(task),
-                        hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return None, "auth signature does not verify"
-    if auth.get("requested_by") != task.get("requested_by"):
-        return None, "auth identity disagrees with envelope identity"
-    requested_by = auth.get("requested_by")
-    if not requested_by:
-        return None, "auth carries no requested_by identity"
-    return requested_by, None
+    if not registry.get(GATEWAY):
+        return None, "worker has no gateway verification key (keys.json)"
+    if not isinstance(task, dict):
+        return None, "task is not an object"
+    token = task.get("user_token")
+    if not token:
+        return None, "task carries no gateway-issued user_token"
+    try:
+        claims = idtoken.verify_user_token(
+            token, registry, [AGENT_NAME, AGENT_SUPERVISOR], now=now)
+    except idtoken.IdentityError as exc:
+        return None, f"user_token rejected: {exc}"
+    if claims["aud"] == AGENT_NAME:
+        signer = GATEWAY  # the gateway addressed this agent directly
+    else:
+        signer = f"agent:{AGENT_SUPERVISOR}"  # delegated by the supervisor
+    try:
+        idtoken.verify_envelope(task, registry, signer)
+    except idtoken.IdentityError as exc:
+        return None, f"envelope not signed by {signer}: {exc}"
+    expected_delegator = (GATEWAY if signer == GATEWAY else AGENT_SUPERVISOR)
+    if task.get("delegated_by", expected_delegator) != expected_delegator:
+        return None, "delegated_by does not match the verified signer"
+    if task.get("requested_by") not in (None, claims["sub"]):
+        return None, "envelope requested_by disagrees with the token"
+    return claims["sub"], None
+
+
+def sign_result(result):
+    """Sign a result with this agent's own key, when it has one."""
+    if OWN_KEY is None:
+        return result
+    seed, kid = OWN_KEY
+    return idtoken.sign_envelope(seed, kid, result)
 
 
 def reply_subject_for(task, task_id):
@@ -352,7 +374,7 @@ def handle_task(task):
     AND the verified user is this agent's owner. Every denial path
     returns before any memory call."""
     task_id = task.get("task_id") or str(uuid.uuid4())
-    requested_by, auth_error = verify_task(task, TASK_SIGNING_KEY)
+    requested_by, auth_error = verify_task(task, REGISTRY)
     base = {
         "task_id": task_id,
         "agent": AGENT_NAME,
@@ -364,9 +386,6 @@ def handle_task(task):
     if task.get("agent") not in (None, AGENT_NAME):
         return {**base, "status": "denied",
                 "error": "task names a different agent"}
-    if task.get("delegated_by") != AGENT_SUPERVISOR:
-        return {**base, "status": "denied",
-                "error": "delegated_by is not this agent's supervisor"}
     if requested_by != AGENT_OWNER:
         # This agent serves its owner only (registry). A supervisor may
         # delegate for its owner; it may not lend the agent to another user.
@@ -427,12 +446,14 @@ def heartbeat():
 
 def main():
     audit("starting", supervisor=AGENT_SUPERVISOR, tools=AGENT_TOOLS)
-    if not TASK_SIGNING_KEY:
-        audit("fatal", error="no TASK_SIGNING_KEY: refusing to serve tasks")
-        print("task-agent: TASK_SIGNING_KEY is not set (Secret "
-              "agent-task-signing); refusing to serve unauthenticated "
-              "tasks", file=sys.stderr)
+    if not REGISTRY.get(GATEWAY):
+        audit("fatal", error="no gateway key in keys.json: refusing to serve tasks")
+        print("task-agent: keys.json has no 'gateway' public key; refusing "
+              "to serve unauthenticated tasks (see README, Identity keys)",
+              file=sys.stderr)
         return 2
+    audit("identity", gateway_kids=sorted(REGISTRY[GATEWAY]),
+          signs_results=OWN_KEY is not None)
     consumer = CONSUMER_PREFIX + AGENT_NAME
     task_subject = f"agent.tasks.{AGENT_NAME}"
     deliver_subject = f"_INBOX.agent-deliver.{AGENT_NAME}"
@@ -482,7 +503,8 @@ def main():
                 result = handle_task(task)
                 # Acknowledge only AFTER the result is published: a
                 # crash before this point redelivers the task.
-                client.publish(reply_subject_for(task, result["task_id"]), result)
+                client.publish(reply_subject_for(task, result["task_id"]),
+                               sign_result(result))
                 if reply_to:
                     client.publish(reply_to)
                 audit("task_done", task_id=result["task_id"],
