@@ -1,54 +1,27 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
-
 kind: Kustomization
-
 resources:
-
   - flux-operator.yaml
-
   - flux-web.yaml
-
   - kafka-operator.yaml
-
   - redis-operator.yaml
-
   - tailscale-operator.yaml
-
   - telepresence.yaml
-
   - pocket-id.yaml
-
-  - llm.yaml
-
-  - family-agent.yaml
-
-  - openwebui.yaml
-
-  - searxng.yaml
-
-  - k8s-mcp.yaml
-
   - gitops-broker.yaml
-
+  - llm.yaml
+  - family-agent.yaml
+  - openwebui.yaml
+  - searxng.yaml
+  - k8s-mcp.yaml
   - health.yaml
-
   - vaultwarden.yaml
-
   - uptime-kuma.yaml
-
   - backrest.yaml
-
   - autokuma.yaml
-
   - coredns-custom.yaml
-
   - monitoring.yaml
-
   - monitoring-scrapes.yaml
-
   - nvidia-device-plugin.yaml
-
   - dcgm-exporter.yaml
-
   - ../../sources
-
