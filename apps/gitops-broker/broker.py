@@ -33,7 +33,7 @@
 #      may propose changes in. A user with no grant, or a grant without
 #      gitops-write, gets 403. No grant, no write — ever.
 #   3. Validates the request hard: repo must be in the caller's grant
-#      (and in the broker-wide allowlist mulac/chatto, mulac/homelab);
+#      (and in the broker-wide allowlist, mulac/chatto);
 #      base must be "main"; the new branch must be agent/<user>/<slug>
 #      under the grant's username and must not already exist; EVERY
 #      file must fall under one of the granted path prefixes for that
@@ -45,10 +45,9 @@
 #      main is impossible by construction, not just by policy.
 #   4. Verifies, on every write, that main is actually protected on
 #      GitHub: branch protection must require at least one approving
-#      review before merge. If protection is off (or the token cannot
-#      read it), the write is refused with 503 main_not_protected —
-#      the broker will not open a PR that could be merged without
-#      human review. This needs Administration: Read-only on the
+#      review before merge, apply to administrators, and have no review
+#      bypass allowances. Missing or insufficient protection returns
+#      503 main_not_protected. This needs Administration: Read-only on the
 #      broker's token (see README.md).
 #   5. Uses the GitHub credential server-side (a fine-grained token in
 #      the out-of-band gitops-broker-github Secret, read from a file).
@@ -116,7 +115,7 @@ JWKS_CACHE_S = 300
 # this further per user, never widen it: the agent asked for a repo
 # outside this list gets 400, and a repo inside it but outside their
 # grant gets 403 repo_not_granted.
-ALLOWED_REPOS = {"mulac/chatto", "mulac/homelab"}
+ALLOWED_REPOS = {"mulac/chatto"}
 ALLOWED_BASE = "main"
 BRANCH_RE = re.compile(r"^agent/[a-z0-9][a-z0-9-]{0,31}/[a-z0-9][a-z0-9._-]{0,62}$")
 MAX_FILES = 20
@@ -522,15 +521,7 @@ def gh_request(token, method, path, payload=None):
 
 
 def check_main_protection(token, repo):
-    """Verify main requires human review before merge.
-
-    GETs the branch protection for main and requires at least one
-    approving review. A 404 means no protection at all. Anything else
-    non-200 is a GitHub error. Raises RequestError(503,
-    main_not_protected) when the guarantee does not hold, so the
-    broker never opens a PR that could merge without a human looking
-    at it. Needs Administration: Read-only on the broker token.
-    """
+    """Require approving reviews without bypass in classic branch protection."""
     owner, name = repo.split("/", 1)
     try:
         prot = gh_request(token, "GET", "/repos/%s/%s/branches/%s/protection" % (owner, name, ALLOWED_BASE))
@@ -543,10 +534,22 @@ def check_main_protection(token, repo):
         raise
     reviews = prot.get("required_pull_request_reviews") if isinstance(prot, dict) else None
     count = reviews.get("required_approving_review_count") if isinstance(reviews, dict) else None
-    if not isinstance(count, int) or count < 1:
+    if type(count) is not int or count < 1:
         raise RequestError(
             503, "main_not_protected",
             "main branch protection on %s does not require an approving review" % repo,
+        )
+    admins = prot.get("enforce_admins")
+    if not isinstance(admins, dict) or admins.get("enabled") is not True:
+        raise RequestError(
+            503, "main_not_protected",
+            "main branch protection on %s must apply to administrators" % repo,
+        )
+    allowances = reviews.get("bypass_pull_request_allowances", {})
+    if not isinstance(allowances, dict) or any(allowances.values()):
+        raise RequestError(
+            503, "main_not_protected",
+            "main branch protection on %s must have no pull request review bypass allowances" % repo,
         )
 
 

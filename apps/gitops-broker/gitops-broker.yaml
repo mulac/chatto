@@ -1,7 +1,7 @@
 # GitOps write broker v1 (design doc sections 4, 7, 10 step 4).
 #
 # A small broker service that lets a trusted agent write code and open PRs
-# against mulac/chatto and mulac/homelab, with Flux applying after merge
+# against mulac/chatto, with Flux applying after merge
 # as the safe way to change cluster state. The agent never holds a GitHub
 # token: this broker holds it server-side (out-of-band Secret), scoped per
 # user via the grant table, logs every write, and refuses direct push to

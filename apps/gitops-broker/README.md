@@ -2,7 +2,7 @@
 
 Step 4 of the agent platform (design doc sections 4, 7, 10 step 4): a
 small broker service that lets a trusted agent write code and open PRs
-against `mulac/chatto` and `mulac/homelab`, with Flux applying after
+against `mulac/chatto`, with Flux applying after
 merge as the safe way to change cluster state.
 
 ## How it works
@@ -28,11 +28,10 @@ merge as the safe way to change cluster state.
   Only users whose tools include `gitops-write` may write. Anyone else
   gets 403. Current scope (edit the grants file to change it, no code
   change needed):
-  - Calum: both repos, all paths.
-  - Evan: `mulac/chatto` under `docs/` only; no access to
-    `mulac/homelab` (he has no owned area in the Ansible repo).
+  - Calum: `mulac/chatto`, all paths subject to the broker denylist.
+  - Evan: `mulac/chatto` under `docs/`.
 - Every request is validated: repo must be in the caller's grant (and
-  in the broker-wide allowlist `mulac/chatto` / `mulac/homelab`);
+  in the broker-wide allowlist, `mulac/chatto`);
   base must be `main`; the new branch must be
   `agent/<your-username>/<slug>` and must not already exist; **every
   file** must fall under a granted path prefix for that repo, so one
@@ -79,25 +78,21 @@ write is 401 `token_rejected` — fail closed, by design.
 3. Access-token lifetime is 60 minutes by default and configurable per
    client in Pocket ID; shorter is better for this broker's client.
 
-## Branch protection — needs Calum (one-time, both repos)
+## Branch protection
 
-Broker PRs must require human review before merging into `main`. In
-each of `mulac/chatto` and `mulac/homelab`: Settings → Branches →
-Add branch protection rule for `main`:
+In `mulac/chatto`, go to Settings → Branches and add a classic branch
+protection rule for `main`. The broker reads this rule before opening a PR.
 
 - **Require a pull request before merging**: on.
 - **Required approvals**: 1.
-- **Require review from Code Owners**: off (no CODEOWNERS file).
+- **Allow specified actors to bypass required pull requests**: leave empty.
+- **Do not allow bypassing the above settings**: on.
 - **Allow force pushes / Allow deletions**: off (defaults).
 
-The broker checks this itself on every write (live, via the GitHub
-API) and refuses with 503 `main_not_protected` if the rule is missing
-or requires zero approvals. Note the token owner cannot approve their
-own PR: broker PRs are opened with Calum's token, so they need an
-approval from another collaborator with write access (Evan,
-`ej20002015`, has write on `mulac/chatto`); for `mulac/homelab` make
-sure at least one other reviewer exists before relying on broker PRs
-there.
+The broker returns 503 `main_not_protected` if the rule lacks required
+approvals, exempts administrators, or permits review bypass. Broker PRs
+opened with Calum's token need approval from another collaborator with
+write access, such as Evan (`ej20002015`).
 
 ## The GitHub credential — needs Calum (one-time, ~5 minutes)
 
@@ -116,15 +111,14 @@ private key, so the token is the v1 path.
    list). Expiration: 90 days (set a reminder to rotate; the broker
    fails closed with 503s when it expires, it never writes without it).
 3. Resource owner: `mulac`. Repository access: **Only select
-   repositories** → `mulac/chatto` and `mulac/homelab`.
+   repositories** → `mulac/chatto`.
 4. Permissions (Repository permissions):
    - **Contents: Read and write** (create branches, blobs, trees,
      commits — the broker never pushes to `main`, but Contents:write is
      what the git-data API needs for branch creation).
    - **Pull requests: Read and write** (open the PR).
    - **Administration: Read-only** (the broker checks on every write
-     that `main` requires an approving review; without this the check
-     404s and every write is refused with 503 `main_not_protected`).
+     that `main` requires an approving review and has no review bypass).
    - **Metadata: Read-only** (set automatically).
    - Nothing else. No Actions, no Secrets, no Deployments, no account
      permissions.
@@ -182,7 +176,7 @@ a live Pocket ID token issued for another service), 403 (no
 granted path prefixes), 409 (branch exists), 429 (rate limit),
 502 (GitHub error), 503 (`credential_not_configured` until the token
 above exists, or `main_not_protected` if `main` does not require an
-approving review).
+approving review without bypass).
 
 ## Verification
 
