@@ -67,7 +67,7 @@ The second command prints a `U...` public nkey. Put it in `nkeys.json` under `us
 
 - `task-agent.py` workers (namespace `agents`) pull from `AGENT_INBOX` as `agent-<id>`; `demo-task` is the first.
 - The `agent-gateway` sidecar in the family-agent pod connects as `gateway` (M4 part 3).
-- `agent-events` on `dev/nats` has no agent-platform clients after this move.
+- `agent-events` on `dev/nats` had no agent-platform clients after this move; the stream, its `agent-tasks-demo-task` consumer and the `nats-init-streams` CronJob were removed on 6 Dec 2026 (Calum approved). `dev/nats` itself stays for Evan's ARQ.
 
 ## Dead letters and backup (M4 leftovers)
 
