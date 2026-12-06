@@ -1,1 +1,1 @@
-{"id":"agent-admission","name":"Agent admission (M6b)","activation":{"onStartup":true},"configSchema":{"type":"object","additionalProperties":false}}
+{"id":"agent-admission","name":"Agent admission (M6b/M6c)","activation":{"onStartup":true},"configSchema":{"type":"object","additionalProperties":false},"contracts":{"tools":["household_memory_read","household_memory_write","household_memory_forget","household_run_job"]}}

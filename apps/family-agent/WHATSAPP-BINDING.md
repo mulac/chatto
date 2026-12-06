@@ -71,3 +71,19 @@ kubectl -n family-agent create secret generic whatsapp-bindings --from-file=bind
 - The plugin fails closed: on error, timeout or the sidecar being down it sends a DM refusal or ignores a group message. Because a plugin that fails to *load* fails open, the WhatsApp `dmPolicy`/`groupPolicy` allowlist stays as the base layer, derived from the same bindings.
 - The plugin is **not enabled** in `openclaw.json` until the bindings Secret exists.
 
+## Household tools (M6c)
+
+The same plugin registers four tools for the OpenClaw model: `household_memory_read`, `household_memory_write`, `household_memory_forget` and `household_run_job`. Each call posts `{sender, group, type, payload, trust}` to the sidecar's `/task`:
+- `sender` is OpenClaw's host-provided `requesterSenderId` and `group` is `nativeChannelId`. Neither comes from tool arguments.
+- The sidecar uses the latest live admission (10 min) for that sender in that chat and signs the task as that person (uid/tier/grp). A DM admission never opens a group.
+- Trust is `trusted` for a person's turn and `untrusted` for a host-internal wake.
+- Tier rules and the job-runner checks apply downstream. A family member's `household_run_job` is refused with "not allowed for tier 'family'".
+
+To make the tools visible, `openclaw.json` needs all of the following:
+- `plugins.allow` includes `agent-admission`;
+- `tools.alsoAllow` lists the four names;
+- `group:plugins` is removed from `tools.deny`;
+- `tools.toolSearch.exclude` contains `{"source": "openclaw", "name": "household_*"}`, or the tools are only reachable through tool search.
+
+The manifest declares `contracts.tools`. All of this was tested on a throwaway OpenClaw instance, where the model saw the four tools and its call reached `/task` with the host sender.
+

@@ -166,6 +166,7 @@ class Gateway:
                   if key else None)
         self.router = wa_router.Router(BINDINGS_PATH, tiers_cfg, pocket)
         self.admissions = {}  # message_id -> (decision, expires); never text
+        self.recent = {}      # (e164, group jid or "") -> (decision, expires): M6c tools
 
     def _ensure_bus(self):
         if self.bus_key is None:
@@ -225,6 +226,9 @@ class Gateway:
         for k in [k for k, (_, exp) in self.admissions.items() if exp < now]:
             del self.admissions[k]
         self.admissions[msg_id] = (d, now + ADMISSION_TTL_S)
+        for k in [k for k, (_, exp) in self.recent.items() if exp < now]:
+            del self.recent[k]
+        self.recent[(wa_router.wb.normalise(sender), group or "")] = (d, now + ADMISSION_TTL_S)
         text = body.get("text")
         if isinstance(text, str) and self.signer is not None:
             self._publish_inbound(d, msg_id, text[:MAX_TEXT])
@@ -264,7 +268,15 @@ class Gateway:
         The token never leaves this sidecar; OpenClaw only names the message
         it is answering."""
         msg_id = str(body.get("message_id") or "")[:128]
-        entry = self.admissions.get(msg_id)
+        if msg_id:
+            entry = self.admissions.get(msg_id)
+        else:
+            # M6c: OpenClaw tool calls know the trusted sender and chat
+            # (requesterSenderId / nativeChannelId), not the message id. Use
+            # the latest admission for that sender in that chat.
+            group = body.get("group") or ""
+            group = group if isinstance(group, str) and group.endswith("@g.us") else ""
+            entry = self.recent.get((wa_router.wb.normalise(body.get("sender")), group))
         if entry is None or entry[1] < time.time():
             return 403, {"status": "denied", "error": "no live admission for this message"}
         d = entry[0]
