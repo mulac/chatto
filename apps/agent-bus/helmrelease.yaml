@@ -37,6 +37,10 @@
               "size": "5Gi",
               "storageClassName": "local-path"
             }
+          },
+          "merge": {
+            "cipher": "chachapoly",
+            "key": "<< $JS_KEY >>"
           }
         },
         "merge": {
@@ -185,6 +189,16 @@
         }
       },
       "container": {
+        "env": {
+          "JS_KEY": {
+            "valueFrom": {
+              "secretKeyRef": {
+                "key": "key",
+                "name": "agent-bus-js-key"
+              }
+            }
+          }
+        },
         "merge": {
           "resources": {
             "limits": {
