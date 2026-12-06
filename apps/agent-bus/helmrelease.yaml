@@ -80,7 +80,6 @@
                     "publish": {
                       "allow": [
                         "agent.demo-task.out",
-                        "job.demo-task.>",
                         "audit.agent.demo-task",
                         "$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.agent-demo-task",
                         "$JS.API.CONSUMER.INFO.AGENT_INBOX.agent-demo-task",
@@ -154,6 +153,25 @@
                       "allow": [
                         "agent.*.out",
                         "_INBOX.gateway.>"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "nkey": "UCLREZX2VYBRDZFQVTSEWTCFPNZNGJ53W73RMD3CV2A7TZPQYC3IJMQR",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "job.*.result",
+                        "audit.job-runner",
+                        "$JS.API.CONSUMER.MSG.NEXT.JOBS_REQ.job-runner",
+                        "$JS.API.CONSUMER.INFO.JOBS_REQ.job-runner",
+                        "$JS.ACK.JOBS_REQ.job-runner.>"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "_INBOX.job-runner.>"
                       ]
                     }
                   }

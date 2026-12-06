@@ -81,6 +81,11 @@ Task types in this step (each maps to one granted tool):
   memory.read    read a scoped note (owner = requested_by; cross-user denied)
   memory.list    list scoped note keys for requested_by
   memory.forget  delete a scoped note + tombstone (owner = requested_by)
+  exec.sandboxed run code in the sandbox (M5): publishes a signed request on
+                 job.<name>.req and waits for the job-runner's signed result on
+                 job.<name>.result (payload {image, command, timeout}); needs
+                 the `exec.sandboxed` grant and this agent's signing key. The
+                 output comes back labelled untrusted.
 
 The worker never sees credentials: memory values are task notes, and
 payloads on the bus reference data, they never embed secrets (design
@@ -102,6 +107,7 @@ import uuid
 
 import busclient
 import idtoken
+import jobproto
 import memory
 
 AGENT_NAME = os.environ.get("AGENT_NAME", "demo-task")
@@ -215,7 +221,47 @@ TYPE_TO_TOOL = {
     "memory.read": "memory.read",
     "memory.list": "memory.list",
     "memory.forget": "memory.forget",
+    "exec.sandboxed": "exec.sandboxed",
 }
+
+# Set by main() for the current connection: exec.sandboxed publishes on
+# and pulls results through it. CURRENT_ACK keeps the in-flight task alive
+# (in-progress acks) while a sandbox job runs.
+BUS = None
+CURRENT_ACK = None
+RESULT_INBOX = None
+JOB_WAIT_GRACE_S = 120
+
+
+def run_sandboxed(task, requested_by):
+    """Ask the job-runner to run code and return the verified result.
+    Returns the fields to merge into the result envelope."""
+    if OWN_KEY is None or BUS is None:
+        return {"status": "error", "error": "agent has no signing key or bus connection"}
+    payload = task.get("payload") or {}
+    image, command, timeout = payload.get("image"), payload.get("command"), payload.get("timeout", 60)
+    if not isinstance(image, str) or not isinstance(command, str) or not isinstance(timeout, int):
+        return {"status": "error", "error": "bad task payload: image, command, timeout"}
+    job_id = jobproto.job_id_for(task.get("task_id"))
+    seed, kid = OWN_KEY
+    try:
+        jobproto.request_job(BUS, seed, kid, AGENT_NAME, task.get("user_token"),
+                             requested_by, job_id, image, command, timeout,
+                             trust=task.get("trust", "trusted"))
+        result, skipped = jobproto.wait_result(
+            BUS, REGISTRY, AGENT_NAME, job_id, RESULT_INBOX,
+            time.time() + min(timeout, jobproto.MAX_TIMEOUT_S) + JOB_WAIT_GRACE_S,
+            progress=lambda: CURRENT_ACK and BUS.publish(CURRENT_ACK, b"+WPI"))
+    except OSError as exc:
+        return {"status": "error", "error": f"job request failed: {exc}"}
+    if skipped:
+        audit("job_result_skipped", count=skipped)
+    if result is None:
+        return {"status": "error", "error": "no signed job result before the deadline"}
+    if result.get("status") == "denied":
+        return {"status": "denied", "error": result.get("error", "denied by job-runner")}
+    # The output is untrusted content: keep the label with it.
+    return {"status": "ok", "trust": "untrusted", "result": result}
 
 
 def handle_task(task):
@@ -250,6 +296,8 @@ def handle_task(task):
     if tool not in AGENT_TOOLS:
         return {**base, "status": "denied",
                 "error": f"tool {tool!r} is not granted to agent {AGENT_NAME}"}
+    if task_type == "exec.sandboxed":
+        return {**base, **run_sandboxed(task, requested_by)}
     payload = task.get("payload") or {}
     try:
         if task_type == "echo":
@@ -326,6 +374,9 @@ def main():
         try:
             bus.connect()
             bus.subscribe(inbox)
+            global BUS, RESULT_INBOX, CURRENT_ACK
+            BUS, RESULT_INBOX = bus, f"{prefix}.job"
+            bus.subscribe(RESULT_INBOX)
             # Lifecycle goes to this agent's own audit subject (the only
             # non-result subject it may publish on). Ids only.
             bus.publish(f"audit.agent.{AGENT_NAME}",
@@ -359,6 +410,7 @@ def main():
                     continue
                 if not isinstance(task, dict):
                     task = {"_not_an_object": True}
+                CURRENT_ACK = ack
                 result = handle_task(task)
                 # Acknowledge only AFTER the result is published: a
                 # crash before this point redelivers the task.

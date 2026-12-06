@@ -1,0 +1,20 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: job-runner
+  namespace: flux-system
+spec:
+  path: ./apps/job-runner
+  prune: true
+  interval: 10m
+  wait: true
+  timeout: 5m
+  dependsOn:
+    # agent-bus: the runner pulls requests from it (user job-runner and
+    # the JOBS_REQ consumer). agent-sandbox: the namespace, ServiceAccount
+    # agent-job and the image allowlist the Role refers to.
+    - name: agent-bus
+    - name: agent-sandbox
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - job-runner.yaml
+configMapGenerator:
+  - name: job-runner-code
+    namespace: job-runner
+    files:
+      - job-runner.py
+      - jobproto.py
+      - idtoken.py
+      - ed25519.py
+      - busclient.py
+      - nkeys.py
+  # Public keys and grants (copies of apps/agents; test-job-runner.py
+  # checks they stay identical). Changing them rolls the runner.
+  - name: job-runner-config
+    namespace: job-runner
+    files:
+      - keys.json
+      - registry.json=agents-registry.json

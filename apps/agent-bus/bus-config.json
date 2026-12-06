@@ -51,6 +51,18 @@
     {
       "config": {
         "ack_policy": "explicit",
+        "ack_wait": 120000000000,
+        "deliver_policy": "all",
+        "durable_name": "job-runner",
+        "filter_subject": "job.*.req",
+        "max_ack_pending": 100,
+        "max_deliver": 3
+      },
+      "stream": "JOBS_REQ"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
         "ack_wait": 5000000000,
         "backoff": [
           5000000000,
