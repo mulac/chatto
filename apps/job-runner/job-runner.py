@@ -158,6 +158,9 @@ def job_manifest(name, agent, job_id, req_id, image, command, timeout, ns=SANDBO
                 "metadata": {"labels": {"app": "agent-job"}},
                 "spec": {
                     "restartPolicy": "Never", "automountServiceAccountToken": False,
+                    # gVisor (M7): the job's syscalls hit the runsc sandbox
+                    # kernel, not the host kernel.
+                    "runtimeClassName": "gvisor",
                     "enableServiceLinks": False, "serviceAccountName": "agent-job",
                     "affinity": {"nodeAffinity": {
                         "requiredDuringSchedulingIgnoredDuringExecution": {

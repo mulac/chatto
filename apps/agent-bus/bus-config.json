@@ -39,6 +39,24 @@
     {
       "config": {
         "ack_policy": "explicit",
+        "ack_wait": 5000000000,
+        "backoff": [
+          5000000000,
+          30000000000,
+          120000000000,
+          600000000000
+        ],
+        "deliver_policy": "all",
+        "durable_name": "agent-sbx-e2e",
+        "filter_subject": "agent.sbx-e2e.inbox",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "AGENT_INBOX"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
         "ack_wait": 30000000000,
         "deliver_policy": "all",
         "durable_name": "dlq-forwarder",
@@ -59,6 +77,18 @@
         "max_deliver": 3
       },
       "stream": "JOBS_REQ"
+    },
+    {
+      "config": {
+        "ack_policy": "explicit",
+        "ack_wait": 60000000000,
+        "deliver_policy": "all",
+        "durable_name": "jobres-sbx-e2e",
+        "filter_subject": "job.sbx-e2e.result",
+        "max_ack_pending": 100,
+        "max_deliver": 5
+      },
+      "stream": "JOBS_RESULT"
     },
     {
       "config": {

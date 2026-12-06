@@ -27,6 +27,15 @@
         "memory.list",
         "memory.forget"
       ]
+    },
+    "sbx-e2e": {
+      "comment": "THROWAWAY live end-to-end test of the M5 job path (Calum t418u, 6 Dec 2026). Not spawned (no pod from spawn-agent.py): a hand-run test client uses its keys. Test-only exception to the supervisor-subset rule: chatto does not hold exec.sandboxed. Removed again by the follow-up PR together with its key Secrets.",
+      "owner": "calum",
+      "status": "throwaway-test",
+      "supervisor": "chatto",
+      "tools": [
+        "exec.sandboxed"
+      ]
     }
   },
   "tool_vocabulary": [

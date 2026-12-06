@@ -94,6 +94,29 @@
                   }
                 },
                 {
+                  "nkey": "UCZRDDUFGHUAWWAZTGPLEQC3BOKU6NNLGOBUNV4SKZ7DGLTWOEWODHID",
+                  "permissions": {
+                    "publish": {
+                      "allow": [
+                        "agent.sbx-e2e.out",
+                        "audit.agent.sbx-e2e",
+                        "$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.agent-sbx-e2e",
+                        "$JS.API.CONSUMER.INFO.AGENT_INBOX.agent-sbx-e2e",
+                        "$JS.ACK.AGENT_INBOX.agent-sbx-e2e.>",
+                        "job.sbx-e2e.req",
+                        "$JS.API.CONSUMER.MSG.NEXT.JOBS_RESULT.jobres-sbx-e2e",
+                        "$JS.API.CONSUMER.INFO.JOBS_RESULT.jobres-sbx-e2e",
+                        "$JS.ACK.JOBS_RESULT.jobres-sbx-e2e.>"
+                      ]
+                    },
+                    "subscribe": {
+                      "allow": [
+                        "_INBOX.agent-sbx-e2e.>"
+                      ]
+                    }
+                  }
+                },
+                {
                   "nkey": "UCH7UU6JL2GEUSKHL2KKZH4WZ2ZZVUIEIR2MXXOFFRN5XWVKNG27SPV5",
                   "permissions": {
                     "publish": {
