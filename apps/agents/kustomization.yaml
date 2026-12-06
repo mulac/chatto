@@ -25,6 +25,7 @@ configMapGenerator:
       - ed25519.py
       - idtoken.py
       - jobproto.py
+      - trust.py
       # agent-bus client (copies of apps/agent-bus/busclient.py and
       # nkeys.py; test-agent-bus.py checks they stay identical).
       - busclient.py

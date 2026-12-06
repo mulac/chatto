@@ -83,7 +83,8 @@
                         "audit.agent.demo-task",
                         "$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.agent-demo-task",
                         "$JS.API.CONSUMER.INFO.AGENT_INBOX.agent-demo-task",
-                        "$JS.ACK.AGENT_INBOX.agent-demo-task.>"
+                        "$JS.ACK.AGENT_INBOX.agent-demo-task.>",
+                        "$KV.idtoken-jti.*"
                       ]
                     },
                     "subscribe": {
@@ -103,6 +104,7 @@
                         "$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.agent-sbx-e2e",
                         "$JS.API.CONSUMER.INFO.AGENT_INBOX.agent-sbx-e2e",
                         "$JS.ACK.AGENT_INBOX.agent-sbx-e2e.>",
+                        "$KV.idtoken-jti.*",
                         "job.sbx-e2e.req",
                         "$JS.API.CONSUMER.MSG.NEXT.JOBS_RESULT.jobres-sbx-e2e",
                         "$JS.API.CONSUMER.INFO.JOBS_RESULT.jobres-sbx-e2e",
@@ -187,6 +189,7 @@
                       "allow": [
                         "job.*.result",
                         "audit.job-runner",
+                        "$KV.idtoken-jti.*",
                         "$JS.API.CONSUMER.MSG.NEXT.JOBS_REQ.job-runner",
                         "$JS.API.CONSUMER.INFO.JOBS_REQ.job-runner",
                         "$JS.ACK.JOBS_REQ.job-runner.>"

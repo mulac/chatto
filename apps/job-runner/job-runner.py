@@ -19,8 +19,12 @@ result is published and nothing is created:
   3. the user token verifies (gateway signature, lifetime, audience =
      the agent or its supervisor) and its `sub` equals `requested_by`
      and the agent's owner;
-  4. an `untrusted` envelope carries a token with a fresh `confirm`
-     claim (design section 10): code execution is a write-class action;
+  4. an `untrusted` envelope (or one with no label) carries a token with
+     a fresh `confirm` claim bound to exactly this agent, image, command
+     and timeout, and its jti has not been used before (trust.py; KV
+     idtoken-jti). Code execution is a write-class action. The jti is
+     consumed only after every other check passes; a request redelivered
+     after a runner crash is then refused (the user confirms again);
   5. image is on the LIVE allowlist (ConfigMap agent-job-images), the
      command is non-empty text <= 4096 bytes, timeout is 1..600 s, and
      job_id is `[a-z0-9-]{1,31}`.
@@ -48,6 +52,7 @@ import urllib.request
 import busclient
 import idtoken
 import jobproto
+import trust
 
 NATS_URL = os.environ.get("NATS_URL", "nats://agent-bus-nats.agent-bus.svc.cluster.local:4222")
 KEY_PATH = os.environ.get("KEY_PATH", "/bus-key/private.pem")
@@ -194,7 +199,7 @@ class Denied(Exception):
     pass
 
 
-def decide(subject, env, registry, grants, allowlist, now=None):
+def decide(subject, env, registry, grants, allowlist, now=None, jti_store=None):
     """Return (agent, claims, payload) or raise Denied(reason).
     `registry` is keys.json (public keys), `grants` agents-registry.json."""
     parts = subject.split(".")
@@ -226,8 +231,6 @@ def decide(subject, env, registry, grants, allowlist, now=None):
         raise Denied("requested_by disagrees with the token")
     if claims["sub"] != entry.get("owner"):
         raise Denied("user is not the agent's owner")
-    if env.get("trust") != "trusted" and not claims.get("confirm"):
-        raise Denied("untrusted request needs a fresh confirmation")
     payload = env.get("payload")
     if not isinstance(payload, dict):
         raise Denied("no payload")
@@ -245,6 +248,11 @@ def decide(subject, env, registry, grants, allowlist, now=None):
         raise Denied("timeout out of range")
     if not isinstance(env.get("id"), str) or not env["id"]:
         raise Denied("missing request id")
+    try:
+        trust.authorize("exec.sandboxed", trust.label(env), claims, agent,
+                        jobproto.job_args(payload), jti_store, now=now)
+    except trust.TrustError as exc:
+        raise Denied(str(exc))
     return agent, claims, payload
 
 
@@ -343,7 +351,8 @@ def handle(bus, kube, subject, raw, registry, grants, sign, ack):
         pl = env.get("payload") if isinstance(env.get("payload"), dict) else {}
         job_id = str(pl.get("job_id") or "")[:31]
     try:
-        agent, claims, payload = decide(subject, env, registry, grants, kube.allowlist())
+        agent, claims, payload = decide(subject, env, registry, grants, kube.allowlist(),
+                                        jti_store=trust.KvJtiStore(bus))
         requested_by = claims["sub"]
         outcome = run_job(kube, agent, env["id"], payload,
                           progress=lambda: bus.publish(ack, b"+WPI") if ack else None)

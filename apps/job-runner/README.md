@@ -25,7 +25,7 @@ Code is in `apps/agents/jobproto.py` (copied here; a test keeps both identical).
 1. The envelope signature verifies against `agent:<agent>` in `keys.json`, and `<agent>` is the one in the subject. The bus only lets an agent publish `job.<its own id>.req`, and only agents with the `exec.sandboxed` grant get that permission at all.
 2. The agent is a registered task agent with `exec.sandboxed` in `agents-registry.json`.
 3. The user token is gateway-signed, unexpired, for this agent (or its supervisor); its `sub` equals `requested_by` and the agent's owner.
-4. An `untrusted` request needs a token with a fresh `confirm` claim (design section 10).
+4. An `untrusted` (or unlabelled) request needs a token whose `confirm` claim is bound to exactly this agent, image, command and timeout, issued at most 120 s ago, with a `jti` not used before (KV `idtoken-jti`, create-only; `trust.py`). The jti is consumed after every other check passes; a request redelivered after a runner crash is then refused and the user confirms again.
 5. Image is on the live `agent-job-images` allowlist; command is text up to 4096 bytes; timeout 1 to 600 s; job id `[a-z0-9-]{1,31}`.
 
 Only the runner may publish `job.*.result` (server-enforced), so an agent cannot forge a result for itself or another agent, and the agent also verifies the runner's signature, the addressee and the job id before it trusts a result.

@@ -43,6 +43,8 @@ SENTINEL = "UBH7AYPV7FDF5JFGR332SW2WX75ND45OXWTWMTUDDXERLTV6PWBOD3JS"
 # (tool.<name>.req). Everything else (echo, memory.*) runs in the agent.
 # exec.sandboxed is NOT here: sandbox code runs through job.<agent>.req and
 # the job-runner service (M5), not a tool.<name>.req call.
+JTI_SUBJECT = "$KV.idtoken-jti.*"
+
 TOOL_SERVICES = {"k8s.read": "k8s-read", "git.write": "git-write"}
 
 
@@ -51,7 +53,10 @@ def agent_permissions(agent_id, tools):
     pub = [f"agent.{agent_id}.out", f"audit.agent.{agent_id}",
            f"$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.{durable}",
            f"$JS.API.CONSUMER.INFO.AGENT_INBOX.{durable}",
-           f"$JS.ACK.AGENT_INBOX.{durable}.>"]
+           f"$JS.ACK.AGENT_INBOX.{durable}.>",
+           # M5 trust: record a used confirmation jti (create-only; the
+           # bucket denies deletes and the agent has no other KV access).
+           JTI_SUBJECT]
     pub += [f"tool.{TOOL_SERVICES[t]}.req" for t in sorted(tools)
             if t in TOOL_SERVICES]
     if "exec.sandboxed" in tools:
@@ -109,7 +114,7 @@ def static_roles():
         # another stream.
         "job-runner": {
             "publish": {"allow": [
-                "job.*.result", "audit.job-runner",
+                "job.*.result", "audit.job-runner", JTI_SUBJECT,
                 "$JS.API.CONSUMER.MSG.NEXT.JOBS_REQ.job-runner",
                 "$JS.API.CONSUMER.INFO.JOBS_REQ.job-runner",
                 "$JS.ACK.JOBS_REQ.job-runner.>"]},

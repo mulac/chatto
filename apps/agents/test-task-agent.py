@@ -28,6 +28,7 @@ os.environ.update({
 })
 import ed25519  # noqa: E402
 import idtoken  # noqa: E402
+import trust  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "task_agent", os.path.join(HERE, "task-agent.py"))
@@ -146,6 +147,62 @@ class Identity(unittest.TestCase):
         self.assertEqual(w["status"], "ok", w)
         r = self.run_task(task(type="memory.read", payload={"key": "k"}))
         self.assertEqual(r["result"]["value"], "v")
+
+
+class TrustAndConfirmation(unittest.TestCase):
+    """M5: untrusted envelopes get read-only effective grants; a write
+    needs a fresh confirmation bound to exactly that action, used once."""
+    def setUp(self):
+        ta.REGISTRY = REGISTRY
+        ta.JTI_STORE = trust.MemoryJtiStore()
+
+    def confirm_task(self, payload, ttype="memory.write", now=None, claim_args=None,
+                     trust_label="untrusted"):
+        args = claim_args or ta.action_args(ttype, payload)
+        tok = idtoken.issue_user_token(GW, "gw-1", "calum", "web", "chatto", ttl=120, now=now,
+                                       confirm=trust.confirmation_claim("demo-task", ttype, args))
+        return task(type=ttype, payload=payload, trust=trust_label, user_token=tok)
+
+    def test_untrusted_read_ok_write_denied(self):
+        self.assertEqual(ta.handle_task(task(type="memory.write", payload={"key": "t1", "value": "a"}))
+                         ["status"], "ok")
+        r = ta.handle_task(task(type="memory.read", payload={"key": "t1"}, trust="untrusted"))
+        self.assertEqual((r["status"], r["trust"]), ("ok", "untrusted"))
+        for ttype, pl in (("memory.write", {"key": "t1", "value": "evil"}),
+                          ("memory.forget", {"key": "t1"})):
+            r = ta.handle_task(task(type=ttype, payload=pl, trust="untrusted"))
+            self.assertEqual(r["status"], "denied", r)
+            self.assertIn("needs a user confirmation", r["error"])
+        self.assertEqual(ta.handle_task(task(type="memory.read", payload={"key": "t1"}))
+                         ["result"]["value"], "a")
+
+    def test_missing_label_is_untrusted(self):
+        t = task(type="memory.write", payload={"key": "t2", "value": "x"})
+        del t["agent_sig"]
+        t.pop("trust")
+        t = idtoken.sign_envelope(SUP, "chatto-1", t)
+        r = ta.handle_task(t)
+        self.assertEqual((r["status"], r["trust"]), ("denied", "untrusted"))
+
+    def test_confirmed_write_once_then_replay_denied(self):
+        t = self.confirm_task({"key": "t3", "value": "confirmed"})
+        self.assertEqual(ta.handle_task(t)["status"], "ok")
+        r = ta.handle_task(t)
+        self.assertEqual(r["status"], "denied")
+        self.assertIn("already used", r["error"])
+
+    def test_confirmation_for_another_action_or_stale_denied(self):
+        t = self.confirm_task({"key": "t4", "value": "evil"},
+                              claim_args={"scope": "private", "key": "t4", "value": "nice"})
+        self.assertIn("different action", ta.handle_task(t)["error"])
+        old = int(time.time()) - trust.CONFIRM_MAX_AGE_S - 10
+        t = self.confirm_task({"key": "t4", "value": "nice"}, now=old)
+        self.assertIn("stale", ta.handle_task(t)["error"])
+
+    def test_no_replay_store_fails_closed(self):
+        ta.JTI_STORE = None
+        t = self.confirm_task({"key": "t5", "value": "v"})
+        self.assertIn("no replay store", ta.handle_task(t)["error"])
 
 
 class ResultSigning(unittest.TestCase):

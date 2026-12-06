@@ -83,7 +83,8 @@ class Render(unittest.TestCase):
     def test_agent_subjects_are_its_own(self):
         perms = ra.agent_permissions("demo-task", ["echo", "k8s.read"])
         for p in perms["publish"]["allow"]:
-            self.assertTrue("demo-task" in p or p.startswith("tool."), p)
+            # the one shared subject: create-only jti records (trust.py)
+            self.assertTrue("demo-task" in p or p.startswith("tool.") or p == ra.JTI_SUBJECT, p)
         self.assertIn("tool.k8s-read.req", perms["publish"]["allow"])
         self.assertEqual(perms["subscribe"]["allow"], ["_INBOX.agent-demo-task.>"])
 
