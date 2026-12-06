@@ -69,7 +69,8 @@ kubectl -n family-agent create secret generic whatsapp-bindings --from-file=bind
 - Admitted text is published to INBOUND `in.whatsapp.<username>`. The stream is encrypted at rest, kept for 7 days, and the text is never logged.
 - Agent tasks go to `agent.household.inbox` with a gateway-signed token carrying `uid`, `tier` and `grp`. The household agent enforces that sender's tier on every message.
 - The plugin fails closed: on error, timeout or the sidecar being down it sends a DM refusal or ignores a group message. Because a plugin that fails to *load* fails open, the WhatsApp `dmPolicy`/`groupPolicy` allowlist stays as the base layer, derived from the same bindings.
-- The plugin is **not enabled** in `openclaw.json` until the bindings Secret exists.
+- The plugin loads automatically when the bindings Secret exists (M6d: `sync-config.mjs` + `admission-config.mjs`). Without the Secret the rendered config is byte-for-byte the previous behaviour, apart from the inert household tool allow entries.
+- The optional field `require_mention` on a group (default `true`) decides whether the agent answers every message in that group or only when it is @mentioned.
 
 ## Household tools (M6c)
 

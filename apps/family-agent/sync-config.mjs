@@ -5,7 +5,10 @@
 // tested before that switch.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
+import { readBindings, renderAdmission } from "/config/admission-config.mjs";
+
 const root = "/home/node/.openclaw";
+const BINDINGS_PATH = "/secrets/whatsapp-bindings/bindings.json";
 mkdirSync(root, { recursive: true });
 mkdirSync(`${root}/workspace`, { recursive: true });
 mkdirSync(`${root}/.cache`, { recursive: true });
@@ -15,13 +18,25 @@ const allowFrom = process.env.WHATSAPP_ALLOW_FROM;
 if (!allowFrom) {
   throw new Error("WHATSAPP_ALLOW_FROM is not set; create Secret family-agent/whatsapp-allowlist first");
 }
-const config = readFileSync("/config/openclaw.json", "utf8").replace(
-  "${WHATSAPP_ALLOW_FROM}",
-  () => allowFrom,
-);
-if (config.includes("${WHATSAPP_ALLOW_FROM}")) {
-  throw new Error("WHATSAPP_ALLOW_FROM was not expanded in openclaw.json");
+// M6b/M6c: optional Secret whatsapp-bindings (Calum creates it). Present ->
+// admission plugin loaded + allowlists derived from it. Absent or invalid ->
+// the exact previous behaviour. Numbers are never logged.
+const plan = renderAdmission(allowFrom, readBindings(BINDINGS_PATH));
+let config = readFileSync("/config/openclaw.json", "utf8");
+for (const [token, value] of Object.entries(plan.values)) {
+  config = config.replace(`"\${${token}}"`, () => JSON.stringify(value));
 }
+if (/\$\{(PLUGINS_JSON|WA_[A-Z_]+_JSON)\}/.test(config)) {
+  throw new Error("openclaw.json placeholders were not all expanded");
+}
+if (plan.admission) {
+  mkdirSync(`${root}/plugins/agent-admission`, { recursive: true });
+  for (const f of ["index.mjs", "package.json", "openclaw.plugin.json"]) {
+    copyFileSync(`/config/admission-${f}`, `${root}/plugins/agent-admission/${f}`);
+  }
+}
+console.log(JSON.stringify({ event: "sync-config", admission: plan.admission,
+  bound_numbers: plan.counts.numbers, enabled_groups: plan.counts.groups }));
 writeFileSync(`${root}/openclaw.json`, config);
 chmodSync(`${root}/openclaw.json`, 0o600);
 copyFileSync("/config/AGENTS.md", `${root}/workspace/AGENTS.md`);
@@ -46,6 +61,7 @@ writeFileSync(
     `whatsapp: ${whatsappState}`,
     `phone: ${paired ? "paired" : "none"}`,
     `plugin: installed, whatsapp: ${whatsappState}`,
+    `admission: ${plan.admission ? "agent-admission plugin loaded (bindings present)" : "off (no whatsapp-bindings Secret)"}`,
     "managed-config: replaced from the Git ConfigMap on every start",
     "",
   ].join("\n"),

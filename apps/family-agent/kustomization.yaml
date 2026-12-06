@@ -11,6 +11,12 @@ configMapGenerator:
       - AGENTS.md
       - sync-config.mjs
       - install-whatsapp-plugin.sh
+      - admission-config.mjs
+      # agent-admission plugin (M6b/M6c); sync-config copies it to the PVC
+      # only when Secret whatsapp-bindings exists.
+      - admission-index.mjs=plugins/agent-admission/index.mjs
+      - admission-package.json=plugins/agent-admission/package.json
+      - admission-openclaw.plugin.json=plugins/agent-admission/openclaw.plugin.json
   - name: chatto-web
     namespace: family-agent
     files:

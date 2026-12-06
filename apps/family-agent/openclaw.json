@@ -46,20 +46,21 @@
   "browser": {
     "enabled": false
   },
-  "plugins": {
-    "allow": ["whatsapp"],
-    "entries": {
-      "browser": {
-        "enabled": false
-      }
-    }
-  },
+  // Rendered by sync-config.mjs. Without Secret whatsapp-bindings this is
+  // exactly the previous block ({allow: ["whatsapp"], browser disabled});
+  // with it, the agent-admission plugin (M6b/M6c) is copied to the PVC and
+  // loaded: fail-closed before_dispatch admission + household tools.
+  "plugins": "${PLUGINS_JSON}",
   "channels": {
     "whatsapp": {
       "dmPolicy": "allowlist",
-      "allowFrom": ["${WHATSAPP_ALLOW_FROM}"],
+      // Base layer under the plugin (a plugin that fails to load fails
+      // open): rendered by sync-config.mjs from whatsapp-allowlist plus the
+      // bound numbers/groups in whatsapp-bindings. Without bindings: as before.
+      "allowFrom": "${WA_ALLOW_FROM_JSON}",
       "groupPolicy": "allowlist",
-      "groupAllowFrom": []
+      "groupAllowFrom": "${WA_GROUP_ALLOW_FROM_JSON}",
+      "groups": "${WA_GROUPS_JSON}"
     }
   },
   "session": {
@@ -121,6 +122,13 @@
   },
   "tools": {
     "profile": "minimal",
+    // M6c household tools (act as the admitted sender via the sidecar). Only
+    // listed names are added; other plugin tools stay outside "minimal".
+    "alsoAllow": ["household_memory_read", "household_memory_write",
+                  "household_memory_forget", "household_run_job"],
+    "toolSearch": {
+      "exclude": [{ "source": "openclaw", "name": "household_*" }]
+    },
     "deny": [
       "group:runtime",
       "group:fs",
@@ -134,7 +142,6 @@
       "group:agents",
       "group:media",
       "group:openclaw",
-      "group:plugins",
       "exec",
       "process",
       "browser",
