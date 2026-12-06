@@ -175,6 +175,10 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            # M6d: optional; present -> admission plugin + derived allowlists
+            - name: whatsapp-bindings
+              mountPath: /secrets/whatsapp-bindings
+              readOnly: true
             - name: tmp-volume
               mountPath: /tmp-volume
           securityContext:
