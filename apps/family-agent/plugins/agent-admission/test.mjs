@@ -26,3 +26,24 @@ assert.deepEqual(agentRunGate({ channelId: "whatsapp", senderId: "+447700900001"
 assert.equal(agentRunGate({ channelId: "whatsapp", senderId: "+447700900999" }).outcome, "block");
 assert.equal(agentRunGate({ channelId: "web" }).outcome, "pass");
 console.log("agent-admission: all tests passed");
+
+// ---- M6c tools
+import { makeTools, trustFor } from "./index.mjs";
+assert.equal(makeTools({ messageChannel: "telegram", requesterSenderId: "+447700900001" }), null);
+assert.equal(makeTools({ messageChannel: "whatsapp" }), null);
+let posted;
+const tools = makeTools({ messageChannel: "whatsapp", requesterSenderId: "+447700900002", nativeChannelId: "1203@g.us" },
+  async (url, init) => { posted = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ status: "ok", result: { value: "SYNTH" } }) }; });
+assert.equal(tools.length, 4);
+const read = tools.find((t) => t.name === "household_memory_read");
+const out = await read.execute("c1", { scope: "group", key: "list" });
+assert.deepEqual(posted, { sender: "+447700900002", group: "1203@g.us", type: "memory.read",
+  payload: { scope: "group", key: "list" }, trust: "trusted", wait: 30 });
+assert.equal(out.content[0].text, '{"value":"SYNTH"}');
+const job = makeTools({ messageChannel: "whatsapp", requesterSenderId: "+447700900001" },
+  async (url, init) => { posted = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ status: "denied", error: "tool 'exec.sandboxed' is not allowed for tier 'family'" }) }; })
+  .find((t) => t.name === "household_run_job");
+await assert.rejects(job.execute("c2", { command: "id" }), /not allowed for tier/);
+assert.equal(posted.type, "exec.sandboxed"); assert.equal(posted.payload.timeout, 60); assert.equal(posted.group, null);
+assert.equal(trustFor({ inputProvenance: { kind: "internal_system" } }), "untrusted");
+console.log("household tools: all tests passed");

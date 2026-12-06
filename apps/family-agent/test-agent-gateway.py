@@ -293,6 +293,27 @@ class Router(Live):
         st, r = self.task("never-admitted", "echo", {"text": "x"})
         self.assertEqual(st, 403)
 
+    def test_tool_call_by_sender_and_chat(self):
+        """M6c: OpenClaw tools name the trusted sender + chat, not a message."""
+        self.admit("+447700900002", self.G)
+        self.admit("+447700900003")  # DM admission only (guest)
+        st, r = self.post({"sender": "447700900002@s.whatsapp.net", "group": self.G,
+                           "type": "memory.write", "payload": {"scope": "group", "key": "t",
+                           "value": "SYNTH-T"}, "trust": "trusted", "wait": 15}, "/task")
+        self.assertEqual(r["status"], "ok", r)
+        # same sender, a group they were not admitted in: refused
+        st, r = self.post({"sender": "+447700900002", "group": "999@g.us",
+                           "type": "echo", "payload": {"text": "x"}, "wait": 5}, "/task")
+        self.assertEqual(st, 403)
+        # a DM admission does not open a group (guesty is never admitted there)
+        st, r = self.post({"sender": "+447700900003", "group": self.G,
+                           "type": "echo", "payload": {"text": "x"}, "wait": 5}, "/task")
+        self.assertEqual(st, 403)
+        st, r = self.post({"sender": "+447700900003", "group": "447700900003@s.whatsapp.net",
+                           "type": "echo", "payload": {"text": "x"}, "trust": "trusted",
+                           "wait": 15}, "/task")
+        self.assertEqual(r["status"], "ok", r)
+
     test_inbound_known_user_published_and_verifiable = None
     test_unknown_user_and_whatsapp_not_published = None
     test_send_task_modes = None
