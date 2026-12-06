@@ -1,0 +1,8 @@
+{
+  "comment": "M6b: Pocket ID group name -> tier for the household agent. Highest tier wins (admin > trusted > family); no matching group = guest. Tier tools are in apps/agents/agents-registry.json (household.tier_tools). Group names are Calum's to create in Pocket ID; these are proposals.",
+  "groups_to_tier": {
+    "lab-admins": "admin",
+    "household-trusted": "trusted",
+    "household": "family"
+  }
+}

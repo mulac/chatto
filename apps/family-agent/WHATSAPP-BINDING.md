@@ -25,8 +25,17 @@ Write the file in an editor on your own machine; don't type numbers into a shell
 
 ```json
 {"version": 1,
- "bindings": {"+447700900123": {"username": "calum"}}}
+ "bindings": {
+   "+447700900123": {"username": "calum", "uid": "<Pocket ID user id>", "tier": "admin"},
+   "+447700900456": {"username": "karen", "tier": "family"}},
+ "groups": {
+   "<group id>@g.us": {"id": "family", "enabled": true}}}
 ```
+
+- `username`: the Pocket ID username (required).
+- `uid`: the Pocket ID user id (optional). It is the stable key for memory (`users/<uid>/`) and for the group lookup. Without it, the username is used.
+- `tier`: an optional fallback (`admin | trusted | family | guest`). It applies only when the Pocket ID lookup is not configured or fails. A tier from Pocket ID groups always wins, and a failed lookup never raises a tier above a cached one.
+- `groups`: the WhatsApp groups the agent serves. `id` names the group's shared memory (`group/wa-g-<id>/`). A group that is missing or has `enabled: false` is ignored completely.
 
 Create the Secret from it, then delete the local file:
 
@@ -42,17 +51,23 @@ kubectl -n family-agent create secret generic whatsapp-bindings --from-file=bind
 
 **Unbinding.** Remove the line and update the Secret. The pod picks the change up on its next read (M5 re-reads the mounted file, with no restart needed).
 
-## Not wired yet
+## How it is wired (M6b)
 
-This PR adds only the resolver library, its tests and this procedure. **No pod mounts the Secret yet** and `family-agent.yaml` is unchanged, so the live Chatto/OpenClaw pod is not restarted. M5 will:
-- mount the Secret (optional) at `/secrets/whatsapp-bindings` in the gateway path;
-- mint tokens from `resolve()`;
-- derive `allowFrom` from it;
-- retire `whatsapp-allowlist`.
+- The Secret is mounted (optional) at `/secrets/whatsapp-bindings` in the agent-gateway sidecar and re-read on every `/admit`. No restart is needed.
+- The OpenClaw plugin `plugins/agent-admission` (before_dispatch) posts `{chan, sender, group, message_id, text}` to the sidecar on loopback. The sidecar decides:
 
-That change needs the gateway signing key from `apps/agents/README.md`, under "Identity keys".
+| Case | Result |
+|---|---|
+| DM from a bound number | admit (uid, tier, no group) |
+| DM from an unknown number | fixed "not registered" reply |
+| Group not listed or not enabled | ignore (nothing sent) |
+| Unknown sender in an enabled group | ignore (nothing sent, no tools) |
+| Bound sender in an enabled group | admit with that sender's uid/tier plus the group's memory id |
 
-## Questions for Calum
+- Tier = highest of Pocket ID groups via `tiers.json` (`lab-admins` -> admin, `household-trusted` -> trusted, `household` -> family; anything else is guest).
+- The lookup uses Secret `pocket-id-api-key` (key `api-key`) when present. Otherwise it falls back to the binding's `tier`.
+- Admitted text is published to INBOUND `in.whatsapp.<username>`. The stream is encrypted at rest, kept for 7 days, and the text is never logged.
+- Agent tasks go to `agent.household.inbox` with a gateway-signed token carrying `uid`, `tier` and `grp`. The household agent enforces that sender's tier on every message.
+- The plugin fails closed: on error, timeout or the sidecar being down it sends a DM refusal or ignores a group message. Because a plugin that fails to *load* fails open, the WhatsApp `dmPolicy`/`groupPolicy` allowlist stays as the base layer, derived from the same bindings.
+- The plugin is **not enabled** in `openclaw.json` until the bindings Secret exists.
 
-- **Who is bound, and to which username?** Family members and their tiers. The username for Calum is assumed to be `calum`, as in `gitops-grants.json`; please confirm.
-- **Unknown sender behaviour.** Should an unknown sender get the fixed "not registered" reply, or silence? Silence is the default proposal: it does not confirm the number reaches anything.

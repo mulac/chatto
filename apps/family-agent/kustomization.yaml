@@ -23,6 +23,9 @@ configMapGenerator:
     namespace: family-agent
     files:
       - agent-gateway.py
+      - router.py
+      - whatsapp_bindings.py
+      - tiers.json
       - busclient.py
       - nkeys.py
       - ed25519.py

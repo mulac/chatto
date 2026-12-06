@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 import urllib.error
 import urllib.request
 
@@ -101,7 +102,7 @@ class Live(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="agent-gateway-test-")
         registry, _ = ra.load()
         public = {u: nkeys.encode_user_public(ed25519.public_key(seed_for(u)))
-                  for u in ("gateway", "admin", "agent-demo-task")}
+                  for u in ("gateway", "admin", "agent-demo-task", "agent-household")}
         merge = json.loads(ra.render(registry, public).split("\n", 6)[6]
                            )["spec"]["values"]["config"]["merge"]
         port = free_port()
@@ -134,7 +135,15 @@ class Live(unittest.TestCase):
             with open(path, "wb") as fh:
                 fh.write(data)
             return path
+        # M6b: synthetic bindings (Ofcom drama-range numbers, fake ids).
+        bindings = write("bindings.json", json.dumps({"version": 1, "bindings": {
+            "+447700900001": {"username": "calum", "uid": "u-calum", "tier": "admin"},
+            "+447700900002": {"username": "karen", "uid": "u-karen", "tier": "family"},
+            "+447700900003": {"username": "guesty", "uid": "u-guest"}},
+            "groups": {"120363000000000001@g.us": {"id": "family", "enabled": True},
+                       "120363000000000009@g.us": {"id": "off", "enabled": False}}}).encode())
         cls.gw_env = dict(os.environ, NATS_URL=cls.url, IDENTITY_KEYS=cls.keys,
+                          BINDINGS_PATH=bindings, POCKET_ID_KEY_PATH=os.path.join(cls.tmp, "none"),
                           BUS_KEY_PATH=write("gw-bus.pem", pem_for(seed_for("gateway"))),
                           SIGNING_KEY_PATH=write("gw-sign.pem", pem_for(gw_seed)),
                           PORT=str(free_port()), PYTHONDONTWRITEBYTECODE="1")
@@ -150,6 +159,18 @@ class Live(unittest.TestCase):
         cls.w_log = open(os.path.join(cls.tmp, "w.log"), "w+")
         cls.worker = subprocess.Popen([sys.executable, "-u", os.path.join(APPS, "agents", "task-agent.py")],
                                       env=wenv, stdout=cls.w_log, stderr=subprocess.STDOUT)
+        reg = json.load(open(os.path.join(APPS, "agents", "agents-registry.json")))
+        hh = reg["task_agents"]["household"]
+        henv = dict(os.environ, AGENT_NAME="household", AGENT_OWNER="calum",
+                    AGENT_SUPERVISOR="chatto", NATS_URL=cls.url,
+                    AGENT_TOOLS=json.dumps(hh["tools"]), AGENT_SERVES="household",
+                    AGENT_TIER_TOOLS=json.dumps(hh["tier_tools"]), IDENTITY_KEYS=cls.keys,
+                    BUS_KEY_PATH=write("h-bus.pem", pem_for(seed_for("agent-household"))),
+                    AGENT_KEY_PATH=os.path.join(cls.tmp, "none.pem"),
+                    MEMORY_DIR=os.path.join(cls.tmp, "hmem"), PYTHONDONTWRITEBYTECODE="1")
+        cls.h_log = open(os.path.join(cls.tmp, "h.log"), "w+")
+        cls.household = subprocess.Popen([sys.executable, "-u", os.path.join(APPS, "agents", "task-agent.py")],
+                                         env=henv, stdout=cls.h_log, stderr=subprocess.STDOUT)
         cls.base = f"http://127.0.0.1:{cls.gw_env['PORT']}"
         for _ in range(100):
             try:
@@ -160,7 +181,7 @@ class Live(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        for p in (cls.gw, cls.worker):
+        for p in (cls.gw, cls.worker, cls.household):
             p.terminate()
             p.wait(10)
         cls.admin.close()
@@ -168,8 +189,8 @@ class Live(unittest.TestCase):
         cls.nats.wait(10)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def post(self, body):
-        req = urllib.request.Request(self.base + "/inbound", json.dumps(body).encode(),
+    def post(self, body, path="/inbound"):
+        req = urllib.request.Request(self.base + path, json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -218,6 +239,63 @@ class Live(unittest.TestCase):
         for mode in ("unsigned", "no-token", "forged", "tampered", "wrong-user"):
             res = self.cli(mode)
             self.assertEqual(res["status"], "denied", res)
+
+
+class Router(Live):
+    """M6b admission + per-sender tasks through the sidecar (synthetic)."""
+    G = "120363000000000001@g.us"
+
+    def admit(self, sender, group=None, msg=None, text="SYNTHETIC message"):
+        return self.post({"chan": "whatsapp", "sender": sender, "group": group,
+                          "message_id": msg or uuid.uuid4().hex, "text": text}, "/admit")[1]
+
+    def task(self, msg, ttype, payload, trust="trusted"):
+        return self.post({"message_id": msg, "type": ttype, "payload": payload,
+                          "trust": trust, "wait": 15}, "/task")
+
+    def test_admission_decisions(self):
+        self.assertEqual(self.admit("+447700900001")["tier"], "admin")
+        dm = self.admit("+447700900999")
+        self.assertEqual((dm["admit"], dm["action"]), (False, "reply"))
+        self.assertIn("isn't registered", dm["reply"])
+        self.assertEqual(self.admit("+447700900999", self.G),
+                         {"admit": False, "action": "ignore"})
+        self.assertEqual(self.admit("+447700900002", "120363000000000009@g.us")["action"], "ignore")
+        self.assertEqual(self.admit("+447700900002", "999@g.us")["action"], "ignore")
+        g = self.admit("whatsapp:+44 7700 900002", self.G)
+        self.assertEqual((g["admit"], g["tier"], g["group"]), (True, "family", True))
+        self.assertEqual(self.admit("+447700900003")["tier"], "guest")
+        # WhatsApp text went to INBOUND for the admitted sender only
+        info = self.admin.js("STREAM.INFO.INBOUND", {"subjects_filter": "in.whatsapp.>"})
+        subjects = info["state"].get("subjects") or {}
+        self.assertTrue(set(subjects) <= {"in.whatsapp.calum", "in.whatsapp.karen", "in.whatsapp.guesty"},
+                        subjects)
+
+    def test_tasks_run_as_the_sender_with_their_tier(self):
+        m_karen, m_calum, m_guest = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+        self.admit("+447700900002", self.G, m_karen)
+        self.admit("+447700900001", self.G, m_calum)
+        self.admit("+447700900003", None, m_guest)
+        st, r = self.task(m_karen, "memory.write", {"key": "pref", "value": "SYNTH-K"})
+        self.assertEqual(r["status"], "ok", r)
+        st, r = self.task(m_calum, "memory.read", {"key": "pref"})
+        self.assertEqual(r["status"], "error", r)  # Calum cannot see Karen's note
+        st, r = self.task(m_karen, "memory.write", {"scope": "group", "key": "list", "value": "SYNTH-G"})
+        self.assertEqual(r["status"], "ok", r)
+        st, r = self.task(m_calum, "memory.read", {"scope": "group", "key": "list"})
+        self.assertEqual(r["result"]["value"], "SYNTH-G")  # same group, other member
+        st, r = self.task(m_guest, "memory.read", {"key": "pref"})
+        self.assertIn("not allowed for tier 'guest'", r["error"])
+        st, r = self.task(m_karen, "exec.sandboxed", {"image": "x", "command": "id", "timeout": 5})
+        self.assertIn("not allowed for tier 'family'", r["error"])
+        st, r = self.task(m_karen, "memory.write", {"key": "pref", "value": "SYNTH-X"}, trust="untrusted")
+        self.assertIn("needs a user confirmation", r["error"])
+        st, r = self.task("never-admitted", "echo", {"text": "x"})
+        self.assertEqual(st, 403)
+
+    test_inbound_known_user_published_and_verifiable = None
+    test_unknown_user_and_whatsapp_not_published = None
+    test_send_task_modes = None
 
 
 if __name__ == "__main__":

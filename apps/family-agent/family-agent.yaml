@@ -446,9 +446,23 @@ spec:
               value: /signing-key/private.pem
             - name: IDENTITY_KEYS
               value: /gateway/keys.json
+            # M6b router inputs (optional, out of band; absent = every
+            # WhatsApp sender unknown / tiers from the binding fallback).
+            - name: BINDINGS_PATH
+              value: /secrets/whatsapp-bindings/bindings.json
+            - name: TIERS_PATH
+              value: /gateway/tiers.json
+            - name: POCKET_ID_KEY_PATH
+              value: /secrets/pocket-id-api-key/api-key
           volumeMounts:
             - name: agent-gateway
               mountPath: /gateway
+              readOnly: true
+            - name: whatsapp-bindings
+              mountPath: /secrets/whatsapp-bindings
+              readOnly: true
+            - name: pocket-id-api-key
+              mountPath: /secrets/pocket-id-api-key
               readOnly: true
             - name: gateway-signing-key
               mountPath: /signing-key
@@ -501,6 +515,16 @@ spec:
             secretName: agent-bus-nkey-gateway
             optional: true
             defaultMode: 0440
+        - name: whatsapp-bindings
+          secret:
+            secretName: whatsapp-bindings
+            optional: true
+            defaultMode: 0440
+        - name: pocket-id-api-key
+          secret:
+            secretName: pocket-id-api-key
+            optional: true
+            defaultMode: 0440
         - name: tmp-volume
           emptyDir:
             sizeLimit: 256Mi
@@ -530,8 +554,8 @@ spec:
 # The Pocket ID rule is for the chatto-web sidecar only: it fetches the
 # OIDC JWKS from the Pocket ID Service in namespace auth (in-cluster,
 # container port 1411) to validate direct Pocket ID tokens locally. The
-# gateway container gains the same route because the policy is pod-wide;
-# it does not use it.
+# gateway container uses the same route (M6b) for the read-only tier
+# lookup (user -> Pocket ID groups) when Secret pocket-id-api-key exists.
 # The gitops-broker rule (step 4) lets this pod call the GitOps write
 # broker at gitops-broker.gitops-broker:8080 so a trusted agent can open
 # PRs. The broker itself verifies the Pocket ID token and the grant
