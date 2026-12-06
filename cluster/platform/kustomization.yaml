@@ -28,6 +28,7 @@ resources:
   - agents.yaml
   - agent-sandbox.yaml
   - cluster-read-broker.yaml
+  - job-runner.yaml
   - registry-proxy.yaml
   - agent-bus.yaml
   - gvisor.yaml

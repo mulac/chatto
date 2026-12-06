@@ -41,19 +41,28 @@ SENTINEL = "UBH7AYPV7FDF5JFGR332SW2WX75ND45OXWTWMTUDDXERLTV6PWBOD3JS"
 
 # Registry tools served by a separate tool service over NATS
 # (tool.<name>.req). Everything else (echo, memory.*) runs in the agent.
-TOOL_SERVICES = {"k8s.read": "k8s-read", "exec.sandboxed": "exec-sandboxed",
-                 "git.write": "git-write"}
+# exec.sandboxed is NOT here: sandbox code runs through job.<agent>.req and
+# the job-runner service (M5), not a tool.<name>.req call.
+TOOL_SERVICES = {"k8s.read": "k8s-read", "git.write": "git-write"}
 
 
 def agent_permissions(agent_id, tools):
     durable = f"agent-{agent_id}"
-    pub = [f"agent.{agent_id}.out", f"job.{agent_id}.>",
-           f"audit.agent.{agent_id}",
+    pub = [f"agent.{agent_id}.out", f"audit.agent.{agent_id}",
            f"$JS.API.CONSUMER.MSG.NEXT.AGENT_INBOX.{durable}",
            f"$JS.API.CONSUMER.INFO.AGENT_INBOX.{durable}",
            f"$JS.ACK.AGENT_INBOX.{durable}.>"]
     pub += [f"tool.{TOOL_SERVICES[t]}.req" for t in sorted(tools)
             if t in TOOL_SERVICES]
+    if "exec.sandboxed" in tools:
+        # M5: ask the job-runner for sandboxed code execution and pull the
+        # signed results from this agent's own consumer. Publish `.req`
+        # only: an agent can never publish a `.result` (even its own).
+        res = f"jobres-{agent_id}"
+        pub += [f"job.{agent_id}.req",
+                f"$JS.API.CONSUMER.MSG.NEXT.JOBS_RESULT.{res}",
+                f"$JS.API.CONSUMER.INFO.JOBS_RESULT.{res}",
+                f"$JS.ACK.JOBS_RESULT.{res}.>"]
     return {"publish": {"allow": pub},
             "subscribe": {"allow": [f"_INBOX.{durable}.>"]}}
 
@@ -93,6 +102,18 @@ def static_roles():
                                   "$JS.API.CONSUMER.NAMES.*",
                                   "$JS.API.CONSUMER.INFO.*.*"]},
             "subscribe": {"allow": ["_INBOX.backup.>"]},
+        },
+        # Sandbox job runner (M5): takes `job.<agent>.req` off its own
+        # consumer, runs the Job in agent-sandbox, publishes the signed
+        # `job.<agent>.result`. It cannot publish to any inbox, in.>, or
+        # another stream.
+        "job-runner": {
+            "publish": {"allow": [
+                "job.*.result", "audit.job-runner",
+                "$JS.API.CONSUMER.MSG.NEXT.JOBS_REQ.job-runner",
+                "$JS.API.CONSUMER.INFO.JOBS_REQ.job-runner",
+                "$JS.ACK.JOBS_REQ.job-runner.>"]},
+            "subscribe": {"allow": ["_INBOX.job-runner.>"]},
         },
         "scheduler": {
             "publish": {"allow": ["sched.>", "audit.scheduler"]},
@@ -167,6 +188,12 @@ def _consumer(stream, durable, filter_subject):
         "max_ack_pending": 100}}
 
 
+def _tools_of(registry, agent):
+    if agent == registry["supervisor"]["name"]:
+        return registry["supervisor"].get("tools", [])
+    return registry.get("task_agents", {}).get(agent, {}).get("tools", [])
+
+
 def bus_config(registry):
     """Design doc v2 section 6.3. bus-init.py creates what is missing and
     never deletes or rewrites what exists (same rule as apps/nats)."""
@@ -195,6 +222,19 @@ def bus_config(registry):
     forwarder["config"].update(max_deliver=-1, ack_wait=30 * 10**9)
     forwarder["config"].pop("backoff")  # never dead-letter the forwarder itself
     consumers += [forwarder]
+    # M5: the job-runner's work queue consumer. ack_wait is long and the
+    # runner sends in-progress acks while a Job runs.
+    runner = _consumer("JOBS_REQ", "job-runner", "job.*.req")
+    runner["config"].update(max_deliver=3, ack_wait=120 * 10**9)
+    runner["config"].pop("backoff")
+    consumers += [runner]
+    # One results consumer per agent allowed to run sandbox code.
+    sandboxed = [a for a in agents if "exec.sandboxed" in _tools_of(registry, a)]
+    for a in sandboxed:
+        res = _consumer("JOBS_RESULT", f"jobres-{a}", f"job.{a}.result")
+        res["config"].update(ack_wait=60 * 10**9)
+        res["config"].pop("backoff")
+        consumers += [res]
     consumers += [_consumer("AGENT_OUT", "gateway", "agent.*.out"),
                   _consumer("AUDIT", "archiver", "audit.>")]
     return {"version": 1, "streams": streams, "consumers": consumers}

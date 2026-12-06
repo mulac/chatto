@@ -25,6 +25,13 @@ the primitives already exist; no new sandbox framework.
   renders the template, waits, prints the job logs (stdout/stderr
   — all the agent ever sees back), and deletes the Job.
 
+## Results over the bus (M5)
+
+Agents do not run `run-agent-job.sh`. They publish a signed `job.<agent>.req`
+and read the signed `job.<agent>.result`; `apps/job-runner` creates the Job
+and returns the output. See `apps/job-runner/README.md`. The script stays as
+the operator path.
+
 ## Running a job
 
 From a machine with kubectl access (e.g. thor), from this directory:

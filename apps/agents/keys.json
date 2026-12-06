@@ -15,6 +15,13 @@
         "alg": "EdDSA",
         "x": "q0RSTpcncs6xpNs6AiDDlsC1sgvFO8tXMXn94v7JDTY"
       }
+    ],
+    "job-runner": [
+      {
+        "kid": "job-runner-1",
+        "alg": "EdDSA",
+        "x": "IpHXdXc0VrXrhECBOibGqcs-IAsx2AGA9vfHofyfGgc"
+      }
     ]
   }
 }
