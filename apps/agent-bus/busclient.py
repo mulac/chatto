@@ -6,6 +6,7 @@ private key is an Ed25519 PKCS#8 PEM file (what `openssl genpkey
 server's nonce is signed with it and only the public nkey is sent.
 """
 import base64
+import collections
 import json
 import os
 import socket
@@ -39,10 +40,15 @@ class Bus:
         self.buf = b""
         self.sid = 0
         self.errors = []
+        # Messages for other subscriptions that arrived while request()
+        # waited for its reply; next_message* returns them first.
+        self.pending = collections.deque()
 
     # ---- connection
     def connect(self):
         self.sock = socket.create_connection(self.addr, timeout=self.timeout)
+        self.buf = b""
+        self.pending.clear()
         try:
             return self._handshake()
         except Exception:
@@ -124,11 +130,9 @@ class Bus:
             elif line.startswith(b"-ERR"):
                 errs.append(line.decode(errors="replace"))
             elif line.startswith(b"MSG ") or line.startswith(b"HMSG "):
-                self._skip_msg(line)
-
-    def _skip_msg(self, line):
-        parts = line.split()
-        self._read_exact(int(parts[-1]))
+                # keep it for next_message(); dropping it here lost
+                # messages that arrived during a flush.
+                self.pending.append(self._parse_msg(line))
 
     def next_message(self, deadline):
         """(subject, headers_bytes, payload) or None at deadline.
@@ -140,6 +144,12 @@ class Bus:
         """(subject, headers_bytes, payload, reply_to or None) or None at
         deadline. reply_to is the JetStream ack subject for a pulled
         message."""
+        if self.pending:
+            return self.pending.popleft()
+        got = self._read_message(deadline)
+        return None if got is None else got[0]
+
+    def _read_message(self, deadline):
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -155,29 +165,45 @@ class Bus:
                 self.sock.sendall(b"PONG\r\n")
             elif line.startswith(b"-ERR"):
                 self.errors.append(line.decode(errors="replace"))
-            elif line.startswith(b"MSG "):
-                # MSG <subject> <sid> [reply-to] <bytes>
-                p = line.split()
-                reply = p[3].decode() if len(p) == 5 else None
-                return p[1].decode(), b"", self._read_exact(int(p[-1])), reply
-            elif line.startswith(b"HMSG "):
-                # HMSG <subject> <sid> [reply-to] <hdr_bytes> <total_bytes>
-                p = line.split()
-                reply = p[3].decode() if len(p) == 6 else None
-                hlen, total = int(p[-2]), int(p[-1])
-                data = self._read_exact(total)
-                return p[1].decode(), data[:hlen], data[hlen:], reply
+            elif line.startswith(b"MSG ") or line.startswith(b"HMSG "):
+                return self._parse_msg(line), int(line.split()[2])
+
+    def _parse_msg(self, line):
+        p = line.split()
+        if line.startswith(b"MSG "):
+            # MSG <subject> <sid> [reply-to] <bytes>
+            reply = p[3].decode() if len(p) == 5 else None
+            return p[1].decode(), b"", self._read_exact(int(p[-1])), reply
+        # HMSG <subject> <sid> [reply-to] <hdr_bytes> <total_bytes>
+        reply = p[3].decode() if len(p) == 6 else None
+        hlen, total = int(p[-2]), int(p[-1])
+        data = self._read_exact(total)
+        return p[1].decode(), data[:hlen], data[hlen:], reply
 
     def request(self, subject, payload=b"", timeout=5):
         inbox = f"{self.inbox_prefix}.{uuid.uuid4().hex}"
         sid = self.subscribe(inbox)
         self.publish(subject, payload, reply=inbox)
-        msg = self.next_message(time.time() + timeout)
+        deadline = time.time() + timeout
+        # Only a message delivered to our inbox subscription is the reply.
+        # Anything else (e.g. a 408 from a pull that expired meanwhile, or a
+        # subscribed stream message) is kept for the caller's next
+        # next_message() instead of being taken as the reply. That once made
+        # a stored job result look unstored ("{}") and the job ran twice.
+        msg = None
+        while True:
+            got = self._read_message(deadline)
+            if got is None:
+                break
+            if got[1] == sid:  # delivered to our inbox subscription
+                msg = got[0]
+                break
+            self.pending.append(got[0])
         self.sock.sendall(f"UNSUB {sid}\r\n".encode())
         if msg is None:
             raise NatsError(f"no reply on {subject}"
                             + (f" ({self.errors[-1]})" if self.errors else ""))
-        _subj, headers, data = msg
+        _subj, headers, data, _reply = msg
         if headers and b" 503" in headers.split(b"\r\n", 1)[0]:
             raise NatsError(f"no responders for {subject}")
         return data
