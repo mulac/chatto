@@ -312,6 +312,25 @@ class JobPath(unittest.TestCase):
                                                        "timeout": timeout})
         return self.token(confirm=claim, now=now)
 
+    def test_11_household_agent_exec_by_tier(self):
+        import copy
+        g = copy.deepcopy(GRANTS)
+        g["task_agents"]["sbx"].update({"serves": "household", "tier_tools": {
+            "admin": ["echo", "exec.sandboxed"], "family": ["echo"]}})
+
+        def req(sub, tier):
+            tok = idtoken.issue_user_token(seed_for("gw-sign"), "gateway-1", sub, "whatsapp", "sbx",
+                                           tier=tier)
+            return jobproto.build_request(seed_for("sbx-sign"), "sbx-1", "sbx", tok, sub,
+                                          "job-hh-1", IMAGE, "echo hi", 30, "trusted")
+        agent, claims, _ = jr.decide("job.sbx.req", req("karen", "admin"), self.registry, g, {IMAGE},
+                                     jti_store=trust.MemoryJtiStore())
+        self.assertEqual((agent, claims["sub"]), ("sbx", "karen"))
+        for tier in ("family", None):
+            with self.assertRaisesRegex(jr.Denied, "tier may not run sandbox code"):
+                jr.decide("job.sbx.req", req("karen", tier), self.registry, g, {IMAGE},
+                          jti_store=trust.MemoryJtiStore())
+
     def test_10_write_confirmation_bound_fresh_single_use(self):
         tok = self.confirm_token("echo confirmed")
         # a bare `confirm: true` is not a confirmation

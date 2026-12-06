@@ -205,6 +205,93 @@ class TrustAndConfirmation(unittest.TestCase):
         self.assertIn("no replay store", ta.handle_task(t)["error"])
 
 
+class Household(unittest.TestCase):
+    """M6: a household agent serves router-vouched users per message by
+    tier; memory is keyed by verified uid / group, never cross-user."""
+    TIERS = {"admin": ["echo", "memory.read", "memory.write", "memory.list", "memory.forget"],
+             "family": ["echo", "memory.read", "memory.write", "memory.list"],
+             "guest": ["echo"]}
+
+    def setUp(self):
+        ta.REGISTRY = REGISTRY
+        self.saved = (ta.AGENT_SERVES, ta.AGENT_TIER_TOOLS, ta.MEMORY_DIR)
+        ta.AGENT_SERVES, ta.AGENT_TIER_TOOLS = "household", self.TIERS
+        ta.MEMORY_DIR = tempfile.mkdtemp(prefix="household-mem-")
+
+    def tearDown(self):
+        ta.AGENT_SERVES, ta.AGENT_TIER_TOOLS, ta.MEMORY_DIR = self.saved
+
+    def t(self, sub, ttype, payload, tier=None, uid=None, grp=None, chan="whatsapp"):
+        tok = idtoken.issue_user_token(GW, "gw-1", sub, chan, "chatto", tier=tier, uid=uid, grp=grp)
+        return ta.handle_task(task(sub=sub, type=ttype, payload=payload, user_token=tok))
+
+    def test_no_tier_not_served(self):
+        r = self.t("karen", "echo", {"text": "x"})
+        self.assertEqual(r["status"], "denied")
+        self.assertIn("no tier", r["error"])
+        r = self.t("karen", "echo", {"text": "x"}, tier="trusted")  # tier not configured
+        self.assertEqual(r["status"], "denied")
+
+    def test_tier_limits_tools_per_message(self):
+        self.assertEqual(self.t("guestuser", "echo", {"text": "hi"}, tier="guest", uid="u-g")["status"], "ok")
+        r = self.t("guestuser", "memory.read", {"key": "k"}, tier="guest", uid="u-g")
+        self.assertIn("not allowed for tier 'guest'", r["error"])
+        r = self.t("karen", "memory.forget", {"key": "k"}, tier="family", uid="u-k")
+        self.assertIn("not allowed for tier 'family'", r["error"])
+
+    def test_per_user_memory_keyed_by_uid_no_cross_user(self):
+        self.assertEqual(self.t("karen", "memory.write", {"key": "pref", "value": "SYNTH-K"},
+                                tier="family", uid="u-karen")["status"], "ok")
+        self.assertEqual(self.t("evan", "memory.write", {"key": "pref", "value": "SYNTH-E"},
+                                tier="family", uid="u-evan")["status"], "ok")
+        self.assertEqual(self.t("karen", "memory.read", {"key": "pref"}, tier="family",
+                                uid="u-karen")["result"]["value"], "SYNTH-K")
+        self.assertEqual(self.t("evan", "memory.read", {"key": "pref"}, tier="family",
+                                uid="u-evan")["result"]["value"], "SYNTH-E")
+        # a renamed user (same uid) keeps their notes; another uid sees nothing
+        self.assertEqual(self.t("karen2", "memory.read", {"key": "pref"}, tier="family",
+                                uid="u-karen")["result"]["value"], "SYNTH-K")
+        self.assertEqual(self.t("karen", "memory.read", {"key": "pref"}, tier="family",
+                                uid="u-other")["status"], "error")
+        # the payload cannot pick another owner
+        r = self.t("evan", "memory.read", {"key": "pref", "owner": "u-karen"}, tier="family", uid="u-evan")
+        self.assertEqual(r["result"]["value"], "SYNTH-E")
+
+    def test_group_memory_bound_to_the_tokens_group(self):
+        w = self.t("karen", "memory.write", {"scope": "group", "key": "shopping", "value": "SYNTH-G1"},
+                   tier="family", uid="u-karen", grp="wa-g-family1")
+        self.assertEqual(w["status"], "ok", w)
+        # another member of the same group reads it
+        self.assertEqual(self.t("evan", "memory.read", {"scope": "group", "key": "shopping"},
+                                tier="family", uid="u-evan", grp="wa-g-family1")["result"]["value"], "SYNTH-G1")
+        # same user, other group or a DM: not visible
+        self.assertEqual(self.t("karen", "memory.read", {"scope": "group", "key": "shopping"},
+                                tier="family", uid="u-karen", grp="wa-g-other")["status"], "error")
+        r = self.t("karen", "memory.read", {"scope": "group", "key": "shopping"}, tier="family", uid="u-karen")
+        self.assertEqual(r["status"], "denied")
+        # group notes never show up as the user's own and vice versa
+        self.assertNotIn("shopping", self.t("karen", "memory.list", {}, tier="family",
+                                            uid="u-karen")["result"]["keys"])
+        self.assertEqual(self.t("karen", "memory.list", {"scope": "group"}, tier="family", uid="u-karen",
+                                grp="wa-g-family1")["result"]["keys"], ["shopping"])
+
+    def test_owner_mode_unchanged(self):
+        ta.AGENT_SERVES = "owner"
+        r = self.t("karen", "echo", {"text": "x"}, tier="admin")
+        self.assertIn("not a user this agent serves", r["error"])
+
+
+class ClaimFormats(unittest.TestCase):
+    def test_bad_claims_refused(self):
+        for kw in ({"tier": "root"}, {"uid": "a/b"}, {"grp": "Bad Group"}):
+            with self.assertRaises(idtoken.IdentityError):
+                idtoken.issue_user_token(GW, "gw-1", "calum", "web", "chatto", **kw)
+        tok = idtoken.issue_user_token(GW, "gw-1", "calum", "whatsapp", "chatto", tier="admin",
+                                       uid="0b6f-uid", grp="wa-g-x")
+        c = idtoken.verify_user_token(tok, REGISTRY, ["chatto"])
+        self.assertEqual((c["tier"], c["uid"], c["grp"]), ("admin", "0b6f-uid", "wa-g-x"))
+
+
 class ResultSigning(unittest.TestCase):
     def test_signed_when_key_present(self):
         old = ta.OWN_KEY

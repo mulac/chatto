@@ -1,0 +1,234 @@
+# Task-agent pod template -- DO NOT apply directly and DO NOT list in a
+# kustomization. Rendered by spawn-agent.py from an entry in
+# agents-registry.json, which fills in the __PLACEHOLDERS__ below.
+#
+# Ownership (PR #67 review): step 3 owns the pod shape
+# (agent-pod-template.yaml) and the namespace policy (agents.yaml);
+# this file is derived from that template and adds ONLY what the
+# step-6 worker needs: the task-agent.py command, the agent-code
+# ConfigMap mount, the identity env (AGENT_*, IDENTITY_KEYS), and
+# the heartbeat probes. Same image digest, same securityContext,
+# same 2Gi workspace PVC shape. If the step-3 template changes,
+# this file must be re-derived from it, not edited independently.
+# (Re-derived in the PR #67 rebase onto the PR #70 head: pip now
+# points at the PyPI-only registry proxy, like the step-3 template.)
+#
+# Spawning an agent (design doc section 8) is these three objects plus
+# the grant record in Git:
+#   - Deployment: one pod, the agent's shell/workspace. Stock
+#     python:3.13-slim (same pinned digest as the step-3 template),
+#     stdlib-only task-agent.py from the agent-code ConfigMap.
+#   - PersistentVolumeClaim: 2Gi local-path workspace (same size as
+#     the step-3 template). The pod is replaceable; the PVC is the
+#     persistent bit. Retiring the agent deletes the PVC by design
+#     (the conversation log is the durable record, design section 5.1).
+#   - ServiceAccount: named, with no RoleBinding -- the agent has no
+#     Kubernetes API access at all. automountServiceAccountToken is false.
+# No per-agent NetworkPolicy: the namespace-wide agents-default-deny
+# (step 3, agents.yaml) already governs these pods, and NetworkPolicy
+# is union semantics, so a second policy could only widen what a task
+# agent may reach, never narrow it. The worker code only talks to NATS
+# and holds no credential for the llm or cluster-read broker endpoints.
+# Cluster reads, when a later step wires them, go through the
+# grant-enforcing broker (apps/cluster-read-broker), never direct
+# to k8s-mcp; spawning a k8s.read agent also writes its broker grant
+# record (see spawn-agent.py).
+#
+# Identity (design doc v2 section 4.2): the worker verifies gateway-
+# issued Ed25519 user tokens and envelope signatures with PUBLIC keys
+# only, from keys.json in the agent-code ConfigMap (Git). It never holds
+# the gateway key. Without a gateway key in keys.json it refuses all
+# tasks (fail closed). Its own signing key, for signing results, is the
+# OPTIONAL out-of-band Secret `agent-key-<name>` (key `private.pem`),
+# created by the operator and never in Git; without it results go out
+# unsigned and the pod still starts.
+#
+# Rendered by spawn-agent.py from an entry in agents-registry.json.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-household-workspace
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: household
+  annotations:
+    lab.mulac/accepted: local-path RWO on whichever node the pod lands on (WaitForFirstConsumer); the PVC is the agent's persistent workspace, not in the backup allowlist -- the conversation log is the durable record; deleted when the agent is retired
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-household
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: household
+  annotations:
+    lab.mulac/accepted: own ServiceAccount with effectively no RBAC -- no Role or RoleBinding references it, and the token is not mounted
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-household
+  namespace: agents
+  labels:
+    app: task-agent
+    agent: household
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one workspace volume: never two writers
+  selector:
+    matchLabels:
+      app: task-agent
+      agent: household
+  template:
+    metadata:
+      labels:
+        app: task-agent
+        agent: household
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      serviceAccountName: agent-household
+      # gVisor (runsc) user-space kernel: installed on flint and slate by
+      # the homelab Ansible role `gvisor` (5 Dec 2026). The RuntimeClass
+      # (apps/gvisor) only schedules onto nodes labelled
+      # lab.mulac/gvisor=true, which is the same flint/slate set.
+      runtimeClassName: gvisor
+      # Agent pods and sandbox jobs run only on flint and slate (amd64),
+      # never on thor (control plane, shared services, GPU). Calum, 5 Dec 2026.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["flint", "slate"]
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/task-agent.py"]
+          env:
+            - name: AGENT_NAME
+              value: household
+            - name: AGENT_OWNER
+              value: calum
+            - name: AGENT_SUPERVISOR
+              value: chatto
+            - name: AGENT_TOOLS
+              value: '["echo", "memory.read", "memory.write", "memory.list", "memory.forget", "exec.sandboxed"]' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: AGENT_SERVES
+              value: household
+            - name: AGENT_TIER_TOOLS
+              value: '{"admin": ["echo", "memory.read", "memory.write", "memory.list", "memory.forget", "exec.sandboxed"], "family": ["echo", "memory.read", "memory.write", "memory.list", "memory.forget"], "guest": ["echo"], "trusted": ["echo", "memory.read", "memory.write", "memory.list", "memory.forget", "exec.sandboxed"]}'
+            - name: IDENTITY_KEYS
+              value: /config/keys.json
+            - name: AGENT_KEY_PATH
+              value: /keys/private.pem
+            - name: NATS_URL
+              value: "nats://agent-bus-nats.agent-bus.svc.cluster.local:4222"
+            - name: BUS_KEY_PATH
+              value: /bus-key/private.pem
+            - name: MEMORY_DIR
+              value: /workspace/memory
+            - name: HOME
+              value: /workspace
+            - name: TMPDIR
+              value: /tmp
+            # pip installs go through the PyPI-only registry proxy
+            # (apps/registry-proxy): plain HTTP inside the cluster, the
+            # proxy does TLS to PyPI itself. No direct public egress.
+            - name: PIP_INDEX_URL
+              value: http://pypi-proxy.registry-proxy.svc.cluster.local:8080/simple/
+            - name: PIP_TRUSTED_HOST
+              value: pypi-proxy.registry-proxy.svc.cluster.local
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          volumeMounts:
+            - name: code
+              mountPath: /config
+              readOnly: true
+            - name: agent-key
+              mountPath: /keys
+              readOnly: true
+            - name: bus-key
+              mountPath: /bus-key
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp-volume
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/workspace/memory/.heartbeat"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: code
+          configMap:
+            name: agent-code
+        - name: agent-key
+          secret:
+            secretName: agent-key-household
+            optional: true # absent = results unsigned; tasks still verified
+            defaultMode: 0440
+        # agent-bus NATS user nkey (M4). Required: without it the agent
+        # cannot authenticate to the bus, so the pod waits for the Secret.
+        - name: bus-key
+          secret:
+            secretName: agent-bus-nkey-agent-household
+            defaultMode: 0440
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-household-workspace
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 64Mi

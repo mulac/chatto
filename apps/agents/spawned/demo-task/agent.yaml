@@ -139,6 +139,10 @@ spec:
               value: chatto
             - name: AGENT_TOOLS
               value: '["echo", "memory.read", "memory.write", "memory.list", "memory.forget"]' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: AGENT_SERVES
+              value: owner
+            - name: AGENT_TIER_TOOLS
+              value: '{}'
             - name: IDENTITY_KEYS
               value: /config/keys.json
             - name: AGENT_KEY_PATH

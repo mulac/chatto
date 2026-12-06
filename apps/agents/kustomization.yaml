@@ -2,6 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - agents.yaml
+  - spawned/household/agent.yaml
   - spawned/demo-task/agent.yaml
   # demo-task: registered for M4 (6 Dec 2026). keys.json holds the
   # gateway key; the pod runs under gVisor on flint/slate and pulls from

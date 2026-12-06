@@ -397,3 +397,22 @@ for it (removed afterwards, grants back to empty):
   stops being redelivered. Handlers are idempotent, so a duplicate
   delivery is harmless, but a poison task needs an operator to look
   at the worker log.
+
+## M6 — household agent, tiers, group memory (6 Dec 2026)
+
+`household` (registry `serves: "household"`) serves every user the router
+vouches for, per message: the router (agent-gateway, M6b) issues the user
+token with `uid` (stable Pocket ID user id), `tier` (from the user's Pocket
+ID groups) and, for a group chat, `grp` (the group's id). The agent then:
+
+- refuses a token with no tier, or a tier not in `tier_tools`;
+- allows only `tools ∩ tier_tools[tier]`, then the trust filter (`trust.py`);
+- keys per-user memory by `uid` (falls back to the username), and group
+  memory (`scope: "group"`) by `grp` only: no group memory from a DM or
+  from another group; nothing in the payload can choose the owner.
+
+`spawn-agent.py` refuses tier tools outside the agent's tools and
+`exec.sandboxed` for any tier other than admin/trusted. The job-runner
+applies the same tier rule to `job.<agent>.req` from a household agent.
+Tests: `test-task-agent.py` (Household, ClaimFormats),
+`apps/job-runner/test-job-runner.py` (test_11).

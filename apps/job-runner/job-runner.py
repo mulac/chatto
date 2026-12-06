@@ -229,7 +229,12 @@ def decide(subject, env, registry, grants, allowlist, now=None, jti_store=None):
         raise Denied(f"user_token rejected: {exc}")
     if env.get("requested_by") != claims["sub"]:
         raise Denied("requested_by disagrees with the token")
-    if claims["sub"] != entry.get("owner"):
+    if entry.get("serves") == "household":
+        # M6: any router-vouched user whose tier allows sandbox code.
+        tier = claims.get("tier")
+        if "exec.sandboxed" not in ((entry.get("tier_tools") or {}).get(tier) or []):
+            raise Denied("user's tier may not run sandbox code")
+    elif claims["sub"] != entry.get("owner"):
         raise Denied("user is not the agent's owner")
     payload = env.get("payload")
     if not isinstance(payload, dict):

@@ -10,6 +10,7 @@ Layout under MEMORY_DIR (default /workspace/memory):
 
   private/<pocket-username>/<agent>/<key>.json   only that user + that agent
   shared/<pocket-username>/<key>.json            household memory, per user
+  group/<grp>/<key>.json                         one group chat's memory (M6)
   _audit/forget.log                              tombstones, ids only
 
 Scoping rules, enforced here (not left to the caller):
@@ -21,6 +22,13 @@ Scoping rules, enforced here (not left to the caller):
     by another user;
   - a cross-user attempt raises PermissionDenied and writes nothing, reads
     nothing, and leaks nothing (not even whether the note exists);
+  - "owner" is the verified token identity: the stable Pocket ID user id
+    (`uid` claim) when the token carries one, else the username;
+  - a group note belongs to ONE group chat (`grp` claim, issued by the
+    router only for a bound member of that group). It is readable and
+    writable only by a task acting on a token whose grp equals that group:
+    never from a DM, never from another group. Per-user notes are never
+    readable through a group, and group notes never through a DM;
   - forget deletes the file and appends a tombstone (timestamp, owner,
     scope, key, agent). The note content is never written to the audit log.
 
@@ -63,7 +71,9 @@ def _note_path(root, scope, owner, agent, key):
         return os.path.join(root, "private", owner, agent, key + ".json")
     if scope == "shared":
         return os.path.join(root, "shared", owner, key + ".json")
-    raise ValueError(f"unknown scope: {scope!r} (want 'private' or 'shared')")
+    if scope == "group":
+        return os.path.join(root, "group", owner, key + ".json")
+    raise ValueError(f"unknown scope: {scope!r} (want 'private', 'shared' or 'group')")
 
 
 def _check_user(acting_user, owner_user):
@@ -71,6 +81,17 @@ def _check_user(acting_user, owner_user):
         raise PermissionDenied(
             "memory access denied: acting user does not own this memory"
         )
+
+
+def principal_for(scope, verified_owner, verified_group):
+    """The memory owner a verified task may act as in `scope`.
+    private/shared -> the verified user; group -> the verified group chat
+    (refused when the token names no group)."""
+    if scope == "group":
+        if not verified_group:
+            raise PermissionDenied("group memory needs a message from that group")
+        return verified_group
+    return verified_owner
 
 
 def write(root, scope, owner, agent, key, value, acting_user):
@@ -119,6 +140,9 @@ def list_keys(root, scope, owner, agent, acting_user):
         base = os.path.join(root, "private", owner, agent)
     elif scope == "shared":
         base = os.path.join(root, "shared", owner)
+    elif scope == "group":
+        _safe_segment(owner, "group")
+        base = os.path.join(root, "group", owner)
     else:
         raise ValueError(f"unknown scope: {scope!r}")
     if not os.path.isdir(base):
