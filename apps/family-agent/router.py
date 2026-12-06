@@ -14,9 +14,11 @@ Inputs (all out of band, never Git, never from a message):
        "groups":   {"<group jid>": {"id": "family", "enabled": true}}}
     `uid` is the stable Pocket ID user id (memory is keyed by it).
     `tier` is a fallback used only while no Pocket ID lookup is configured.
-  - Pocket ID groups -> tier (tiers.json, Git): the first matching group in
-    priority order admin > trusted > family wins; none -> guest.
-    Looked up with the read API key in Secret pocket-id-api-key when it is
+  - Pocket ID groups -> tier (tiers.json, Git), using the existing groups
+    (t411u, design v2.2): homelab-admins -> admin, family -> trusted,
+    chat -> guest. Highest of those wins; none -> guest. Do not create
+    new Pocket ID groups.
+    Looked up with the API key in Secret pocket-id-api-key when it is
     mounted (cached TOKEN_CACHE_S); lookup failure -> cached tier, else the
     binding's fallback tier, else guest (never more than the last known).
 

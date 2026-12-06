@@ -29,9 +29,9 @@ class FakePocket(BaseHTTPRequestHandler):
         if self.path.startswith("/api/users?search=karen"):
             body = {"data": [{"id": "u-karen", "username": "karen"}, {"id": "u-k2", "username": "karen2"}]}
         elif self.path == "/api/users/u-karen/groups":
-            body = [{"name": "household"}, {"name": "household-trusted"}]
+            body = [{"name": "family"}, {"name": "chat"}]
         elif self.path == "/api/users/u-calum/groups":
-            body = [{"name": "lab-admins"}]
+            body = [{"name": "homelab-admins"}]
         else:
             self.send_response(404); self.end_headers(); return
         data = json.dumps(body).encode()
@@ -68,7 +68,9 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(router.load_config("/nonexistent"), ({}, {}))
 
     def test_tier_priority(self):
-        self.assertEqual(router.tier_from_groups(["household", "lab-admins"], TIERS), "admin")
+        self.assertEqual(router.tier_from_groups(["family", "homelab-admins"], TIERS), "admin")
+        self.assertEqual(router.tier_from_groups(["family"], TIERS), "trusted")
+        self.assertEqual(router.tier_from_groups(["chat"], TIERS), "guest")
         self.assertEqual(router.tier_from_groups(["random"], TIERS), "guest")
 
     def test_pocket_lookup_and_fallbacks(self):

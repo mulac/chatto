@@ -1,8 +1,8 @@
 {
-  "comment": "M6b: Pocket ID group name -> tier for the household agent. Highest tier wins (admin > trusted > family); no matching group = guest. Tier tools are in apps/agents/agents-registry.json (household.tier_tools). Group names are Calum's to create in Pocket ID; these are proposals.",
+  "comment": "M6b: Pocket ID group name -> tier for the household agent. Uses the existing Pocket ID groups (t411u, design v2.2): homelab-admins -> admin, family -> trusted, chat -> guest (lowest tier; there is no separate readonly tier). Highest tier wins (admin > trusted > family > guest); no matching group = guest. Do not create new Pocket ID groups. Tier tools are in apps/agents/agents-registry.json (household.tier_tools).",
   "groups_to_tier": {
-    "lab-admins": "admin",
-    "household-trusted": "trusted",
-    "household": "family"
+    "homelab-admins": "admin",
+    "family": "trusted",
+    "chat": "guest"
   }
 }
