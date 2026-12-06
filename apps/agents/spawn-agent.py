@@ -165,6 +165,24 @@ def validate(registry, name):
             f"supervisor {supervisor.get('name')!r} tool set -- a task agent "
             "gets a subset of its supervisor's tools, never a superset"
         )
+    serves = entry.get("serves", "owner")
+    if serves not in ("owner", "household"):
+        raise SystemExit(f"agent {name!r}: serves must be 'owner' or 'household'")
+    tier_tools = entry.get("tier_tools") or {}
+    if serves == "household":
+        # M6: tools per Pocket ID tier, each a subset of the agent's tools;
+        # sandbox code only for admin/trusted (Calum, 6 Dec 2026).
+        if not tier_tools:
+            raise SystemExit(f"household agent {name!r} needs tier_tools")
+        for tier, ttools in tier_tools.items():
+            if tier not in ("admin", "trusted", "family", "guest"):
+                raise SystemExit(f"agent {name!r}: unknown tier {tier!r}")
+            if not set(ttools) <= set(tools):
+                raise SystemExit(f"agent {name!r}: tier {tier!r} tools exceed the agent's tools")
+            if "exec.sandboxed" in ttools and tier not in ("admin", "trusted"):
+                raise SystemExit(f"agent {name!r}: exec.sandboxed only for admin/trusted tiers")
+    elif tier_tools:
+        raise SystemExit(f"agent {name!r}: tier_tools only apply to household agents")
     if not entry.get("owner"):
         raise SystemExit(f"agent {name!r} has no owner in the registry")
     if not re.match(r"^[a-z0-9][a-z0-9._-]{0,62}$", entry["owner"]):
@@ -185,8 +203,11 @@ def render(template_path, name, entry, supervisor):
         .replace("__OWNER__", entry["owner"])
         .replace("__SUPERVISOR__", supervisor["name"])
         .replace("__TOOLS_JSON__", json.dumps(entry["tools"]))
+        .replace("__SERVES__", entry.get("serves", "owner"))
+        .replace("__TIER_TOOLS_JSON__", json.dumps(entry.get("tier_tools") or {}, sort_keys=True))
     )
-    leftovers = sorted(set(re.findall(r"__(?:AGENT_NAME|OWNER|SUPERVISOR|TOOLS_JSON)__", rendered)))
+    leftovers = sorted(set(re.findall(
+        r"__(?:AGENT_NAME|OWNER|SUPERVISOR|TOOLS_JSON|SERVES|TIER_TOOLS_JSON)__", rendered)))
     if leftovers:
         raise SystemExit(f"template placeholders left unfilled: {leftovers}")
     return rendered

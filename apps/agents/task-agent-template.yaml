@@ -139,6 +139,10 @@ spec:
               value: __SUPERVISOR__
             - name: AGENT_TOOLS
               value: '__TOOLS_JSON__' # JSON list, single-quoted: the JSON itself holds double quotes
+            - name: AGENT_SERVES
+              value: __SERVES__
+            - name: AGENT_TIER_TOOLS
+              value: '__TIER_TOOLS_JSON__'
             - name: IDENTITY_KEYS
               value: /config/keys.json
             - name: AGENT_KEY_PATH

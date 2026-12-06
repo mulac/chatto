@@ -40,6 +40,12 @@ LEEWAY_S = 30
 CHANNELS = ("whatsapp", "web")
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+# M6 optional claims (router-issued): stable Pocket ID user id, the tier
+# derived from the user's Pocket ID groups, and the conversation (group
+# chat) the message arrived in. Absent = not asserted.
+UID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+TIERS = ("admin", "trusted", "family", "guest")
 
 
 class IdentityError(Exception):
@@ -92,7 +98,7 @@ def public_key_entry(kid, pub):
 # ---- user tokens (gateway) ---------------------------------------------
 
 def issue_user_token(seed, kid, sub, chan, aud, ttl=120, now=None,
-                     confirm=None):
+                     confirm=None, uid=None, tier=None, grp=None):
     """Gateway only. Returns a compact EdDSA JWS for one inbound message."""
     if not USERNAME_RE.match(sub or ""):
         raise IdentityError("sub is not a valid Pocket ID username")
@@ -108,6 +114,12 @@ def issue_user_token(seed, kid, sub, chan, aud, ttl=120, now=None,
               "iat": now, "exp": now + ttl, "jti": str(uuid.uuid4())}
     if confirm is not None:
         claims["confirm"] = confirm
+    for name, value, ok in (("uid", uid, UID_RE.match), ("tier", tier, TIERS.__contains__),
+                            ("grp", grp, GROUP_RE.match)):
+        if value is not None:
+            if not isinstance(value, str) or not ok(value):
+                raise IdentityError(f"bad {name}")
+            claims[name] = value
     signing_input = (b64u(_canonical_json(header)) + "." +
                      b64u(_canonical_json(claims))).encode()
     return signing_input.decode() + "." + b64u(ed25519.sign(seed, signing_input))
@@ -173,6 +185,12 @@ def verify_user_token(token, registry, audiences, now=None, jti_cache=None):
     jti = claims.get("jti")
     if not isinstance(jti, str) or not jti:
         raise IdentityError("missing jti")
+    if "uid" in claims and not UID_RE.match(str(claims["uid"])):
+        raise IdentityError("bad uid")
+    if "tier" in claims and claims["tier"] not in TIERS:
+        raise IdentityError("bad tier")
+    if "grp" in claims and not GROUP_RE.match(str(claims["grp"])):
+        raise IdentityError("bad grp")
     if jti_cache is not None and not jti_cache.check_and_add(jti, exp, now):
         raise IdentityError("token replayed")
     return claims

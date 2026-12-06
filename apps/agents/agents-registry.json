@@ -11,7 +11,8 @@
       "memory.write",
       "memory.list",
       "memory.forget",
-      "k8s.read"
+      "k8s.read",
+      "exec.sandboxed"
     ]
   },
   "task_agents": {
@@ -26,6 +27,49 @@
         "memory.write",
         "memory.list",
         "memory.forget"
+      ]
+    },
+    "household": {
+      "comment": "M6 household agent for the family WhatsApp group (and DMs): serves every user the router vouches for, per message, with the tools of that sender's tier (token `tier`, derived from Pocket ID groups by the router). Memory: per-user notes keyed by the stable Pocket ID id (token `uid`), per-group notes keyed by the group (token `grp`); never cross-user. exec.sandboxed (gVisor Jobs via job-runner) for admin/trusted only. Untrusted input: read-only unless the user confirms (trust.py). Owner = the admin accountable for it.",
+      "owner": "calum",
+      "serves": "household",
+      "status": "m6",
+      "supervisor": "chatto",
+      "tier_tools": {
+        "admin": [
+          "echo",
+          "memory.read",
+          "memory.write",
+          "memory.list",
+          "memory.forget",
+          "exec.sandboxed"
+        ],
+        "family": [
+          "echo",
+          "memory.read",
+          "memory.write",
+          "memory.list",
+          "memory.forget"
+        ],
+        "guest": [
+          "echo"
+        ],
+        "trusted": [
+          "echo",
+          "memory.read",
+          "memory.write",
+          "memory.list",
+          "memory.forget",
+          "exec.sandboxed"
+        ]
+      },
+      "tools": [
+        "echo",
+        "memory.read",
+        "memory.write",
+        "memory.list",
+        "memory.forget",
+        "exec.sandboxed"
       ]
     }
   },

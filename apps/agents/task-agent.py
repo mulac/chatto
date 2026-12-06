@@ -130,6 +130,16 @@ try:
 except json.JSONDecodeError:
     AGENT_TOOLS = ["echo"]
 
+# M6: "owner" (default) serves AGENT_OWNER only. "household" serves any
+# user the router vouches for, per message, with the tools of that
+# sender's tier (token `tier`, from Pocket ID groups): effective tools =
+# AGENT_TOOLS & AGENT_TIER_TOOLS[tier] & trust filter. No tier = denied.
+AGENT_SERVES = os.environ.get("AGENT_SERVES", "owner")
+try:
+    AGENT_TIER_TOOLS = json.loads(os.environ.get("AGENT_TIER_TOOLS", "{}"))
+except json.JSONDecodeError:
+    AGENT_TIER_TOOLS = {}
+
 
 def audit(event, **fields):
     line = {"ts": int(time.time()), "agent": AGENT_NAME, "event": event}
@@ -309,7 +319,15 @@ def handle_task(task):
     if task.get("agent") not in (None, AGENT_NAME):
         return {**base, "status": "denied",
                 "error": "task names a different agent"}
-    if requested_by != AGENT_OWNER:
+    tier_tools = None
+    if AGENT_SERVES == "household":
+        tier = claims.get("tier")
+        if tier not in AGENT_TIER_TOOLS:
+            return {**base, "status": "denied",
+                    "error": "no tier for this user: not served"}
+        tier_tools = AGENT_TIER_TOOLS[tier]
+        base["tier"] = tier
+    elif requested_by != AGENT_OWNER:
         # This agent serves its owner only (registry). A supervisor may
         # delegate for its owner; it may not lend the agent to another user.
         return {**base, "status": "denied",
@@ -322,6 +340,9 @@ def handle_task(task):
     if tool not in AGENT_TOOLS:
         return {**base, "status": "denied",
                 "error": f"tool {tool!r} is not granted to agent {AGENT_NAME}"}
+    if tier_tools is not None and tool not in tier_tools:
+        return {**base, "status": "denied",
+                "error": f"tool {tool!r} is not allowed for tier {base['tier']!r}"}
     if tool not in trust.effective_tools(AGENT_TOOLS, trust_level):
         # Untrusted input: write tools only with a fresh confirmation for
         # exactly this action. Memory writes consume the jti here; for
@@ -343,26 +364,23 @@ def handle_task(task):
             return {**base, "status": "ok", "result": {"echo": payload.get("text", "")}}
         scope = payload.get("scope", "private")
         key = payload.get("key")
+        # Owner comes from the verified token only: the stable Pocket ID id
+        # when present, else the username; a group scope needs the token's
+        # group (memory.principal_for). Nothing from the payload picks it.
+        owner = memory.principal_for(scope, claims.get("uid") or requested_by,
+                                     claims.get("grp"))
         if task_type == "memory.write":
-            note_id = memory.write(
-                MEMORY_DIR, scope, requested_by, AGENT_NAME,
-                key, payload.get("value"), requested_by,
-            )
+            note_id = memory.write(MEMORY_DIR, scope, owner, AGENT_NAME,
+                                   key, payload.get("value"), owner)
             return {**base, "status": "ok", "result": {"id": note_id, "key": key}}
         if task_type == "memory.read":
-            note = memory.read(
-                MEMORY_DIR, scope, requested_by, AGENT_NAME, key, requested_by
-            )
+            note = memory.read(MEMORY_DIR, scope, owner, AGENT_NAME, key, owner)
             return {**base, "status": "ok", "result": {"key": key, "value": note["value"]}}
         if task_type == "memory.list":
-            keys = memory.list_keys(
-                MEMORY_DIR, scope, requested_by, AGENT_NAME, requested_by
-            )
+            keys = memory.list_keys(MEMORY_DIR, scope, owner, AGENT_NAME, owner)
             return {**base, "status": "ok", "result": {"keys": keys}}
         if task_type == "memory.forget":
-            memory.forget(
-                MEMORY_DIR, scope, requested_by, AGENT_NAME, key, requested_by
-            )
+            memory.forget(MEMORY_DIR, scope, owner, AGENT_NAME, key, owner)
             return {**base, "status": "ok", "result": {"forgotten": key}}
     except memory.PermissionDenied as exc:
         return {**base, "status": "denied", "error": str(exc)}

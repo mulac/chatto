@@ -55,6 +55,7 @@ sys.path.insert(0, HERE)
 import busclient  # noqa: E402
 import ed25519  # noqa: E402
 import idtoken  # noqa: E402
+import router as wa_router  # noqa: E402
 
 NATS_URL = os.environ.get(
     "NATS_URL", "nats://agent-bus-nats.agent-bus.svc.cluster.local:4222")
@@ -69,6 +70,17 @@ KEEPALIVE_S = 30
 CHANNELS = ("web",)  # whatsapp joins with the bindings (M5/M6)
 SUBJECT_TOKEN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 PREFIX = "_INBOX.gateway"
+# M6b router (WhatsApp admission). Inputs are out-of-band Secrets; without
+# them every WhatsApp sender is unknown (fail closed).
+BINDINGS_PATH = os.environ.get("BINDINGS_PATH", "/secrets/whatsapp-bindings/bindings.json")
+TIERS_PATH = os.environ.get("TIERS_PATH", os.path.join(HERE, "tiers.json"))
+POCKET_ID_URL = os.environ.get("POCKET_ID_URL", "http://pocket-id.auth.svc.cluster.local")
+POCKET_ID_KEY_PATH = os.environ.get("POCKET_ID_KEY_PATH", "/secrets/pocket-id-api-key/api-key")
+HOUSEHOLD_AGENT = os.environ.get("HOUSEHOLD_AGENT", "household")
+ADMISSION_TTL_S = 600   # a turn may call tools for this long after admission
+MAX_TEXT = 8192
+TASK_TYPES = ("echo", "memory.read", "memory.write", "memory.list", "memory.forget",
+              "exec.sandboxed")
 
 
 def audit(event, **fields):
@@ -144,6 +156,16 @@ class Gateway:
         self.stats = {"published": 0, "skipped": 0, "failed": 0}
         self.last_error = None
         self.connected_at = None
+        try:
+            with open(TIERS_PATH, encoding="utf-8") as fh:
+                tiers_cfg = json.load(fh)
+        except (OSError, ValueError):
+            tiers_cfg = {}
+        key = _read(POCKET_ID_KEY_PATH)
+        pocket = (wa_router.PocketIdTiers(POCKET_ID_URL, key.decode().strip(), tiers_cfg)
+                  if key else None)
+        self.router = wa_router.Router(BINDINGS_PATH, tiers_cfg, pocket)
+        self.admissions = {}  # message_id -> (decision, expires); never text
 
     def _ensure_bus(self):
         if self.bus_key is None:
@@ -181,7 +203,103 @@ class Gateway:
                 "signer_kid": self.signer[1] if self.signer else None,
                 "signer_error": self.signer_error,
                 "bus_key_mounted": self.bus_key is not None,
-                "last_error": self.last_error, **self.stats}
+                "last_error": self.last_error,
+                "whatsapp_bindings": len(self.router.users),
+                "whatsapp_groups": len(self.router.groups),
+                "pocket_id_lookup": self.router.pocket is not None, **self.stats}
+
+    # ------------------------------------------------------------ M6b
+    def admit(self, body):
+        """OpenClaw admission plugin -> decision for one WhatsApp message."""
+        sender, group = body.get("sender"), body.get("group") or None
+        msg_id = str(body.get("message_id") or "")[:128]
+        self.router.reload()
+        d = self.router.decide(body.get("chan"), sender, group)
+        audit("admit", msg=_hash(msg_id) if msg_id else None,
+              **wa_router.log_fields(d, sender, group))
+        if not d["admit"]:
+            return 200, {k: d[k] for k in ("admit", "action", "reply") if k in d}
+        if not msg_id:
+            return 200, {"admit": False, "action": "ignore"}
+        now = time.time()
+        for k in [k for k, (_, exp) in self.admissions.items() if exp < now]:
+            del self.admissions[k]
+        self.admissions[msg_id] = (d, now + ADMISSION_TTL_S)
+        text = body.get("text")
+        if isinstance(text, str) and self.signer is not None:
+            self._publish_inbound(d, msg_id, text[:MAX_TEXT])
+        return 200, {"admit": True, "tier": d["tier"], "group": bool(d["grp"])}
+
+    def _token(self, d, aud):
+        seed, kid = self.signer
+        return idtoken.issue_user_token(seed, kid, d["username"], "whatsapp", aud,
+                                        ttl=TOKEN_TTL_S, uid=d["uid"], tier=d["tier"],
+                                        grp=d["grp"])
+
+    def _publish_inbound(self, d, msg_id, text):
+        """Chat text on the bus (approved 6 Dec 2026): INBOUND (7 d, encrypted
+        at rest). Best effort: admission never depends on the bus."""
+        seed, kid = self.signer
+        env = idtoken.sign_envelope(seed, kid, {
+            "v": 1, "id": str(uuid.uuid4()),
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "type": "message", "from": "gateway", "to": f"agent:{SUPERVISOR}",
+            "chan": "whatsapp", "requested_by": d["username"],
+            "user_token": self._token(d, SUPERVISOR), "trust": "trusted",
+            "provenance": [f"whatsapp:{_hash(msg_id)}"],
+            "payload": {"text": text, "message_ref": _hash(msg_id), "grp": d["grp"]}})
+        with self.lock:
+            try:
+                self._ensure_bus()
+                ack = json.loads(self.bus.request(f"in.whatsapp.{d['username']}",
+                                                  json.dumps(env), timeout=3) or b"{}")
+                audit("inbound_published", chan="whatsapp", user_hash=_hash(d["username"]),
+                      id=env["id"], stream_seq=ack.get("seq"), chars=len(text))
+            except (OSError, busclient.NatsError, ValueError) as exc:
+                self._drop(exc)
+                audit("inbound_failed", chan="whatsapp", error=str(exc)[:120])
+
+    def task(self, body):
+        """OpenClaw tool call -> household agent task AS the admitted sender.
+        The token never leaves this sidecar; OpenClaw only names the message
+        it is answering."""
+        msg_id = str(body.get("message_id") or "")[:128]
+        entry = self.admissions.get(msg_id)
+        if entry is None or entry[1] < time.time():
+            return 403, {"status": "denied", "error": "no live admission for this message"}
+        d = entry[0]
+        ttype, payload = body.get("type"), body.get("payload")
+        if ttype not in TASK_TYPES or not isinstance(payload, dict):
+            return 400, {"status": "error", "error": "bad task"}
+        if self.signer is None:
+            return 503, {"status": "error", "error": self.signer_error}
+        trust = "trusted" if body.get("trust") == "trusted" else "untrusted"
+        seed, kid = self.signer
+        env = idtoken.sign_envelope(seed, kid, {
+            "task_id": "wa-" + uuid.uuid4().hex[:12], "agent": HOUSEHOLD_AGENT,
+            "type": ttype, "requested_by": d["username"], "delegated_by": "gateway",
+            "trust": trust, "payload": payload, "user_token": self._token(d, HOUSEHOLD_AGENT)})
+        wait = min(float(body.get("wait") or 30), 660)
+        bus = None
+        try:
+            bus = new_bus(self.bus_key)
+            bus.subscribe(f"agent.{HOUSEHOLD_AGENT}.out")
+            bus.publish(f"agent.{HOUSEHOLD_AGENT}.inbox", json.dumps(env))
+            deadline = time.time() + wait
+            while True:
+                m = bus.next_message(deadline)
+                if m is None:
+                    return 504, {"status": "error", "error": "no result before timeout"}
+                r = json.loads(m[2])
+                if r.get("task_id") == env["task_id"]:
+                    audit("task", type=ttype, status=r.get("status"),
+                          user_hash=_hash(d["username"]), tier=d["tier"], grp=d["grp"])
+                    return 200, {k: r.get(k) for k in ("status", "error", "result", "trust")}
+        except (OSError, busclient.NatsError, ValueError, TypeError) as exc:
+            return 502, {"status": "error", "error": f"bus: {str(exc)[:80]}"}
+        finally:
+            if bus is not None:
+                bus.close()
 
     def inbound(self, chan, username, ref):
         if chan not in CHANNELS:
@@ -253,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/inbound":
+        if self.path not in ("/inbound", "/admit", "/task"):
             return self._send(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -264,6 +382,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("not an object")
         except (ValueError, UnicodeDecodeError):
             return self._send(400, {"error": "bad json"})
+        if self.path == "/admit":
+            return self._send(*GATEWAY.admit(body))
+        if self.path == "/task":
+            return self._send(*GATEWAY.task(body))
         status, obj = GATEWAY.inbound(body.get("chan"), body.get("username"),
                                       body.get("ref") or {})
         self._send(status, obj)
