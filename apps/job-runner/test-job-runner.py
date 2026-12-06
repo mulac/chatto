@@ -25,6 +25,7 @@ import busclient  # noqa: E402
 import ed25519  # noqa: E402
 import idtoken  # noqa: E402
 import jobproto  # noqa: E402
+import trust  # noqa: E402
 import nkeys  # noqa: E402
 
 
@@ -302,8 +303,37 @@ class JobPath(unittest.TestCase):
         r = self.run_request("job-unt-1", trust="untrusted")
         self.assertEqual(r["status"], "denied")
         self.assertIn("confirmation", r["error"])
-        r = self.run_request("job-unt-2", trust="untrusted", token=self.token(confirm=True))
+        r = self.run_request("job-unt-2", trust="untrusted", token=self.confirm_token("echo hi"))
         self.assertEqual(r["status"], "ok")
+        self.assertEqual(self.runner_errors, [])
+
+    def confirm_token(self, command, timeout=30, now=None, tool="exec.sandboxed"):
+        claim = trust.confirmation_claim("sbx", tool, {"image": IMAGE, "command": command,
+                                                       "timeout": timeout})
+        return self.token(confirm=claim, now=now)
+
+    def test_10_write_confirmation_bound_fresh_single_use(self):
+        tok = self.confirm_token("echo confirmed")
+        # a bare `confirm: true` is not a confirmation
+        r = self.run_request("job-cf-0", "echo confirmed", trust="untrusted",
+                             token=self.token(confirm=True))
+        self.assertIn("needs a user confirmation", r["error"])
+        # bound to the action: same token, different command -> denied
+        r = self.run_request("job-cf-1", "echo other", trust="untrusted", token=tok)
+        self.assertIn("different action", r["error"])
+        # first use ok (jti recorded in KV idtoken-jti on the live server)
+        r = self.run_request("job-cf-2", "echo confirmed", trust="untrusted", token=tok)
+        self.assertEqual(r["status"], "ok", r)
+        # replay of the same confirmation -> denied
+        r = self.run_request("job-cf-3", "echo confirmed", trust="untrusted", token=tok)
+        self.assertIn("already used", r["error"])
+        # stale: issued > CONFIRM_MAX_AGE_S ago (still inside the token TTL)
+        old = self.confirm_token("echo confirmed", now=int(time.time()) - trust.CONFIRM_MAX_AGE_S - 20)
+        r = self.run_request("job-cf-4", "echo confirmed", trust="untrusted", token=old)
+        self.assertIn("stale", r["error"])
+        # a missing label counts as untrusted
+        r = self.run_request("job-cf-5", "echo confirmed", trust=None)
+        self.assertEqual(r["status"], "denied")
         self.assertEqual(self.runner_errors, [])
 
     def test_6_redelivered_request_adopts_the_existing_job(self):
@@ -375,9 +405,9 @@ class JobPath(unittest.TestCase):
         bus = self.agent("sbx")
         ta.BUS, ta.RESULT_INBOX, ta.CURRENT_ACK = bus, "_INBOX.agent-sbx.job", None
 
-        def task(task_id, payload, token=None, tool_type="exec.sandboxed"):
+        def task(task_id, payload, token=None, tool_type="exec.sandboxed", trust_label="trusted"):
             env = {"task_id": task_id, "agent": "sbx", "type": tool_type,
-                   "requested_by": "calum", "delegated_by": "gateway",
+                   "requested_by": "calum", "delegated_by": "gateway", "trust": trust_label,
                    "user_token": token or self.token(aud="sbx"), "payload": payload}
             return idtoken.sign_envelope(seed_for("gw-sign"), "gateway-1", env)
         try:
@@ -393,6 +423,19 @@ class JobPath(unittest.TestCase):
             bad = task("task-e2e-3", {"image": IMAGE, "command": "echo hi", "timeout": 30})
             bad["payload"]["command"] = "echo tampered"
             self.assertEqual(ta.handle_task(bad)["status"], "denied")
+            # untrusted: the agent checks the confirmation, the runner
+            # consumes its jti; a replay of the same task is refused
+            ta.JTI_STORE = trust.MemoryJtiStore()  # agent side only checks for exec
+            pl = {"image": IMAGE, "command": "echo hi", "timeout": 30}
+            r = ta.handle_task(task("task-e2e-4", pl, trust_label="untrusted"))
+            self.assertIn("needs a user confirmation", r["error"])
+            tok = self.confirm_token("echo hi")
+            r = ta.handle_task(task("task-e2e-5", pl, token=tok, trust_label="untrusted"))
+            self.assertEqual(r["status"], "ok", r)
+            r = ta.handle_task(task("task-e2e-6", pl, token=tok, trust_label="untrusted"))
+            self.assertEqual(r["status"], "denied")
+            self.assertIn("already used", r["error"])
+            self.assertEqual(ta.JTI_STORE.seen, set())
         finally:
             bus.close()
 
@@ -401,7 +444,7 @@ class JobPath(unittest.TestCase):
             with open(a, "rb") as x, open(b, "rb") as y:
                 return x.read() == y.read()
         for name, src in (("busclient.py", BUS), ("nkeys.py", BUS), ("ed25519.py", AGENTS),
-                          ("idtoken.py", AGENTS), ("jobproto.py", AGENTS),
+                          ("idtoken.py", AGENTS), ("jobproto.py", AGENTS), ("trust.py", AGENTS),
                           ("keys.json", AGENTS), ("agents-registry.json", AGENTS)):
             self.assertTrue(same(os.path.join(HERE, name), os.path.join(src, name)), name)
 

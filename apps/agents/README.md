@@ -180,6 +180,31 @@ Replay: `agent_sig` stops alteration and the token expires within
 needs that anyway). A redelivery after expiry is answered `denied`
 and the supervisor asks again with a fresh token.
 
+**Trust labels and write confirmations (M5, `trust.py`).** Every
+envelope's `trust` label (`trusted` | `untrusted`) is covered by
+`agent_sig`; a missing or unknown label counts as `untrusted`, and the
+label is sticky (results inherit it; job output is always `untrusted`).
+
+| Envelope | Effective tools |
+|---|---|
+| `trusted` | the registry grant, unchanged |
+| `untrusted` | read-class tools only (`echo`, `memory.read`, `memory.list`, `k8s.read`); a write-class tool (`memory.write`, `memory.forget`, `exec.sandboxed`, `git.write`) needs a confirmation |
+
+A confirmation is a gateway user token whose `confirm` claim is
+`{"action": sha256(canonical {agent, tool, args}), "tool": tool}`:
+bound to exactly that write (any other agent, tool or argument fails),
+issued at most 120 s ago, and single use: its `jti` is recorded in KV
+`idtoken-jti` with `Nats-Expected-Last-Subject-Sequence: 0` (create
+only; the bucket denies deletes; keys live 600 s, longer than any
+token). Memory writes consume the jti in the task agent; for
+`exec.sandboxed` the agent only checks and the job-runner consumes it.
+Every agent and the job-runner may publish `$KV.idtoken-jti.*` and
+nothing else in KV. No replay store (bus down) = confirmed writes are
+refused. The gateway's "ask the user, then issue `confirm`" flow is M6;
+today a confirmation can only be minted by the gateway signer.
+Tests: `apps/agents/test-trust.py` (offline + live KV),
+`test-task-agent.py` (TrustAndConfirmation), `apps/job-runner/test-job-runner.py` (test_10).
+
 ### Identity keys (Calum runs these; Faber never sees a private key)
 
 Run from a machine with `kubectl` and this repo checked out (OpenSSL

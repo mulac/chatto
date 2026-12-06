@@ -109,6 +109,7 @@ import busclient
 import idtoken
 import jobproto
 import memory
+import trust
 
 AGENT_NAME = os.environ.get("AGENT_NAME", "demo-task")
 AGENT_OWNER = os.environ.get("AGENT_OWNER", "")
@@ -162,10 +163,15 @@ REGISTRY, OWN_KEY = load_identity()
 
 
 def verify_task(task, registry, now=None):
+    claims, reason = verify_task_claims(task, registry, now)
+    return (claims["sub"] if claims else None), reason
+
+
+def verify_task_claims(task, registry, now=None):
     """Verify a task envelope's gateway-issued identity.
 
-    Returns (requested_by, None) on success, where requested_by is the
-    VERIFIED Pocket ID username (token `sub`) to act as. Returns
+    Returns (claims, None) on success; claims["sub"] is the VERIFIED
+    Pocket ID username to act as. Returns
     (None, reason) on any failure; the caller must deny the task and
     touch no memory.
     """
@@ -194,7 +200,7 @@ def verify_task(task, registry, now=None):
         return None, "delegated_by does not match the verified signer"
     if task.get("requested_by") not in (None, claims["sub"]):
         return None, "envelope requested_by disagrees with the token"
-    return claims["sub"], None
+    return claims, None
 
 
 def sign_result(result):
@@ -231,6 +237,23 @@ BUS = None
 CURRENT_ACK = None
 RESULT_INBOX = None
 JOB_WAIT_GRACE_S = 120
+# Single-use store for confirmation jtis (trust.KvJtiStore on the bus;
+# set by main()). None = confirmed writes on untrusted input are refused.
+JTI_STORE = None
+
+
+def action_args(task_type, payload):
+    """The arguments a write confirmation is bound to (trust.action_hash).
+    Must match what the gateway hashes when it asks the user."""
+    payload = payload if isinstance(payload, dict) else {}
+    if task_type == "memory.write":
+        return {"scope": payload.get("scope", "private"), "key": payload.get("key"),
+                "value": payload.get("value")}
+    if task_type == "memory.forget":
+        return {"scope": payload.get("scope", "private"), "key": payload.get("key")}
+    if task_type == "exec.sandboxed":
+        return jobproto.job_args(payload)
+    return payload
 
 
 def run_sandboxed(task, requested_by):
@@ -247,7 +270,7 @@ def run_sandboxed(task, requested_by):
     try:
         jobproto.request_job(BUS, seed, kid, AGENT_NAME, task.get("user_token"),
                              requested_by, job_id, image, command, timeout,
-                             trust=task.get("trust", "trusted"))
+                             trust=trust.label(task))
         result, skipped = jobproto.wait_result(
             BUS, REGISTRY, AGENT_NAME, job_id, RESULT_INBOX,
             time.time() + min(timeout, jobproto.MAX_TIMEOUT_S) + JOB_WAIT_GRACE_S,
@@ -271,12 +294,15 @@ def handle_task(task):
     AND the verified user is this agent's owner. Every denial path
     returns before any memory call."""
     task_id = task.get("task_id") or str(uuid.uuid4())
-    requested_by, auth_error = verify_task(task, REGISTRY)
+    claims, auth_error = verify_task_claims(task, REGISTRY)
+    requested_by = claims["sub"] if claims else None
+    trust_level = trust.label(task)  # signed with the envelope; missing = untrusted
     base = {
         "task_id": task_id,
         "agent": AGENT_NAME,
         "delegated_by": task.get("delegated_by"),
         "requested_by": requested_by,
+        "trust": trust_level,
     }
     if auth_error is not None:
         return {**base, "status": "denied", "error": auth_error}
@@ -296,6 +322,19 @@ def handle_task(task):
     if tool not in AGENT_TOOLS:
         return {**base, "status": "denied",
                 "error": f"tool {tool!r} is not granted to agent {AGENT_NAME}"}
+    if tool not in trust.effective_tools(AGENT_TOOLS, trust_level):
+        # Untrusted input: write tools only with a fresh confirmation for
+        # exactly this action. Memory writes consume the jti here; for
+        # exec.sandboxed the job-runner consumes it (it runs the write).
+        try:
+            how = trust.authorize(tool, trust_level, claims, AGENT_NAME,
+                                  action_args(task_type, task.get("payload")),
+                                  JTI_STORE, consume=(tool != "exec.sandboxed"))
+        except trust.TrustError as exc:
+            audit("write_refused", task_id=task_id, tool=tool, reason=str(exc))
+            return {**base, "status": "denied", "error": str(exc)}
+        audit("write_confirmed", task_id=task_id, tool=tool, how=how,
+              jti=claims.get("jti"))
     if task_type == "exec.sandboxed":
         return {**base, **run_sandboxed(task, requested_by)}
     payload = task.get("payload") or {}
@@ -374,8 +413,9 @@ def main():
         try:
             bus.connect()
             bus.subscribe(inbox)
-            global BUS, RESULT_INBOX, CURRENT_ACK
+            global BUS, RESULT_INBOX, CURRENT_ACK, JTI_STORE
             BUS, RESULT_INBOX = bus, f"{prefix}.job"
+            JTI_STORE = trust.KvJtiStore(bus)
             bus.subscribe(RESULT_INBOX)
             # Lifecycle goes to this agent's own audit subject (the only
             # non-result subject it may publish on). Ids only.

@@ -31,6 +31,7 @@ import idtoken
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 MAX_COMMAND = 4096
 MAX_TIMEOUT_S = 600
+DEFAULT_TIMEOUT_S = 60
 RUNNER = "job-runner"
 REQ_STREAM = "JOBS_REQ"
 RESULT_STREAM = "JOBS_RESULT"
@@ -43,6 +44,14 @@ def now_rfc3339():
 def job_id_for(task_id):
     """Stable job id for a task, so a redelivered task maps to the same Job."""
     return "t" + hashlib.sha1(str(task_id).encode()).hexdigest()[:20]
+
+
+def job_args(payload):
+    """The request arguments a write confirmation is bound to
+    (trust.action_hash(agent, "exec.sandboxed", job_args(payload)))."""
+    payload = payload if isinstance(payload, dict) else {}
+    return {"image": payload.get("image"), "command": payload.get("command"),
+            "timeout": payload.get("timeout", DEFAULT_TIMEOUT_S)}
 
 
 def build_request(seed, kid, agent, user_token, requested_by, job_id, image,

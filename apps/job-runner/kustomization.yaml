@@ -8,6 +8,7 @@ configMapGenerator:
     files:
       - job-runner.py
       - jobproto.py
+      - trust.py
       - idtoken.py
       - ed25519.py
       - busclient.py

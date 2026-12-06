@@ -49,11 +49,22 @@ def _load(name, path):
 class Copies(unittest.TestCase):
     def test_shared_modules_match_sources(self):
         for name, src in (("busclient.py", "agent-bus"), ("nkeys.py", "agent-bus"),
-                          ("ed25519.py", "agents"), ("idtoken.py", "agents"),
-                          ("keys.json", "agents")):
+                          ("ed25519.py", "agents"), ("idtoken.py", "agents")):
             with open(os.path.join(HERE, name), "rb") as a, \
                     open(os.path.join(APPS, src, name), "rb") as b:
                 self.assertEqual(a.read(), b.read(), f"{name} differs from apps/{src}")
+
+    def test_gateway_keys_are_a_subset_of_the_agents_copy(self):
+        # The gateway only needs its own and the agents' public keys; it
+        # does not have to roll when an unrelated principal (job-runner, a
+        # new agent) is added. Every principal it does have must match.
+        import json as _json
+        with open(os.path.join(HERE, "keys.json")) as a, \
+                open(os.path.join(APPS, "agents", "keys.json")) as b:
+            mine, ref = _json.load(a)["principals"], _json.load(b)["principals"]
+        self.assertIn("gateway", mine)
+        for principal, keys in mine.items():
+            self.assertEqual(keys, ref.get(principal), principal)
 
 
 PKCS8 = bytes.fromhex("302e020100300506032b657004220420")
