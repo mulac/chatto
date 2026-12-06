@@ -64,7 +64,7 @@ kubectl -n family-agent create secret generic whatsapp-bindings --from-file=bind
 | Unknown sender in an enabled group | ignore (nothing sent, no tools) |
 | Bound sender in an enabled group | admit with that sender's uid/tier plus the group's memory id |
 
-- Tier = highest of Pocket ID groups via `tiers.json` (`lab-admins` -> admin, `household-trusted` -> trusted, `household` -> family; anything else is guest).
+- Tier = highest of Pocket ID groups via `tiers.json`, using the existing groups only (`homelab-admins` -> admin, `family` -> trusted, `chat` -> guest; anything else is also guest). Do not create new Pocket ID groups.
 - The lookup uses Secret `pocket-id-api-key` (key `api-key`) when present. Otherwise it falls back to the binding's `tier`.
 - Admitted text is published to INBOUND `in.whatsapp.<username>`. The stream is encrypted at rest, kept for 7 days, and the text is never logged.
 - Agent tasks go to `agent.household.inbox` with a gateway-signed token carrying `uid`, `tier` and `grp`. The household agent enforces that sender's tier on every message.
