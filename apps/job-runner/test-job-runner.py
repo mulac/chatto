@@ -224,6 +224,7 @@ class JobPath(unittest.TestCase):
         c = pod["containers"][0]
         self.assertIs(pod["automountServiceAccountToken"], False)
         self.assertEqual(pod["serviceAccountName"], "agent-job")
+        self.assertEqual(pod["runtimeClassName"], "gvisor")
         self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
         self.assertIs(c["securityContext"]["allowPrivilegeEscalation"], False)
         self.assertEqual(c["securityContext"]["capabilities"], {"drop": ["ALL"]})
@@ -239,6 +240,7 @@ class JobPath(unittest.TestCase):
                        "readOnlyRootFilesystem: true", "allowPrivilegeEscalation: false",
                        'drop: ["ALL"]', "serviceAccountName: agent-job",
                        "runAsNonRoot: true", 'values: ["flint", "slate"]',
+                       "runtimeClassName: gvisor",
                        jr.PIP_PROXY):
             self.assertIn(needle, tpl)
 

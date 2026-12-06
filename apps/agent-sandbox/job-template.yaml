@@ -25,6 +25,8 @@ spec:
         app: agent-job
     spec:
       restartPolicy: Never
+      # gVisor (M7, live on flint and slate since 5 Dec 2026).
+      runtimeClassName: gvisor
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: agent-job
