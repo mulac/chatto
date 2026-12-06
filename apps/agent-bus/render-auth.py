@@ -258,8 +258,14 @@ HEADER = """\
 def render(registry, public):
     values = {
         "config": {
+            # Encryption at rest (chat text on the bus, Calum 6 Dec 2026):
+            # ChaCha20-Poly1305 with the key from Secret agent-bus-js-key
+            # (generated in-cluster, never in Git). nats-server encrypts
+            # existing plaintext streams in place on first start with a key.
+            # Losing the Secret makes the stored streams unreadable.
             "jetstream": {"enabled": True, "fileStore": {"pvc": {
-                "size": "5Gi", "storageClassName": "local-path"}}},
+                "size": "5Gi", "storageClassName": "local-path"}},
+                "merge": {"cipher": "chachapoly", "key": "<< $JS_KEY >>"}},
             "merge": {
                 "max_payload": 262144,
                 "accounts": {"AGENTS": {"jetstream": "enabled",
@@ -268,6 +274,8 @@ def render(registry, public):
         },
         "natsBox": {"enabled": False},
         "container": {
+            "env": {"JS_KEY": {"valueFrom": {"secretKeyRef": {
+                "name": "agent-bus-js-key", "key": "key"}}}},
             "merge": {
                 "resources": {"requests": {"cpu": "50m", "memory": "128Mi"},
                               "limits": {"cpu": "500m", "memory": "512Mi"}},
