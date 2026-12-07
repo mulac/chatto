@@ -1,26 +1,14 @@
-# Family itinerary for Karen's 60th (South Lodge, 9 to 13 Dec 2026): a private static page at
-# https://karen60.tail1bf2c0.ts.net (Funnel, public HTTPS 443 only) behind Pocket ID sign-in.
+# Family itinerary for Karen's 60th (South Lodge, 9 to 13 Dec 2026): a public static page at
+# https://karen.tail1bf2c0.ts.net (Funnel, public HTTPS 443 only). No sign-in.
 #
 # - The content is NOT in this public repo. It lives on a small local-path volume and is pushed with
 #   apps/karen60/publish.sh (one command, no restart). The volume can be rebuilt from the source folder.
-# - Pod: oauth2-proxy (public face, port 4180) + nginx (127.0.0.1:8080 inside the pod, so nothing
-#   else can reach the site without going through the sign-in).
-# - Sign-in: Pocket ID OIDC client "Karen 60" (confidential, PKCE, allowed group `family` only).
-#   Callback: https://karen60.tail1bf2c0.ts.net/oauth2/callback. oauth2-proxy also requires the `family` group.
-#   Family without an account join with a Pocket ID signup token (group `family`).
-# - The only unauthenticated path is GET/HEAD /join/<16-64 char code>, a short landing page that
-#   links to the signup token and then to /oauth2/start. The code and page HTML live in Secret
-#   karen60/karen60-join (keys: code, index.html), created out-of-band, never in Git. An init
-#   container copies the page to /join-root/join/<code>/index.html. oauth2-proxy skip-auth-routes
-#   and the nginx location use the same anchored charset regex, so other paths stay gated.
-# - Secret karen60/karen60-oauth2-proxy (keys client-id, client-secret, cookie-secret) is created
-#   out-of-band, never in Git. client-secret is the OIDC secret Calum generates in Pocket ID:
-#     read -rs -p 'Pocket ID client secret: ' S; echo
-#     kubectl -n karen60 create secret generic karen60-oauth2-proxy \
-#       --from-literal=client-id=<client id> --from-literal=client-secret="$S" \
-#       --from-literal=cookie-secret="$(openssl rand -base64 32 | tr -- '+/' '-_')"; unset S
-# - Not for after the trip: remove by deleting this Kustomization entry and the namespace.
-#   Also delete Secret karen60-join and the Pocket ID signup token.
+# - Pod: nginx only, listening on :8080, reached through the Tailscale Ingress. Namespace, Deployment
+#   and Service stay named karen60; the Funnel hostname is karen (tls.hosts).
+# - The page is noindex (X-Robots-Tag and CSP as below). It is otherwise intentionally public.
+# - Not for after the trip: remove by deleting the Flux Kustomization in cluster/platform and the
+#   namespace (prune is off on this Kustomization, so the namespace and volume are not deleted from Git
+#   alone). Out-of-band leftovers are listed in the PR that made the site public.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -47,13 +35,13 @@ metadata:
   namespace: karen60
 data:
   default.conf: |
-    # Loopback only: the only way in is through oauth2-proxy in the same pod.
     map $uri $karen60_cache {
       default       "private, no-cache";        # HTML: always revalidate, so edits show at once
       ~^/assets/    "private, max-age=300";     # artwork, CSS, fonts: private, short-lived
     }
     server {
-      listen 127.0.0.1:8080;
+      # Reachable from the Service / Tailscale Ingress. Reachable on the pod network, not loopback-only.
+      listen 8080;
       server_name _;
       server_tokens off;
       root /data/site;
@@ -67,40 +55,8 @@ data:
       add_header X-Content-Type-Options "nosniff" always;
       add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
       location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
-      # Public join landing page. Charset excludes dots and slashes, so this cannot
-      # match /join/<code>/../... or /assets/.... Wrong codes 404 (only one dir exists).
-      location ~ "^/join/([A-Za-z0-9_-]{16,64})/?$" {
-        root /join-root;
-        set $join_code $1;
-        try_files /join/$join_code/index.html =404;
-        default_type text/html;
-        add_header Cache-Control "private, no-store" always;
-        add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
-        add_header Referrer-Policy "no-referrer" always;
-        add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
-      }
-      location /join/ { return 404; }
       location / { try_files $uri $uri/ =404; }
     }
-  place-join-page.sh: |
-    #!/bin/sh
-    # Copy the out-of-band join page into /join-root/join/<code>/. Do not log the code or HTML.
-    set -eu
-    if [ ! -s /join-secret/code ] || [ ! -s /join-secret/index.html ]; then
-      exit 0
-    fi
-    code=$(tr -d '\n\r' < /join-secret/code)
-    case "$code" in
-      *[!A-Za-z0-9_-]*|'') exit 1 ;;
-    esac
-    n=${#code}
-    [ "$n" -ge 16 ] && [ "$n" -le 64 ] || exit 1
-    rm -rf /join-root/join
-    mkdir -p "/join-root/join/$code"
-    cp /join-secret/index.html "/join-root/join/$code/index.html"
-    chmod 0755 /join-root/join "/join-root/join/$code"
-    chmod 0444 "/join-root/join/$code/index.html"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -122,6 +78,11 @@ spec:
     metadata:
       labels:
         app: karen60
+      annotations:
+        # default.conf is a subPath mount, which never updates in a running pod. Changing this
+        # hash rolls the pod so Flux-applied config takes effect. Keep it equal to the sha256
+        # set by: python3 apps/karen60/config_test.py --update
+        lab.mulac/config-sha256: "d290225d4fa6c2be65aec6f7381d2c3de78e451706a569a10be039048baa9b31"
     spec:
       nodeSelector:
         kubernetes.io/hostname: flint
@@ -132,97 +93,12 @@ spec:
         fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        - name: place-join-page
-          image: nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e # multi-arch
-          command: ["sh", "/scripts/place-join-page.sh"]
-          volumeMounts:
-            - name: join-script
-              mountPath: /scripts/place-join-page.sh
-              subPath: place-join-page.sh
-              readOnly: true
-            - name: join-secret
-              mountPath: /join-secret
-              readOnly: true
-            - name: join-root
-              mountPath: /join-root
-          securityContext:
-            runAsUser: 101
-            runAsGroup: 101
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          resources:
-            requests:
-              cpu: 5m
-              memory: 16Mi
-            limits:
-              memory: 32Mi
       containers:
-        - name: oauth2-proxy
-          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048 # multi-arch
-          args:
-            - --provider=oidc
-            - --provider-display-name=Pocket ID
-            - --oidc-issuer-url=https://id.tail1bf2c0.ts.net
-            - --redirect-url=https://karen60.tail1bf2c0.ts.net/oauth2/callback
-            - --upstream=http://127.0.0.1:8080
-            - --http-address=0.0.0.0:4180
-            - --scope=openid email profile groups
-            - --code-challenge-method=S256
-            - --email-domain=*
-            - --oidc-email-claim=sub # family sign-ups may have no email
-            - --insecure-oidc-allow-unverified-email=true
-            - --allowed-group=family
-            - --reverse-proxy=true
-            - --cookie-name=_karen60
-            - --cookie-secure=true
-            - --cookie-samesite=lax
-            - --cookie-expire=168h
-            - --skip-provider-button=true
-            - --silence-ping-logging=true
-            # Public join landing page only. Flag is singular (--skip-auth-route) in
-            # oauth2-proxy v7.15.6. The pattern must not contain a comma: that flag is a
-            # stringSlice and would split {16,64} in two. Nginx still enforces 16-64.
-            - --skip-auth-route=GET=^/join/[A-Za-z0-9_-]+/?$
-            - --skip-auth-route=HEAD=^/join/[A-Za-z0-9_-]+/?$
-          env:
-            - name: OAUTH2_PROXY_CLIENT_ID
-              valueFrom:
-                secretKeyRef: {name: karen60-oauth2-proxy, key: client-id}
-            - name: OAUTH2_PROXY_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef: {name: karen60-oauth2-proxy, key: client-secret}
-            - name: OAUTH2_PROXY_COOKIE_SECRET
-              valueFrom:
-                secretKeyRef: {name: karen60-oauth2-proxy, key: cookie-secret}
-          ports:
-            - name: http
-              containerPort: 4180
-          readinessProbe:
-            httpGet:
-              path: /ready
-              port: http
-          livenessProbe:
-            httpGet:
-              path: /ping
-              port: http
-          securityContext:
-            runAsUser: 65532
-            runAsGroup: 65532
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          resources:
-            requests:
-              cpu: 5m
-              memory: 32Mi
-            limits:
-              memory: 128Mi
         - name: nginx
           image: nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e # multi-arch
+          ports:
+            - name: http
+              containerPort: 8080
           volumeMounts:
             - name: content
               mountPath: /data
@@ -230,18 +106,17 @@ spec:
               mountPath: /etc/nginx/conf.d/default.conf
               subPath: default.conf
               readOnly: true
-            - name: join-root
-              mountPath: /join-root
-              readOnly: true
             - name: tmp
               mountPath: /tmp
           readinessProbe:
-            exec:
-              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
             periodSeconds: 10
           livenessProbe:
-            exec:
-              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
             initialDelaySeconds: 10
             periodSeconds: 30
           securityContext:
@@ -264,25 +139,6 @@ spec:
         - name: conf
           configMap:
             name: karen60-nginx
-        - name: join-script
-          configMap:
-            name: karen60-nginx
-            items:
-              - key: place-join-page.sh
-                path: place-join-page.sh
-            defaultMode: 0555
-        - name: join-secret
-          secret:
-            secretName: karen60-join
-            optional: true
-            defaultMode: 0400
-            items:
-              - key: code
-                path: code
-              - key: index.html
-                path: index.html
-        - name: join-root
-          emptyDir: {}
         - name: tmp
           emptyDir: {}
 ---
@@ -299,7 +155,7 @@ spec:
       port: 80
       targetPort: http
 ---
-# Only the Tailscale ingress proxies may reach oauth2-proxy. nginx listens on loopback only.
+# Only the Tailscale ingress proxies may reach nginx.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -316,10 +172,12 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: tailscale
       ports:
-        - port: 4180
+        - port: 8080
 ---
-# https://karen60.tail1bf2c0.ts.net (Funnel, public; every request needs a Pocket ID sign-in,
-# except the unguessable /join/<code> landing page).
+# https://karen.tail1bf2c0.ts.net (Funnel, public, no sign-in).
+# The Ingress object stays named karen60 because this app's Flux Kustomization has prune: false
+# (to protect the namespace and content volume). Changing tls.hosts updates the Funnel hostname
+# on the same object; a rename would leave the old Ingress in place.
 # tag:k8s-funnel is the tag the tailnet policy already allows for Funnel.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -329,7 +187,7 @@ metadata:
   annotations:
     tailscale.com/tags: tag:k8s-funnel
     tailscale.com/funnel: "true"
-    lab.mulac/accepted: Funnel is intended; oauth2-proxy requires Pocket ID group family except the unguessable /join/<code> landing page
+    lab.mulac/accepted: Funnel is intended; the itinerary is a public family page at karen.tail1bf2c0.ts.net (noindex)
 spec:
   ingressClassName: tailscale
   defaultBackend:
@@ -339,4 +197,4 @@ spec:
         name: http
   tls:
     - hosts:
-        - karen60
+        - karen
