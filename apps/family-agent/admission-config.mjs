@@ -7,6 +7,13 @@ const E164 = /^\+[1-9][0-9]{6,14}$/;
 const USERNAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const GROUP_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 export const PLUGIN_DIR = "/home/node/.openclaw/plugins/agent-admission";
+// Only included in tools.alsoAllow when the plugin is actually loaded.
+export const HOUSEHOLD_TOOLS = [
+  "household_memory_read",
+  "household_memory_write",
+  "household_memory_forget",
+  "household_run_job",
+];
 
 export function normalise(number) {
   if (typeof number !== "string") return null;
@@ -50,6 +57,7 @@ export function renderAdmission(allowFrom, data) {
   if (!parsed || parsed.numbers.length === 0) {
     return { admission: false, counts: { numbers: 0, groups: 0 }, values: {
       PLUGINS_JSON: basePlugins,
+      TOOLS_ALSO_ALLOW_JSON: [],
       WA_ALLOW_FROM_JSON: [allowFrom],
       WA_GROUP_ALLOW_FROM_JSON: [],
       WA_GROUPS_JSON: {},
@@ -65,6 +73,7 @@ export function renderAdmission(allowFrom, data) {
         entries: { browser: { enabled: false },
                    "agent-admission": { enabled: true, hooks: { allowConversationAccess: true } } },
       },
+      TOOLS_ALSO_ALLOW_JSON: HOUSEHOLD_TOOLS,
       WA_ALLOW_FROM_JSON: allow,
       WA_GROUP_ALLOW_FROM_JSON: numbers,
       WA_GROUPS_JSON: parsed.groups,

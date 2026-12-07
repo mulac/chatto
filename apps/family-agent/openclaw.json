@@ -124,8 +124,13 @@
     "profile": "minimal",
     // M6c household tools (act as the admitted sender via the sidecar). Only
     // listed names are added; other plugin tools stay outside "minimal".
-    "alsoAllow": ["household_memory_read", "household_memory_write",
-                  "household_memory_forget", "household_run_job"],
+    // Rendered by sync-config.mjs: the four household_* names only when the
+    // agent-admission plugin is loaded (Secret whatsapp-bindings present).
+    // Otherwise []. Leaving them listed while the plugin is off makes
+    // OpenClaw 2026.12.1 synthesize tools.allow: ["*", <those names>] and
+    // fail the turn with "No callable tools remain after resolving explicit
+    // tool allowlist" because the tools are not registered.
+    "alsoAllow": "${TOOLS_ALSO_ALLOW_JSON}",
     "toolSearch": {
       "exclude": [{ "source": "openclaw", "name": "household_*" }]
     },
