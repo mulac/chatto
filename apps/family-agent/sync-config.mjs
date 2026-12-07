@@ -18,15 +18,18 @@ const allowFrom = process.env.WHATSAPP_ALLOW_FROM;
 if (!allowFrom) {
   throw new Error("WHATSAPP_ALLOW_FROM is not set; create Secret family-agent/whatsapp-allowlist first");
 }
-// M6b/M6c: optional Secret whatsapp-bindings (Calum creates it). Present ->
-// admission plugin loaded + allowlists derived from it. Absent or invalid ->
-// the exact previous behaviour. Numbers are never logged.
+// M6b/M6c: optional Secret whatsapp-bindings (Calum creates it). Valid with
+// group IDs only, numbers only, or both -> admission plugin loaded + the
+// allowlists derived from it (listed groups: any member can @mention the
+// agent; unbound members are guests, enforced by the sidecar). Absent,
+// malformed, or with neither numbers nor groups -> the exact previous
+// behaviour (fail closed). Numbers and group IDs are never logged.
 const plan = renderAdmission(allowFrom, readBindings(BINDINGS_PATH));
 let config = readFileSync("/config/openclaw.json", "utf8");
 for (const [token, value] of Object.entries(plan.values)) {
   config = config.replace(`"\${${token}}"`, () => JSON.stringify(value));
 }
-if (/\$\{(PLUGINS_JSON|WA_[A-Z_]+_JSON)\}/.test(config)) {
+if (/\$\{(PLUGINS_JSON|TOOLS_ALSO_ALLOW_JSON|WA_[A-Z_]+_JSON)\}/.test(config)) {
   throw new Error("openclaw.json placeholders were not all expanded");
 }
 if (plan.admission) {

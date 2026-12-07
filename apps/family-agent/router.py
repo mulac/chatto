@@ -26,14 +26,21 @@ Decisions (fail closed):
   DM, bound sender      -> admit, tier, token (uid, tier; no grp)
   DM, unknown sender    -> refuse with the fixed "not registered" reply
   group not enabled     -> ignore (no reply, no dispatch)
-  group, unknown sender -> ignore (no reply: a group must not leak who is
-                           registered, and nobody unknown gets tools)
+  group, unbound sender -> admit as GUEST (chat only), decision 7 Dec 2026:
+                           anyone in a listed group can talk to the agent
+                           there (OpenClaw already requires an @mention).
+                           Tier "guest" has no memory.* and no
+                           exec.sandboxed (tier_tools, enforced by the task
+                           agent per call). No uid, no Pocket ID lookup, no
+                           bus publish. The token subject is a keyed hash
+                           "wa-guest-<16 hex>", never the number.
   group, bound sender   -> admit with grp=<group id>, the SENDER's tier
 Each decision is per message: the sender's identity rides in the token,
 so in a group every message carries its actual sender.
 Logs: redacted numbers, hashed usernames, never message text.
 """
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -48,6 +55,19 @@ UID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 NOT_REGISTERED = ("This number isn't registered with the family assistant. "
                   "Ask Calum to add you.")
 TIER_CACHE_S = 300
+GUEST_PREFIX = "wa-guest-"  # token subject of unbound group senders
+
+
+def guest_subject(sender, key=b"whatsapp-guest"):
+    """Stable, non-reversible token subject for an unbound group sender.
+    Matches idtoken.USERNAME_RE; the number is not recoverable from it."""
+    ident = wb.normalise(sender) or str(sender or "")[:64]
+    return GUEST_PREFIX + hmac.new(key, ident.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def sender_key(sender):
+    """Key for per-sender admission state: E.164 when it is one, else the raw id."""
+    return wb.normalise(sender) or (str(sender)[:64] if sender else "")
 
 
 def load_config(path):
@@ -61,8 +81,8 @@ def load_config(path):
     names = wb.load(path)  # number/username validation + duplicate rule
     for number, entry in (data.get("bindings") or {}).items():
         e164 = wb.normalise(number)
-        if e164 not in names:
-            continue
+        if e164 not in names or names[e164].startswith(GUEST_PREFIX):
+            continue  # unbound/invalid, or a username that could pose as a guest subject
         entry = entry if isinstance(entry, dict) else {}
         uid = entry.get("uid")
         tier = entry.get("tier")
@@ -143,14 +163,18 @@ class Router:
             if grp is None:
                 return {"admit": False, "action": "ignore", "reason": "group not enabled"}
             if user is None:
-                return {"admit": False, "action": "ignore", "reason": "unknown sender in group"}
+                if not sender:
+                    return {"admit": False, "action": "ignore", "reason": "group sender unknown"}
+                return {"admit": True, "username": guest_subject(sender), "uid": None,
+                        "tier": "guest", "grp": grp, "bound": False,
+                        "reason": "unbound group member: guest"}
             return {"admit": True, "username": user["username"], "uid": user["uid"],
-                    "tier": self.tier_for(user), "grp": grp}
+                    "tier": self.tier_for(user), "grp": grp, "bound": True}
         if user is None:
             return {"admit": False, "action": "reply", "reply": NOT_REGISTERED,
                     "reason": "unknown sender"}
         return {"admit": True, "username": user["username"], "uid": user["uid"],
-                "tier": self.tier_for(user), "grp": None}
+                "tier": self.tier_for(user), "grp": None, "bound": True}
 
 
 def log_fields(decision, sender, group=None):
@@ -160,5 +184,6 @@ def log_fields(decision, sender, group=None):
            "group": ("g:" + hashlib.sha256(group.encode()).hexdigest()[:10]) if group else None}
     if decision["admit"]:
         out.update(tier=decision["tier"], grp=decision["grp"],
+                   bound=decision.get("bound", True),
                    user_hash=hashlib.sha256(decision["username"].encode()).hexdigest()[:12])
     return out

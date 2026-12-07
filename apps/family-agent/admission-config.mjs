@@ -46,26 +46,47 @@ export function parseBindings(data) {
   for (const [jid, entry] of Object.entries(data.groups || {})) {
     if (!jid.endsWith("@g.us") || !entry || entry.enabled !== true) continue;
     if (typeof entry.id !== "string" || !GROUP_ID.test(entry.id)) continue;
-    groups[jid] = { requireMention: entry.require_mention !== false };
+    // Always @mention-gated: members who are not bound can be in these groups.
+    groups[jid] = { requireMention: true };
   }
   return { numbers: [...seen.keys()].sort(), groups };
 }
 
+// Decision (Calum, 7 Dec 2026, t432u/t433u): anyone in a listed WhatsApp group
+// can talk to the agent there (with an @mention); DMs stay limited to numbers
+// Calum adds. So the Secret is valid with groups only, with numbers only, or
+// both. Group senders who are not bound are served at the guest tier by the
+// sidecar router (chat only); that is enforced downstream, not here.
+//
+// How OpenClaw 2026.12.1 (@openclaw/whatsapp 2026.12.1) expresses it, checked
+// in its source and run against its resolvers (see WHATSAPP-BINDING.md):
+//   channels.whatsapp.groups      = the group allowlist: only listed JIDs reach
+//                                    group handling. An EMPTY map admits ALL
+//                                    groups, so it must never be empty while
+//                                    groupAllowFrom is set.
+//   channels.whatsapp.groupAllowFrom = sender allowlist; "*" admits any sender
+//                                    in a group that passed the check above.
+// Hence: groups listed -> groupAllowFrom ["*"] scoped by the groups map;
+// no groups listed -> groupPolicy "disabled" (group chats off at the base
+// layer; the sidecar would ignore them anyway).
 export function renderAdmission(allowFrom, data) {
   const parsed = parseBindings(data);
   const basePlugins = { allow: ["whatsapp"], entries: { browser: { enabled: false } } };
-  if (!parsed || parsed.numbers.length === 0) {
+  const groupCount = parsed ? Object.keys(parsed.groups).length : 0;
+  if (!parsed || (parsed.numbers.length === 0 && groupCount === 0)) {
     return { admission: false, counts: { numbers: 0, groups: 0 }, values: {
       PLUGINS_JSON: basePlugins,
       TOOLS_ALSO_ALLOW_JSON: [],
       WA_ALLOW_FROM_JSON: [allowFrom],
+      WA_GROUP_POLICY_JSON: "allowlist",
       WA_GROUP_ALLOW_FROM_JSON: [],
       WA_GROUPS_JSON: {},
     } };
   }
-  const numbers = [...new Set([...parsed.numbers])].sort();
+  const numbers = [...new Set(parsed.numbers)].sort();
   const allow = [...new Set([allowFrom, ...numbers])];
-  return { admission: true, counts: { numbers: numbers.length, groups: Object.keys(parsed.groups).length },
+  const open = groupCount > 0;
+  return { admission: true, counts: { numbers: numbers.length, groups: groupCount },
     values: {
       PLUGINS_JSON: {
         allow: ["whatsapp", "agent-admission"],
@@ -75,7 +96,8 @@ export function renderAdmission(allowFrom, data) {
       },
       TOOLS_ALSO_ALLOW_JSON: HOUSEHOLD_TOOLS,
       WA_ALLOW_FROM_JSON: allow,
-      WA_GROUP_ALLOW_FROM_JSON: numbers,
+      WA_GROUP_POLICY_JSON: open ? "allowlist" : "disabled",
+      WA_GROUP_ALLOW_FROM_JSON: open ? ["*"] : [],
       WA_GROUPS_JSON: parsed.groups,
     } };
 }

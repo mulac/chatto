@@ -258,8 +258,9 @@ class Router(Live):
         dm = self.admit("+447700900999")
         self.assertEqual((dm["admit"], dm["action"]), (False, "reply"))
         self.assertIn("isn't registered", dm["reply"])
-        self.assertEqual(self.admit("+447700900999", self.G),
-                         {"admit": False, "action": "ignore"})
+        # unbound sender in a listed group: admitted as guest (decision 7 Dec 2026)
+        ug = self.admit("+447700900999", self.G)
+        self.assertEqual((ug["admit"], ug["tier"], ug["group"]), (True, "guest", True))
         self.assertEqual(self.admit("+447700900002", "120363000000000009@g.us")["action"], "ignore")
         self.assertEqual(self.admit("+447700900002", "999@g.us")["action"], "ignore")
         g = self.admit("whatsapp:+44 7700 900002", self.G)
@@ -270,6 +271,40 @@ class Router(Live):
         subjects = info["state"].get("subjects") or {}
         self.assertTrue(set(subjects) <= {"in.whatsapp.calum", "in.whatsapp.karen", "in.whatsapp.guesty"},
                         subjects)
+
+    def test_unbound_group_member_is_chat_only(self):
+        """Unbound member of a listed group: guest. No memory.*, no exec, no bus text."""
+        m_ub, m_bound = uuid.uuid4().hex, uuid.uuid4().hex
+        before = self.admin.js("STREAM.INFO.INBOUND", {"subjects_filter": "in.whatsapp.>"})["state"].get("subjects") or {}
+        self.assertEqual(self.admit("+447700900888", self.G, m_ub)["tier"], "guest")
+        self.assertEqual(self.admit("+447700900002", self.G, m_bound)["tier"], "family")  # bound keeps tier
+        for ttype, payload in (("memory.read", {"key": "pref"}),
+                               ("memory.write", {"key": "pref", "value": "SYNTH-X"}),
+                               ("memory.write", {"scope": "group", "key": "pref", "value": "SYNTH-X"}),
+                               ("memory.list", {}),
+                               ("memory.forget", {"key": "pref"}),
+                               ("exec.sandboxed", {"image": "x", "command": "id", "timeout": 5})):
+            st, r = self.task(m_ub, ttype, payload)
+            self.assertEqual(r["status"], "denied", (ttype, r))
+            self.assertIn("not allowed for tier 'guest'", r["error"])
+        st, r = self.task(m_ub, "echo", {"text": "hi"})
+        self.assertEqual(r["status"], "ok", r)  # chat-only tier still works
+        # the same via the OpenClaw tool path (sender + chat, no message id)
+        for ttype, payload in (("memory.write", {"scope": "group", "key": "t", "value": "SYNTH-T"}),
+                               ("memory.read", {"key": "t"}),
+                               ("exec.sandboxed", {"image": "x", "command": "id", "timeout": 5})):
+            st, r = self.post({"sender": "447700900888@s.whatsapp.net", "group": self.G, "type": ttype,
+                               "payload": payload, "trust": "trusted", "wait": 15}, "/task")
+            self.assertEqual(r["status"], "denied", (ttype, r))
+            self.assertIn("not allowed for tier 'guest'", r["error"])
+        # guest admission is only for that group: not for another chat
+        st, r = self.post({"sender": "+447700900888", "group": "999@g.us", "type": "echo",
+                           "payload": {"text": "x"}, "wait": 5}, "/task")
+        self.assertEqual(st, 403)
+        # nothing from the unbound member was published to the bus
+        after = self.admin.js("STREAM.INFO.INBOUND", {"subjects_filter": "in.whatsapp.>"})["state"].get("subjects") or {}
+        self.assertEqual({k for k in after if k.startswith("in.whatsapp.wa-guest-")}, set())
+        self.assertGreaterEqual(sum(after.values()), sum(before.values()))
 
     def test_tasks_run_as_the_sender_with_their_tier(self):
         m_karen, m_calum, m_guest = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex

@@ -25,6 +25,18 @@ assert.ok(Date.now() - t0 < 4000);
 assert.deepEqual(agentRunGate({ channelId: "whatsapp", senderId: "+447700900001" }), { outcome: "pass" });
 assert.equal(agentRunGate({ channelId: "whatsapp", senderId: "+447700900999" }).outcome, "block");
 assert.equal(agentRunGate({ channelId: "web" }).outcome, "pass");
+// Unbound member of a listed group (decision 7 Dec 2026): the sidecar admits them as guest;
+// the plugin just passes the sender and the group through and lets them chat.
+{
+  const guestEv = ev({ isGroup: true, senderId: "+447700900888" });
+  assert.equal(await decide(guestEv, G, ok({ admit: true, tier: "guest", group: true })), undefined);
+  assert.equal(agentRunGate({ channelId: "whatsapp", senderId: "+447700900888" }).outcome, "pass");
+  // a group the sidecar does not list, or a stranger's DM: nothing is sent (group) / fixed reply (DM)
+  assert.deepEqual(await decide(guestEv, { conversationId: "999@g.us" }, ok({ admit: false, action: "ignore" })), { handled: true });
+  assert.deepEqual(await decide(ev({ senderId: "+447700900777" }), {}, ok({ admit: false, action: "reply", reply: "R" })), { handled: true, text: "R" });
+  // sidecar unreachable: a group sender is ignored, a DM is refused (fail closed)
+  assert.deepEqual(await decide(guestEv, G, async () => { throw new Error("ECONNREFUSED"); }), { handled: true });
+}
 console.log("agent-admission: all tests passed");
 
 // ---- M6c tools
@@ -47,3 +59,13 @@ await assert.rejects(job.execute("c2", { command: "id" }), /not allowed for tier
 assert.equal(posted.type, "exec.sandboxed"); assert.equal(posted.payload.timeout, 60); assert.equal(posted.group, null);
 assert.equal(trustFor({ inputProvenance: { kind: "internal_system" } }), "untrusted");
 console.log("household tools: all tests passed");
+
+// Guest sender: the tools are still offered, but every call goes through the sidecar, which
+// signs it as the guest tier and the task agent refuses memory.* / exec.sandboxed (tier_tools).
+{
+  const refuse = async () => ({ ok: false, status: 403, json: async () => ({ status: "denied", error: "tool 'memory.write' is not allowed for tier 'guest'" }) });
+  const gt = makeTools({ messageChannel: "whatsapp", requesterSenderId: "+447700900888", nativeChannelId: "1203@g.us" }, refuse);
+  await assert.rejects(gt.find((t) => t.name === "household_memory_write").execute("c3", { key: "k", value: "v" }), /not allowed for tier 'guest'/);
+  await assert.rejects(gt.find((t) => t.name === "household_run_job").execute("c4", { command: "id" }), /not allowed for tier 'guest'/);
+}
+console.log("guest household tools: all tests passed");
