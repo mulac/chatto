@@ -44,6 +44,7 @@ data:
       listen 8080;
       server_name _;
       server_tokens off;
+      absolute_redirect off;
       root /data/site;
       index index.html;
       autoindex off;
@@ -82,7 +83,7 @@ spec:
         # default.conf is a subPath mount, which never updates in a running pod. Changing this
         # hash rolls the pod so Flux-applied config takes effect. Keep it equal to the sha256
         # set by: python3 apps/karen60/config_test.py --update
-        lab.mulac/config-sha256: "d290225d4fa6c2be65aec6f7381d2c3de78e451706a569a10be039048baa9b31"
+        lab.mulac/config-sha256: "62ae3e5bef01103d20eb821a9c89a254bf4ce3d0bcdb0a8ff0f543247e1c1769"
     spec:
       nodeSelector:
         kubernetes.io/hostname: flint
