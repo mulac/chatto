@@ -7,7 +7,12 @@
 #   else can reach the site without going through the sign-in).
 # - Sign-in: Pocket ID OIDC client "Karen 60" (confidential, PKCE, allowed group `family` only).
 #   Callback: https://karen60.tail1bf2c0.ts.net/oauth2/callback. oauth2-proxy also requires the `family` group.
-#   Family without an account join with a Pocket ID signup token (group `family`), made by Calum.
+#   Family without an account join with a Pocket ID signup token (group `family`).
+# - The only unauthenticated path is GET/HEAD /join/<16-64 char code>, a short landing page that
+#   links to the signup token and then to /oauth2/start. The code and page HTML live in Secret
+#   karen60/karen60-join (keys: code, index.html), created out-of-band, never in Git. An init
+#   container copies the page to /join-root/join/<code>/index.html. oauth2-proxy skip-auth-routes
+#   and the nginx location use the same anchored charset regex, so other paths stay gated.
 # - Secret karen60/karen60-oauth2-proxy (keys client-id, client-secret, cookie-secret) is created
 #   out-of-band, never in Git. client-secret is the OIDC secret Calum generates in Pocket ID:
 #     read -rs -p 'Pocket ID client secret: ' S; echo
@@ -15,6 +20,7 @@
 #       --from-literal=client-id=<client id> --from-literal=client-secret="$S" \
 #       --from-literal=cookie-secret="$(openssl rand -base64 32 | tr -- '+/' '-_')"; unset S
 # - Not for after the trip: remove by deleting this Kustomization entry and the namespace.
+#   Also delete Secret karen60-join and the Pocket ID signup token.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -61,8 +67,40 @@ data:
       add_header X-Content-Type-Options "nosniff" always;
       add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
       location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
+      # Public join landing page. Charset excludes dots and slashes, so this cannot
+      # match /join/<code>/../... or /assets/.... Wrong codes 404 (only one dir exists).
+      location ~ ^/join/([A-Za-z0-9_-]{16,64})/?$ {
+        root /join-root;
+        set $join_code $1;
+        try_files /join/$join_code/index.html =404;
+        default_type text/html;
+        add_header Cache-Control "private, no-store" always;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+      }
+      location /join/ { return 404; }
       location / { try_files $uri $uri/ =404; }
     }
+  place-join-page.sh: |
+    #!/bin/sh
+    # Copy the out-of-band join page into /join-root/join/<code>/. Do not log the code or HTML.
+    set -eu
+    if [ ! -s /join-secret/code ] || [ ! -s /join-secret/index.html ]; then
+      exit 0
+    fi
+    code=$(tr -d '\n\r' < /join-secret/code)
+    case "$code" in
+      *[!A-Za-z0-9_-]*|'') exit 1 ;;
+    esac
+    n=${#code}
+    [ "$n" -ge 16 ] && [ "$n" -le 64 ] || exit 1
+    rm -rf /join-root/join
+    mkdir -p "/join-root/join/$code"
+    cp /join-secret/index.html "/join-root/join/$code/index.html"
+    chmod 0755 /join-root/join "/join-root/join/$code"
+    chmod 0444 "/join-root/join/$code/index.html"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -94,6 +132,33 @@ spec:
         fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: place-join-page
+          image: nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e # multi-arch
+          command: ["sh", "/scripts/place-join-page.sh"]
+          volumeMounts:
+            - name: join-script
+              mountPath: /scripts/place-join-page.sh
+              subPath: place-join-page.sh
+              readOnly: true
+            - name: join-secret
+              mountPath: /join-secret
+              readOnly: true
+            - name: join-root
+              mountPath: /join-root
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
       containers:
         - name: oauth2-proxy
           image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048 # multi-arch
@@ -117,6 +182,9 @@ spec:
             - --cookie-expire=168h
             - --skip-provider-button=true
             - --silence-ping-logging=true
+            # Public join landing page only (same regex as the nginx location).
+            - --skip-auth-routes=GET=^/join/[A-Za-z0-9_-]{16,64}/?$
+            - --skip-auth-routes=HEAD=^/join/[A-Za-z0-9_-]{16,64}/?$
           env:
             - name: OAUTH2_PROXY_CLIENT_ID
               valueFrom:
@@ -160,6 +228,9 @@ spec:
               mountPath: /etc/nginx/conf.d/default.conf
               subPath: default.conf
               readOnly: true
+            - name: join-root
+              mountPath: /join-root
+              readOnly: true
             - name: tmp
               mountPath: /tmp
           readinessProbe:
@@ -191,6 +262,25 @@ spec:
         - name: conf
           configMap:
             name: karen60-nginx
+        - name: join-script
+          configMap:
+            name: karen60-nginx
+            items:
+              - key: place-join-page.sh
+                path: place-join-page.sh
+            defaultMode: 0555
+        - name: join-secret
+          secret:
+            secretName: karen60-join
+            optional: true
+            defaultMode: 0400
+            items:
+              - key: code
+                path: code
+              - key: index.html
+                path: index.html
+        - name: join-root
+          emptyDir: {}
         - name: tmp
           emptyDir: {}
 ---
@@ -226,7 +316,8 @@ spec:
       ports:
         - port: 4180
 ---
-# https://karen60.tail1bf2c0.ts.net (Funnel, public; every request needs a Pocket ID sign-in).
+# https://karen60.tail1bf2c0.ts.net (Funnel, public; every request needs a Pocket ID sign-in,
+# except the unguessable /join/<code> landing page).
 # tag:k8s-funnel is the tag the tailnet policy already allows for Funnel.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -236,7 +327,7 @@ metadata:
   annotations:
     tailscale.com/tags: tag:k8s-funnel
     tailscale.com/funnel: "true"
-    lab.mulac/accepted: Funnel is intended; oauth2-proxy requires Pocket ID group family on every request
+    lab.mulac/accepted: Funnel is intended; oauth2-proxy requires Pocket ID group family except the unguessable /join/<code> landing page
 spec:
   ingressClassName: tailscale
   defaultBackend:
