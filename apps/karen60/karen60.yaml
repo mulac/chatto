@@ -69,16 +69,46 @@ data:
       location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
       # Public join landing page. Charset excludes dots and slashes, so this cannot
       # match /join/<code>/../... or /assets/.... Wrong codes 404 (only one dir exists).
+      # A visitor who already holds a valid _karen60 session goes straight to /; everyone
+      # else gets the landing page. auth_request asks oauth2-proxy (same pod) and runs
+      # AFTER the rewrite phase, so the redirect has to come from the content phase
+      # (try_files -> @join_to_root); "return 302" here would fire before the check.
+      # 401/403 from oauth2-proxy (no or unusable session) falls through to @join_page.
+      location = /_join_auth {
+        internal;
+        proxy_pass http://127.0.0.1:4180/oauth2/auth;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        # Fixed value so a client-supplied X-Forwarded-Uri can never match a skip-auth route.
+        proxy_set_header X-Forwarded-Uri "/_join_auth";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 5s;
+      }
       location ~ "^/join/([A-Za-z0-9_-]{16,64})/?$" {
-        root /join-root;
         set $join_code $1;
+        auth_request /_join_auth;
+        error_page 401 403 = @join_page;
+        try_files /join-no-such-file @join_to_root;
+      }
+      location @join_to_root {
+        absolute_redirect off; # relative Location: nginx must not add :8080
+        add_header Cache-Control "private, no-store" always;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        return 302 /;
+      }
+      location @join_page {
+        root /join-root;
         try_files /join/$join_code/index.html =404;
         default_type text/html;
         add_header Cache-Control "private, no-store" always;
         add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+        # No scripts. data: images and fonts only, for the inlined header artwork and font.
+        add_header Content-Security-Policy "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
       }
       location /join/ { return 404; }
       location / { try_files $uri $uri/ =404; }
@@ -122,6 +152,11 @@ spec:
     metadata:
       labels:
         app: karen60
+      annotations:
+        # default.conf and place-join-page.sh are subPath mounts, which never update in a running
+        # pod. Changing this hash rolls the pod so Flux-applied config takes effect. Keep it equal to
+        # the sha256 set by: python3 apps/karen60/skip_auth_routes_test.py --update
+        lab.mulac/config-sha256: "9623515855cc05463b9a2aa6d733c8b90da6f8ac4749c70f387078010e13983b"
     spec:
       nodeSelector:
         kubernetes.io/hostname: flint
@@ -175,7 +210,12 @@ spec:
             - --oidc-email-claim=sub # family sign-ups may have no email
             - --insecure-oidc-allow-unverified-email=true
             - --allowed-group=family
-            - --reverse-proxy=true
+            # MUST stay false. With true, oauth2-proxy trusts a client-sent X-Forwarded-Uri when
+            # matching --skip-auth-route, so any request carrying "X-Forwarded-Uri: /join/x" skipped
+            # auth (the whole site, including /oauth2/auth, answered unauthenticated). The Funnel
+            # proxy does not strip that header. Redirect and cookie settings are explicit below,
+            # so nothing here needs X-Forwarded-*.
+            - --reverse-proxy=false
             - --cookie-name=_karen60
             - --cookie-secure=true
             - --cookie-samesite=lax
