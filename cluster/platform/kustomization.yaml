@@ -19,6 +19,7 @@ resources:
   - vaultwarden.yaml
   - uptime-kuma.yaml
   - backrest.yaml
+  - karen60.yaml
   - autokuma.yaml
   - coredns-custom.yaml
   - monitoring.yaml
