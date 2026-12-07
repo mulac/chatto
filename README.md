@@ -113,7 +113,7 @@ Vaultwarden runs in namespace `vaultwarden` on thor at `https://vault.tail1bf2c0
 Sign-in is Pocket ID (client "Vaultwarden", group `family`, PKCE) with email/password still available as a fallback.
 A Vaultwarden master password is still required after SSO. Existing accounts link on first SSO login if the email matches.
 Secret `vaultwarden/vaultwarden-oidc` (keys client-id, client-secret) is created out-of-band, never in Git.
-Sign-ups are open for the first account; they will be turned off in a follow-up once that account exists.
+Self-signup is off (`SIGNUPS_ALLOWED` and `SSO_SIGNUPS_ALLOWED` are false). Existing accounts keep working; a new person needs an organisation invite.
 The `/admin` panel is disabled (no `ADMIN_TOKEN`). No SMTP. No passwords or tokens belong in this repo.
 
 ## Uptime Kuma

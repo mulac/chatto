@@ -8,9 +8,9 @@
 #   A Vaultwarden master password is still required after SSO; it is not the SSO password.
 #   Existing accounts link on first SSO login if the email matches (SSO_SIGNUPS_MATCH_EMAIL).
 # Secret vaultwarden-oidc is created out-of-band, never in Git (keys client-id, client-secret).
-# SIGNUPS_ALLOWED is true so Calum can create the first account. Flip it to false
-# in a follow-up PR once he confirms the account exists. No ADMIN_TOKEN (the
-# /admin panel stays disabled). No SMTP. Never put passwords or tokens in Git.
+# Sign-ups are off (SIGNUPS_ALLOWED and SSO_SIGNUPS_ALLOWED are false). Existing
+# accounts keep working; a new person needs an organisation invite. No ADMIN_TOKEN
+# (the /admin panel stays disabled). No SMTP. Never put passwords or tokens in Git.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -79,7 +79,9 @@ spec:
             - name: DATA_FOLDER
               value: /data
             - name: SIGNUPS_ALLOWED
-              value: "true" # flip to false after the first account exists
+              value: "false"
+            - name: SSO_SIGNUPS_ALLOWED
+              value: "false"
             - name: TZ
               value: Europe/London
             - name: IP_HEADER
