@@ -69,7 +69,7 @@ data:
       location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
       # Public join landing page. Charset excludes dots and slashes, so this cannot
       # match /join/<code>/../... or /assets/.... Wrong codes 404 (only one dir exists).
-      location ~ ^/join/([A-Za-z0-9_-]{16,64})/?$ {
+      location ~ "^/join/([A-Za-z0-9_-]{16,64})/?$" {
         root /join-root;
         set $join_code $1;
         try_files /join/$join_code/index.html =404;
@@ -182,9 +182,11 @@ spec:
             - --cookie-expire=168h
             - --skip-provider-button=true
             - --silence-ping-logging=true
-            # Public join landing page only (same regex as the nginx location).
-            - --skip-auth-routes=GET=^/join/[A-Za-z0-9_-]{16,64}/?$
-            - --skip-auth-routes=HEAD=^/join/[A-Za-z0-9_-]{16,64}/?$
+            # Public join landing page only. Flag is singular (--skip-auth-route) in
+            # oauth2-proxy v7.15.6. The pattern must not contain a comma: that flag is a
+            # stringSlice and would split {16,64} in two. Nginx still enforces 16-64.
+            - --skip-auth-route=GET=^/join/[A-Za-z0-9_-]+/?$
+            - --skip-auth-route=HEAD=^/join/[A-Za-z0-9_-]+/?$
           env:
             - name: OAUTH2_PROXY_CLIENT_ID
               valueFrom:
