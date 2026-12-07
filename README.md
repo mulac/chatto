@@ -58,6 +58,14 @@ The ingress uses the tailnet tag `tag:k8s-funnel`, which must be in the tailnet 
 Secrets are created out-of-band, never in Git (see the header of each manifest).
 The Pocket ID ingress was tailnet-only until the first admin passkey existed; it is now on Funnel.
 
+## Karen 60 itinerary (private page)
+
+`apps/karen60`: a private static family page at `https://karen60.tail1bf2c0.ts.net` (Funnel, HTTPS 443 only), pinned to flint.
+oauth2-proxy signs people in with Pocket ID (client "Karen 60", group `family` only) and fronts nginx, which listens on loopback only.
+The content is not in this public repo. It sits on a 128Mi local-path volume and is pushed with `apps/karen60/publish.sh <site-folder>` (one command, no restart).
+Secret `karen60/karen60-oauth2-proxy` (client-id, client-secret, cookie-secret) is created out-of-band, never in Git. The Pocket ID callback is `https://karen60.tail1bf2c0.ts.net/oauth2/callback`.
+Remove it after the trip by deleting `cluster/platform/karen60.yaml` and the `karen60` namespace.
+
 ## Flux Web UI
 
 The Flux Operator Web UI runs in namespace `flux-system` at `https://flux.tail1bf2c0.ts.net` (Funnel, public; HTTPS 443 only).
