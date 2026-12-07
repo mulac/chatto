@@ -55,10 +55,16 @@
     "whatsapp": {
       "dmPolicy": "allowlist",
       // Base layer under the plugin (a plugin that fails to load fails
-      // open): rendered by sync-config.mjs from whatsapp-allowlist plus the
-      // bound numbers/groups in whatsapp-bindings. Without bindings: as before.
+      // open): rendered by sync-config.mjs from whatsapp-allowlist plus
+      // whatsapp-bindings. allowFrom = DMs: Calum's number + bound numbers.
+      // Groups (decision 7 Dec 2026): "groups" is the group allowlist (only
+      // the listed JIDs reach group handling) and groupAllowFrom ["*"] lets
+      // any member of those groups talk to the agent, @mention required.
+      // The sidecar router serves members who are not bound at the guest tier
+      // (chat only). With no group listed the policy is "disabled": an empty
+      // "groups" map would admit ALL groups in OpenClaw 2026.12.1.
       "allowFrom": "${WA_ALLOW_FROM_JSON}",
-      "groupPolicy": "allowlist",
+      "groupPolicy": "${WA_GROUP_POLICY_JSON}",
       "groupAllowFrom": "${WA_GROUP_ALLOW_FROM_JSON}",
       "groups": "${WA_GROUPS_JSON}"
     }

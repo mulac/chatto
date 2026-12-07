@@ -39,6 +39,11 @@ class FakePocket(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def idtoken_username_re():
+    import idtoken  # same rule the token issuer enforces for `sub`
+    return idtoken.USERNAME_RE.pattern
+
+
 class RouterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -88,7 +93,12 @@ class RouterTests(unittest.TestCase):
     def test_decisions(self):
         r = router.Router(self.path, TIERS, None)
         self.assertEqual(r.decide("whatsapp", "+447700900999")["action"], "reply")
-        self.assertEqual(r.decide("whatsapp", "+447700900999", "1203@g.us")["action"], "ignore")
+        # unbound group sender in a listed group: admitted as GUEST (chat only)
+        gst = r.decide("whatsapp", "+447700900999", "1203@g.us")
+        self.assertEqual((gst["admit"], gst["tier"], gst["grp"], gst["uid"], gst["bound"]),
+                         (True, "guest", "wa-g-family", None, False))
+        self.assertTrue(gst["username"].startswith("wa-guest-"))
+        self.assertRegex(gst["username"], idtoken_username_re())
         self.assertEqual(r.decide("whatsapp", "+447700900002", "9@g.us")["action"], "ignore")
         d = r.decide("whatsapp", "447700900002@s.whatsapp.net", "1203@g.us")
         self.assertEqual((d["username"], d["grp"], d["tier"]), ("karen", "wa-g-family", "family"))
@@ -96,6 +106,69 @@ class RouterTests(unittest.TestCase):
         lf = router.log_fields(d, "+447700900002", "1203@g.us")
         self.assertNotIn("karen", json.dumps(lf))
         self.assertNotIn("447700900002", json.dumps(lf))
+        lg = router.log_fields(gst, "+447700900999", "1203@g.us")
+        self.assertNotIn("447700900999", json.dumps(lg))
+        self.assertEqual((lg["tier"], lg["bound"]), ("guest", False))
+
+    def test_unbound_group_sender_is_guest_never_more(self):
+        """Decision 7 Dec 2026 (t432u/t433u): anyone in a listed group can chat, nothing else."""
+        # Pocket ID would say admin for the bound number; the unbound one never gets a lookup
+        p = router.PocketIdTiers(self.url, "test-read-key", TIERS)
+        r = router.Router(self.path, TIERS, p)
+        SEEN.clear()
+        for sender in ("+447700900999", "447700900998@s.whatsapp.net", "whatsapp:+44 7700 900997", "123456789@lid"):
+            d = r.decide("whatsapp", sender, "1203@g.us")
+            self.assertEqual((d["admit"], d["tier"], d["uid"]), (True, "guest", None), sender)
+            self.assertFalse(d["bound"])
+        self.assertEqual(SEEN, [])  # no Pocket ID lookup for unbound senders
+        # a bound sender keeps their per-person tier in the same group and in DMs
+        self.assertEqual(r.decide("whatsapp", "+447700900001", "1203@g.us")["tier"], "admin")
+        self.assertEqual(r.decide("whatsapp", "+447700900002", "1203@g.us")["tier"], "trusted")
+        self.assertEqual(r.decide("whatsapp", "+447700900001")["tier"], "admin")
+        self.assertTrue(r.decide("whatsapp", "+447700900001", "1203@g.us")["bound"])
+        # the guest subject is stable per sender, differs between senders, never holds the number
+        a1 = r.decide("whatsapp", "+447700900999", "1203@g.us")["username"]
+        a2 = r.decide("whatsapp", "447700900999@s.whatsapp.net", "1203@g.us")["username"]
+        b = r.decide("whatsapp", "+447700900998", "1203@g.us")["username"]
+        self.assertEqual(a1, a2)
+        self.assertNotEqual(a1, b)
+        self.assertNotIn("447700900999", a1)
+        # a bound username that could pose as a guest subject is not accepted
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"version": 1, "bindings": {"+447700900010": {"username": "wa-guest-abcdef0123456789"}},
+                       "groups": {"1203@g.us": {"id": "family", "enabled": True}}}, fh)
+        try:
+            self.assertEqual(router.load_config(path)[0], {})
+        finally:
+            os.remove(path)
+        # no sender at all in a group: ignored
+        self.assertEqual(r.decide("whatsapp", "", "1203@g.us")["action"], "ignore")
+        self.assertEqual(r.decide("whatsapp", None, "1203@g.us")["action"], "ignore")
+
+    def test_unlisted_group_and_unknown_dm_rejected(self):
+        r = router.Router(self.path, TIERS, None)
+        for sender in ("+447700900999", "+447700900002"):  # unbound and bound alike
+            d = r.decide("whatsapp", sender, "9@g.us")
+            self.assertEqual((d["admit"], d["action"]), (False, "ignore"))
+        d = r.decide("whatsapp", "+447700900999")  # unknown number, DM
+        self.assertEqual((d["admit"], d["action"]), (False, "reply"))
+        self.assertFalse(r.decide("web", "+447700900999", "1203@g.us")["admit"])
+
+    def test_groups_only_secret(self):
+        """whatsapp-bindings with just group IDs: no numbers, group members are guests, DMs refused."""
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"version": 1, "groups": {"1203@g.us": {"id": "family", "enabled": True}}}, fh)
+        try:
+            r = router.Router(path, TIERS, None)
+            self.assertEqual(r.users, {})
+            self.assertEqual(r.groups, {"1203@g.us": "wa-g-family"})
+            self.assertEqual(r.decide("whatsapp", "+447700900999", "1203@g.us")["tier"], "guest")
+            self.assertEqual(r.decide("whatsapp", "+447700900999")["action"], "reply")
+            self.assertEqual(r.decide("whatsapp", "+447700900999", "9@g.us")["action"], "ignore")
+        finally:
+            os.remove(path)
 
 
 if __name__ == "__main__":

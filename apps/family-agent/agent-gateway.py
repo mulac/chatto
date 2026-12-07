@@ -228,9 +228,11 @@ class Gateway:
         self.admissions[msg_id] = (d, now + ADMISSION_TTL_S)
         for k in [k for k, (_, exp) in self.recent.items() if exp < now]:
             del self.recent[k]
-        self.recent[(wa_router.wb.normalise(sender), group or "")] = (d, now + ADMISSION_TTL_S)
+        self.recent[(wa_router.sender_key(sender), group or "")] = (d, now + ADMISSION_TTL_S)
         text = body.get("text")
-        if isinstance(text, str) and self.signer is not None:
+        # Unbound group members (guests) are served but not recorded: their
+        # chat text is not published to the bus.
+        if isinstance(text, str) and self.signer is not None and d.get("bound", True):
             self._publish_inbound(d, msg_id, text[:MAX_TEXT])
         return 200, {"admit": True, "tier": d["tier"], "group": bool(d["grp"])}
 
@@ -276,7 +278,7 @@ class Gateway:
             # the latest admission for that sender in that chat.
             group = body.get("group") or ""
             group = group if isinstance(group, str) and group.endswith("@g.us") else ""
-            entry = self.recent.get((wa_router.wb.normalise(body.get("sender")), group))
+            entry = self.recent.get((wa_router.sender_key(body.get("sender")), group))
         if entry is None or entry[1] < time.time():
             return 403, {"status": "denied", "error": "no live admission for this message"}
         d = entry[0]
