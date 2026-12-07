@@ -7,7 +7,7 @@ spec:
   path: ./apps/karen60
   prune: false # never let a Git mistake delete the namespace, the content volume or the secret
   interval: 10m
-  wait: false # the pod stays pending until Secret karen60-oauth2-proxy exists (created out-of-band)
+  wait: false # Ingress hostname is provisioned by the Tailscale operator after apply
   timeout: 5m
   dependsOn:
     - name: tailscale-operator
