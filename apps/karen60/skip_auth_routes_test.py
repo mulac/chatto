@@ -3,6 +3,10 @@
 
 The invite code itself is not in this repo. These tests use fake codes that match the
 public charset and length, plus path-traversal and prefix tricks that must not match.
+
+oauth2-proxy --skip-auth-route is a comma-split stringSlice, so its pattern cannot use
+{16,64}. It allows /join/<one-or-more charset chars>. Nginx still enforces 16-64.
+
 Run: python3 apps/karen60/skip_auth_routes_test.py
 """
 from __future__ import annotations
@@ -12,15 +16,20 @@ import sys
 from pathlib import Path
 
 YAML = Path(__file__).with_name("karen60.yaml")
-SKIP_RE = re.compile(r"^/join/[A-Za-z0-9_-]{16,64}/?$")
+SKIP_RE = re.compile(r"^/join/[A-Za-z0-9_-]+/?$")
 NGINX_RE = re.compile(r"^/join/([A-Za-z0-9_-]{16,64})/?$")
 CODE = "A" * 24
-GOOD = [
+GOOD_BOTH = [
     f"/join/{CODE}",
     f"/join/{CODE}/",
     "/join/" + "aZ_-" * 4,  # 16
     "/join/" + "b" * 64,
     "/join/" + "b" * 64 + "/",
+]
+GOOD_SKIP_ONLY = [
+    "/join/short",
+    "/join/" + "x" * 15,
+    "/join/" + "x" * 15 + "/",
 ]
 BAD = [
     "/",
@@ -33,10 +42,7 @@ BAD = [
     "/oauth2/callback",
     "/join",
     "/join/",
-    "/join/short",
-    "/join/" + "x" * 15,
-    "/join/" + "x" * 15 + "/",
-    "/join/" + "x" * 65,
+    "/join/" + "x" * 65,  # nginx denies; skip-auth + would allow 65, see below
     f"/join/{CODE}/index.html",
     f"/join/{CODE}/../",
     f"/join/{CODE}/../../etc/passwd",
@@ -63,15 +69,17 @@ BAD = [
     "/join/" + "../" + ("a" * 16),
     "/foo/join/" + CODE,
 ]
+# 65-char code: skip-auth (+) allows, nginx (16-64) denies — acceptable (404 after skip).
+SKIP_ALLOWS_ALSO = ["/join/" + "x" * 65]
 
 
 def patterns_from_yaml(text: str) -> tuple[list[str], str]:
     skip = re.findall(
-        r"--skip-auth-routes=(?:GET|HEAD)=(\^/join/\[A-Za-z0-9_-\]\{16,64\}/\?\$)",
+        r"--skip-auth-route=(?:GET|HEAD)=(\^/join/\[A-Za-z0-9_-\]\+/\?\$)",
         text,
     )
     nginx = re.findall(
-        r"location ~ (\^/join/\(\[A-Za-z0-9_-\]\{16,64\}\)/\?\$)",
+        r'location ~ "?(\^/join/\(\[A-Za-z0-9_-\]\{16,64\}\)/\?\$)"',
         text,
     )
     return skip, (nginx[0] if nginx else "")
@@ -81,7 +89,7 @@ def main() -> int:
     text = YAML.read_text()
     skip, nginx = patterns_from_yaml(text)
     if len(skip) != 2:
-        print(f"expected two skip-auth-routes in yaml, found {len(skip)}: {skip}", file=sys.stderr)
+        print(f"expected two skip-auth-route in yaml, found {len(skip)}: {skip}", file=sys.stderr)
         return 1
     if not nginx:
         print("nginx location regex not found in yaml", file=sys.stderr)
@@ -96,18 +104,32 @@ def main() -> int:
         return 1
 
     failed = 0
-    for path in GOOD:
+    for path in GOOD_BOTH:
         for name, rx in (("skip", SKIP_RE), ("nginx", NGINX_RE)):
             if not rx.search(path):
                 print(f"FAIL {name} should allow {path!r}")
                 failed += 1
+    for path in GOOD_SKIP_ONLY:
+        if not SKIP_RE.search(path):
+            print(f"FAIL skip should allow {path!r}")
+            failed += 1
+        if NGINX_RE.search(path):
+            print(f"FAIL nginx should deny {path!r}")
+            failed += 1
     for path in BAD:
+        if path in SKIP_ALLOWS_ALSO:
+            if not SKIP_RE.search(path):
+                print(f"FAIL skip should allow {path!r}")
+                failed += 1
+            if NGINX_RE.search(path):
+                print(f"FAIL nginx should deny {path!r}")
+                failed += 1
+            continue
         for name, rx in (("skip", SKIP_RE), ("nginx", NGINX_RE)):
             if rx.search(path):
                 print(f"FAIL {name} should deny {path!r}")
                 failed += 1
 
-    # Decoded traversal forms after a proxy has unescaped %2e / %2f must still miss.
     decoded = [
         f"/join/{CODE}/../assets/style.css",
         f"/join/{CODE}/../",
@@ -121,7 +143,10 @@ def main() -> int:
     if failed:
         print(f"{failed} check(s) failed")
         return 1
-    print(f"ok: {len(GOOD)} allowed, {len(BAD) + len(decoded)} denied; yaml regexes match")
+    print(
+        f"ok: {len(GOOD_BOTH)} allowed by both, {len(GOOD_SKIP_ONLY)} skip-only, "
+        f"{len(BAD) + len(decoded)} otherwise denied; yaml regexes match"
+    )
     return 0
 
 
