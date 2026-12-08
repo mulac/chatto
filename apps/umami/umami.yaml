@@ -88,8 +88,41 @@ spec:
         runAsUser: 70 # alpine postgres user
         runAsGroup: 70
         fsGroup: 70
+        # local-path dirs are root-owned. Re-apply the group only when it does not match.
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # uid 70 creates PGDATA and the socket dir. initdb and the image entrypoint
+        # chmod those paths and fail with "Operation not permitted" on a mount point.
+        - name: pgdirs
+          image: docker.io/library/postgres:15-alpine@sha256:4d19eae3dfa404d597863062ea78fcf2874839e43ea13b5e04716d57aa081c2c
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /var/lib/postgresql/data/pgdata /run/postgresql
+              chmod 0700 /var/lib/postgresql/data/pgdata
+              chmod 03775 /run/postgresql
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /run
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
       containers:
         - name: postgres
           image: docker.io/library/postgres:15-alpine@sha256:4d19eae3dfa404d597863062ea78fcf2874839e43ea13b5e04716d57aa081c2c
@@ -107,8 +140,10 @@ spec:
               value: umami
             - name: POSTGRES_USER
               value: umami
+            # Subdirectory of the mount. The local-path root stays root-owned, so
+            # initdb cannot chmod it. uid 70 creates and chmods pgdata instead.
             - name: PGDATA
-              value: /var/lib/postgresql/data
+              value: /var/lib/postgresql/data/pgdata
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -117,8 +152,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            # /var/run is a symlink to /run. Mount the parent so /run/postgresql is
+            # a directory uid 70 creates, not the emptyDir mount point.
             - name: run
-              mountPath: /var/run/postgresql
+              mountPath: /run
             - name: tmp
               mountPath: /tmp
           securityContext:
@@ -414,6 +451,7 @@ spec:
             runAsUser: 70
             runAsGroup: 70
             fsGroup: 70
+            fsGroupChangePolicy: OnRootMismatch
             seccompProfile:
               type: RuntimeDefault
           containers:
@@ -425,12 +463,14 @@ spec:
                 - |
                   set -eu
                   set -o pipefail
+                  # dumps/ is created by uid 70. The local-path mount root stays root-owned.
+                  mkdir -p /backup/dumps
                   ts=$(date -u +%Y%m%dT%H%M%SZ)
-                  tmp="/backup/.umami-${ts}.sql.gz.partial"
+                  tmp="/backup/dumps/.umami-${ts}.sql.gz.partial"
                   pg_dump --no-owner --no-acl -h postgres -U umami -d umami | gzip > "$tmp"
-                  mv "$tmp" "/backup/umami-${ts}.sql.gz"
-                  ls -1t /backup/umami-*.sql.gz | tail -n +25 | xargs -r rm -f --
-                  echo "dumps kept: $(ls -1 /backup/umami-*.sql.gz | wc -l)"
+                  mv "$tmp" "/backup/dumps/umami-${ts}.sql.gz"
+                  ls -1t /backup/dumps/umami-*.sql.gz | tail -n +25 | xargs -r rm -f --
+                  echo "dumps kept: $(ls -1 /backup/dumps/umami-*.sql.gz | wc -l)"
               env:
                 - name: PGPASSWORD
                   valueFrom:
