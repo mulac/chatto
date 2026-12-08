@@ -10,6 +10,8 @@
 #   and /api/websites/<uuid>/recorder. The dashboard is not proxied.
 #   CSP keeps the existing directives and adds connect-src 'self' so the tracker can post.
 #   /, /dinner/ and /rooms/ stay on the static location / (try_files).
+# - Friday dinner orders (public, not linked from the page) are location /friday-dinner/ and
+#   /api/friday/ below. The API process is a second deployment, apps/karen60/friday.yaml.
 # - Not for after the trip: remove by deleting the Flux Kustomization in cluster/platform and the
 #   namespace (prune is off on this Kustomization, so the namespace and volume are not deleted from Git
 #   alone). Out-of-band leftovers are listed in the PR that made the site public.
@@ -43,6 +45,14 @@ data:
       default       "private, no-cache";        # HTML: always revalidate, so edits show at once
       ~^/assets/    "private, max-age=300";     # artwork, CSS, fonts: private, short-lived
     }
+    # /api/friday/ ceiling from the Friday snippet (30/min, burst 20). $remote_addr is the
+    # Tailscale funnel pod on this cluster; the visitor address is $http_x_forwarded_for
+    # (what shows up in the access log). Empty header (in-cluster) uses the connection address.
+    map $http_x_forwarded_for $friday_rl_key {
+      ""      $binary_remote_addr;
+      default $http_x_forwarded_for;
+    }
+    limit_req_zone $friday_rl_key zone=fridayapi:1m rate=30r/m;
     server {
       # Reachable from the Service / Tailscale Ingress. Reachable on the pod network, not loopback-only.
       listen 8080;
@@ -112,6 +122,27 @@ data:
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Connection "";
       }
+      # Public order form. add_header in a location replaces the server headers, so the
+      # other security headers are repeated with the same values, including connect-src 'self'.
+      location /friday-dinner/ {
+        try_files $uri $uri/index.html =404;
+        add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+        add_header Cache-Control "private, no-cache" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
+      }
+      location = /friday-dinner { return 301 /friday-dinner/; }
+      # API. Pass the funnel's client address, not $remote_addr (that is the proxy).
+      location /api/friday/ {
+        client_max_body_size 32k;
+        limit_req zone=fridayapi burst=20 nodelay;
+        proxy_pass http://karen60-friday:8787;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 15s;
+      }
       location / { try_files $uri $uri/ =404; }
     }
 ---
@@ -139,7 +170,7 @@ spec:
         # default.conf is a subPath mount, which never updates in a running pod. Changing this
         # hash rolls the pod so Flux-applied config takes effect. Keep it equal to the sha256
         # set by: python3 apps/karen60/config_test.py --update
-        lab.mulac/config-sha256: "6f41a6b382f484a7956eacfd089e4d81ebabb90a73e6aa5b918561e58d98ef6d"
+        lab.mulac/config-sha256: "8005f37a5ddd86734abff8f3fa76f46d9d2a1d2b74c14d50f4b847107ed1e11d"
     spec:
       nodeSelector:
         kubernetes.io/hostname: flint
