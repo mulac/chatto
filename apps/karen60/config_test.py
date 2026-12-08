@@ -20,8 +20,8 @@ from pathlib import Path
 YAML = Path(__file__).with_name("karen60.yaml")
 CSP = (
     "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-    "font-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; "
-    "frame-ancestors 'none'"
+    "font-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
 )
 
 
@@ -120,7 +120,22 @@ def main() -> int:
     cm = kinds[("ConfigMap", "karen60-nginx")]
     conf = cm["data"]["default.conf"]
     if CSP not in conf:
-        fail("nginx CSP is missing or drifted (need script-src 'self' and the existing directives)")
+        fail("nginx CSP is missing or drifted (need script-src 'self', connect-src 'self', and the existing directives)")
+    for needle in (
+        "location = /a/script.js",
+        "location = /a/recorder.js",
+        "location = /a/api/send",
+        "location = /a/api/record",
+        'location ~ "^/a(/api/websites/',
+        "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "absolute_redirect off;",
+        "location / { try_files $uri $uri/ =404; }",
+        "umami.umami.svc.cluster.local:80",
+    ):
+        if needle not in conf:
+            fail(f"nginx config missing {needle!r}")
+    if re.search(r"location\s+/a/\s*\{", conf):
+        fail("nginx must not proxy the whole /a/ prefix")
     for header in (
         'X-Robots-Tag "noindex, nofollow, noarchive, nosnippet"',
         'Referrer-Policy "no-referrer"',

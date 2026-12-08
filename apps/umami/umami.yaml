@@ -1,0 +1,460 @@
+# Umami 3.5.1 at https://umami.tail1bf2c0.ts.net
+# Tailnet only: do not add tailscale.com/funnel or tag:k8s-funnel. Guests never open this host.
+# The karen60 site proxies the tracker, the recorder and the collection paths under /a/.
+#
+# Images, both publicly pullable multi-arch indexes (linux/amd64 included; flint is x86_64):
+#   ghcr.io/umami-software/umami:3.5.1
+#     sha256:3a7d6bc4a873db874c0674fd38cddb2507d416dc7beccacd19e2d196d02222a0
+#   docker.io/library/postgres:15-alpine  (the version in Umami's own compose file; PG 15.20)
+#     sha256:4d19eae3dfa404d597863062ea78fcf2874839e43ea13b5e04716d57aa081c2c
+#
+# Secret umami is created out of band, never in Git. Keys, all required:
+#   POSTGRES_PASSWORD, APP_SECRET, DATABASE_URL
+# DATABASE_URL must use the same password and this host:
+#   postgresql://umami:<password>@postgres.umami.svc.cluster.local:5432/umami
+# Generate them without printing the values (do not run under set -x):
+#   pw=$(openssl rand -hex 24); kubectl -n umami create secret generic umami \
+#     --from-literal=POSTGRES_PASSWORD="$pw" \
+#     --from-literal=APP_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=DATABASE_URL="postgresql://umami:${pw}@postgres.umami.svc.cluster.local:5432/umami"; unset pw
+# The first migration seeds the login admin / umami. Change that password on first sign-in
+# at https://umami.tail1bf2c0.ts.net (Settings, profile). It is not disabled by any env var.
+#
+# DISABLE_TELEMETRY=1 and DISABLE_UPDATES=1. IP addresses are not stored; Umami hashes them
+# with APP_SECRET. TRUSTED_PROXIES is the k3s pod and service CIDRs so the visitor address
+# is taken from X-Forwarded-For (walked from the right) rather than the karen60 pod.
+# TRACKER_SCRIPT_NAME and COLLECT_API_ENDPOINT are left unset: the published script posts to
+# <script-directory>/api/send, and COLLECT_API_ENDPOINT rewrites that baked path at start.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: umami
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: umami-db
+  namespace: umami
+  annotations:
+    lab.mulac/accepted: local-path RWO on flint; Postgres data stays on one node
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: umami-dumps
+  namespace: umami
+  annotations:
+    lab.mulac/accepted: local-path RWO on flint; hourly pg_dump files stay next to the database
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: umami
+  labels:
+    app: postgres
+  annotations:
+    lab.mulac/accepted: pinned to flint because the local-path database volume lives there
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # Postgres data on a RWO volume: never two pods at once
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # alpine postgres user
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:15-alpine@sha256:4d19eae3dfa404d597863062ea78fcf2874839e43ea13b5e04716d57aa081c2c
+          imagePullPolicy: IfNotPresent
+          args:
+            - -c
+            - shared_buffers=64MB
+            - -c
+            - max_connections=20
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: umami
+            - name: POSTGRES_USER
+              value: umami
+            - name: PGDATA
+              value: /var/lib/postgresql/data
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: umami
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", "umami", "-d", "umami"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "umami", "-d", "umami"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "umami", "-d", "umami"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: umami-db
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: umami
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# Only the Umami server and the dump CronJob may open Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-from-umami
+  namespace: umami
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: umami
+        - podSelector:
+            matchLabels:
+              app: umami-backup
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: umami
+  namespace: umami
+  labels:
+    app: umami
+  annotations:
+    lab.mulac/accepted: pinned to flint with the database volume
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: umami
+  template:
+    metadata:
+      labels:
+        app: umami
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001 # image user nextjs
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: umami
+          image: ghcr.io/umami-software/umami:3.5.1@sha256:3a7d6bc4a873db874c0674fd38cddb2507d416dc7beccacd19e2d196d02222a0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: umami
+                  key: DATABASE_URL
+            - name: APP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: umami
+                  key: APP_SECRET
+            - name: DISABLE_TELEMETRY
+              value: "1"
+            - name: DISABLE_UPDATES
+              value: "1"
+            - name: TRUSTED_PROXIES
+              value: 10.42.0.0/16,10.43.0.0/16
+            - name: HOSTNAME
+              value: 0.0.0.0
+            - name: PORT
+              value: "3000"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: umami
+  namespace: umami
+spec:
+  selector:
+    app: umami
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Tailscale ingress (dashboard) and the karen60 nginx pod (tracker proxy) only.
+# Egress from every pod in this namespace is Postgres and cluster DNS only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: umami-ingress
+  namespace: umami
+spec:
+  podSelector:
+    matchLabels:
+      app: umami
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 3000
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: karen60
+          podSelector:
+            matchLabels:
+              app: karen60
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: umami-egress
+  namespace: umami
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+# https://umami.tail1bf2c0.ts.net — tailnet only. Do not add tailscale.com/funnel or tag:k8s-funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: umami
+  namespace: umami
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: umami
+      port:
+        name: http
+  tls:
+    - hosts:
+        - umami
+---
+# Hourly logical dump onto umami-dumps. Keeps the newest 24. The repo has no shared
+# pg_dump helper; lab-backup on thor is restic of host paths, not this database.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: umami-pg-dump
+  namespace: umami
+  labels:
+    app: umami-backup
+  annotations:
+    lab.mulac/accepted: pinned to flint because the local-path dump volume lives there
+spec:
+  schedule: "0 * * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: umami-backup
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: flint
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            fsGroup: 70
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-dump
+              image: docker.io/library/postgres:15-alpine@sha256:4d19eae3dfa404d597863062ea78fcf2874839e43ea13b5e04716d57aa081c2c
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  set -o pipefail
+                  ts=$(date -u +%Y%m%dT%H%M%SZ)
+                  tmp="/backup/.umami-${ts}.sql.gz.partial"
+                  pg_dump --no-owner --no-acl -h postgres -U umami -d umami | gzip > "$tmp"
+                  mv "$tmp" "/backup/umami-${ts}.sql.gz"
+                  ls -1t /backup/umami-*.sql.gz | tail -n +25 | xargs -r rm -f --
+                  echo "dumps kept: $(ls -1 /backup/umami-*.sql.gz | wc -l)"
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: umami
+                      key: POSTGRES_PASSWORD
+              volumeMounts:
+                - name: dumps
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+          volumes:
+            - name: dumps
+              persistentVolumeClaim:
+                claimName: umami-dumps
+            - name: tmp
+              emptyDir: {}

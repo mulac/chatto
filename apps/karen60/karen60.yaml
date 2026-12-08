@@ -6,6 +6,10 @@
 # - Pod: nginx only, listening on :8080, reached through the Tailscale Ingress. Namespace, Deployment
 #   and Service stay named karen60; the Funnel hostname is karen (tls.hosts).
 # - The page is noindex (X-Robots-Tag and CSP as below). It is otherwise intentionally public.
+# - Same-origin Umami under /a/ only: script.js, recorder.js, /api/send, /api/record,
+#   and /api/websites/<uuid>/recorder. The dashboard is not proxied.
+#   CSP keeps the existing directives and adds connect-src 'self' so the tracker can post.
+#   /, /dinner/ and /rooms/ stay on the static location / (try_files).
 # - Not for after the trip: remove by deleting the Flux Kustomization in cluster/platform and the
 #   namespace (prune is off on this Kustomization, so the namespace and volume are not deleted from Git
 #   alone). Out-of-band leftovers are listed in the PR that made the site public.
@@ -54,8 +58,60 @@ data:
       add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
       add_header Referrer-Policy "no-referrer" always;
       add_header X-Content-Type-Options "nosniff" always;
-      add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+      # connect-src 'self': the tracker and recorder fetch this origin.
+      add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+      # k3s kube-dns. Service CIDR 10.43.0.0/16 (the API ClusterIP is 10.43.0.1).
+      # A variable proxy_pass is resolved per request, so this pod still starts
+      # when the umami Service is not ready yet.
+      resolver 10.43.0.10 valid=10s ipv6=off;
+      resolver_timeout 5s;
+      set $umami_upstream umami.umami.svc.cluster.local:80;
       location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
+      # Umami 3.5.1 script.js posts to <script-directory>/api/send. recorder.js
+      # posts to <script-directory>/api/record and GETs /api/websites/<id>/recorder.
+      # /, /dinner/ and /rooms/ stay on the static location below.
+      location = /a/script.js {
+        proxy_pass http://$umami_upstream/script.js$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+      }
+      location = /a/recorder.js {
+        proxy_pass http://$umami_upstream/recorder.js$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+      }
+      location = /a/api/send {
+        client_max_body_size 2m;
+        proxy_pass http://$umami_upstream/api/send$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+      }
+      location = /a/api/record {
+        client_max_body_size 2m;
+        proxy_pass http://$umami_upstream/api/record$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+      }
+      location ~ "^/a(/api/websites/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/recorder)$" {
+        proxy_pass http://$umami_upstream$1$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+      }
       location / { try_files $uri $uri/ =404; }
     }
 ---
@@ -83,7 +139,7 @@ spec:
         # default.conf is a subPath mount, which never updates in a running pod. Changing this
         # hash rolls the pod so Flux-applied config takes effect. Keep it equal to the sha256
         # set by: python3 apps/karen60/config_test.py --update
-        lab.mulac/config-sha256: "62ae3e5bef01103d20eb821a9c89a254bf4ce3d0bcdb0a8ff0f543247e1c1769"
+        lab.mulac/config-sha256: "6f41a6b382f484a7956eacfd089e4d81ebabb90a73e6aa5b918561e58d98ef6d"
     spec:
       nodeSelector:
         kubernetes.io/hostname: flint

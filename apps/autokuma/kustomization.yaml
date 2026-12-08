@@ -12,5 +12,7 @@ configMapGenerator:
       - monitors/vllm.json
       - monitors/flux-ui.json
       - monitors/backrest.json
+      - monitors/karen60.json
+      - monitors/umami.json
       - monitors/thor-k3s-api.json
       - monitors/slate-ssh.json
