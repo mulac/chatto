@@ -11,6 +11,7 @@ spec:
   timeout: 5m
   dependsOn:
     - name: tailscale-operator
+    - name: holocron # Service must exist before nginx resolves the /a/ proxy
   sourceRef:
     kind: GitRepository
     name: flux-system

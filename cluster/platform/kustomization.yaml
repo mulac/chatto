@@ -20,6 +20,7 @@ resources:
   - uptime-kuma.yaml
   - backrest.yaml
   - karen60.yaml
+  - holocron.yaml
   - autokuma.yaml
   - coredns-custom.yaml
   - monitoring.yaml

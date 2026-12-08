@@ -1,0 +1,11 @@
+{
+  "type": "http",
+  "name": "Holocron",
+  "url": "https://holocron.tail1bf2c0.ts.net/",
+  "method": "GET",
+  "interval": 60,
+  "max_redirects": 10,
+  "accepted_statuscodes": [
+    "200-299"
+  ]
+}
