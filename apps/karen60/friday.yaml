@@ -1,0 +1,294 @@
+# Friday dinner order API (public, no sign-in, not linked from the itinerary).
+#
+# Process: apps/karen60/friday/friday_api.py, copied verbatim and shipped by the
+# configMapGenerator in kustomization.yaml. Python 3.9+ stdlib only. FRIDAY_STATIC
+# is intentionally unset, so this process does not serve the HTML itself; nginx does.
+#
+# Menu: the same local-path volume as the site (karen60-content, ReadWriteOnce,
+# already mounted read-write by the nginx pod on flint). RWO allows another pod on
+# that same node. Mounted read-only here at /data, which is where nginx mounts it.
+# publish.sh stores the web root at site/ on that volume and swaps the directory by
+# rename, so the file nginx serves as /friday-dinner/menu.json is
+# /data/site/friday-dinner/menu.json. A subPath mount of site/ would keep the old
+# inode after that rename. No second copy in a ConfigMap.
+#
+# Secret karen60/karen60-friday key FRIDAY_ORGANISER_KEY is created out of band,
+# never in Git. The pod will not start until it exists:
+#   kubectl -n karen60 create secret generic karen60-friday --from-literal=FRIDAY_ORGANISER_KEY="$(openssl rand -base64 24)"
+# Give the value to the organiser over a private channel. Do not commit it.
+#
+# Backup: hourly CronJob, python sqlite3 backup API (the slim image has no sqlite3
+# CLI), newest 24 snapshots on this same volume. Same shape as the openwebui and
+# health sqlite CronJobs. Not k8up, and not Backrest (that UI does not schedule
+# backups). The job is pinned to flint because the volume is local-path RWO.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: karen60-friday-data
+  namespace: karen60
+  annotations:
+    lab.mulac/accepted: local-path RWO on flint; friday order sqlite and the hourly snapshots on the same volume
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: karen60-friday
+  namespace: karen60
+  labels:
+    app: karen60-friday
+  annotations:
+    lab.mulac/accepted: pinned to flint because the sqlite volume and the RWO site volume both live there
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO sqlite volume: never two API pods at once
+  selector:
+    matchLabels:
+      app: karen60-friday
+  template:
+    metadata:
+      labels:
+        app: karen60-friday
+      annotations:
+        lab.mulac/accepted: pinned to flint because the sqlite volume and the RWO site volume both live there
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 101 # same as the nginx content volume; makes the sqlite dir writable
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: friday-api
+          # multi-arch index. flint is amd64 (child sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217).
+          image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/config/friday_api.py"]
+          ports:
+            - name: http
+              containerPort: 8787
+          env:
+            - name: FRIDAY_HOST
+              value: "0.0.0.0"
+            - name: FRIDAY_PORT
+              value: "8787"
+            - name: FRIDAY_DB
+              value: /var/lib/friday/friday.db
+            - name: FRIDAY_MENU
+              value: /data/site/friday-dinner/menu.json
+            - name: FRIDAY_ORGANISER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: karen60-friday
+                  key: FRIDAY_ORGANISER_KEY
+            # FRIDAY_STATIC is not set.
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          volumeMounts:
+            - name: code
+              mountPath: /config
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/friday
+            - name: site
+              mountPath: /data
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/friday/status
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/friday/status
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            runAsUser: 101 # uid that publish.sh writes the site files as
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 192Mi
+      volumes:
+        - name: code
+          configMap:
+            name: karen60-friday-api
+        - name: data
+          persistentVolumeClaim:
+            claimName: karen60-friday-data
+        - name: site
+          persistentVolumeClaim:
+            claimName: karen60-content
+            readOnly: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+# ClusterIP only. No Ingress and no Funnel; karen60 nginx is the only caller.
+apiVersion: v1
+kind: Service
+metadata:
+  name: karen60-friday
+  namespace: karen60
+spec:
+  selector:
+    app: karen60-friday
+  ports:
+    - name: http
+      port: 8787
+      targetPort: http
+---
+# Only the karen60 nginx pod may connect. No egress: the process reads local
+# files and serves HTTP; it does not resolve DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: karen60-friday
+  namespace: karen60
+spec:
+  podSelector:
+    matchLabels:
+      app: karen60-friday
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: karen60
+      ports:
+        - port: 8787
+          protocol: TCP
+---
+# Hourly consistent snapshot of friday.db on the same volume. Keep the newest 24.
+# Allergy notes are in the database, so the copy is mode 0600. Run now:
+#   kubectl -n karen60 create job --from=cronjob/karen60-friday-backup karen60-friday-backup-now
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: karen60-friday-backup
+  namespace: karen60
+  annotations:
+    lab.mulac/accepted: pinned to flint because the friday sqlite volume is local-path RWO there
+spec:
+  schedule: "12 * * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: karen60-friday-backup
+          annotations:
+            lab.mulac/accepted: pinned to flint because the friday sqlite volume is local-path RWO there
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: flint
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            fsGroup: 101
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-c"]
+              args:
+                - |
+                  import datetime, os, pathlib, sqlite3
+                  root = pathlib.Path("/var/lib/friday")
+                  src = root / "friday.db"
+                  if not src.is_file():
+                      raise SystemExit("no friday.db yet; nothing to back up")
+                  out = root / "backups"
+                  out.mkdir(exist_ok=True)
+                  dst = out / datetime.datetime.now(datetime.timezone.utc).strftime("friday-%Y%m%dT%H%M%SZ.db")
+                  with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as s, sqlite3.connect(dst) as d:
+                      s.backup(d)
+                  os.chmod(dst, 0o600)
+                  kept = sorted(out.glob("friday-*.db"), reverse=True)
+                  for old in kept[24:]:
+                      old.unlink()
+                  print(f"backup {dst.name} ({dst.stat().st_size} bytes); kept {min(len(kept), 24)}")
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/friday
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                runAsUser: 101
+                runAsGroup: 101
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: karen60-friday-data
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+---
+# The backup pod accepts nothing and dials nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: karen60-friday-backup
+  namespace: karen60
+spec:
+  podSelector:
+    matchLabels:
+      app: karen60-friday-backup
+  policyTypes: ["Ingress", "Egress"]

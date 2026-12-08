@@ -131,11 +131,18 @@ def main() -> int:
         "absolute_redirect off;",
         "location / { try_files $uri $uri/ =404; }",
         "umami.umami.svc.cluster.local:80",
+        "location /friday-dinner/",
+        "location /api/friday/",
+        "proxy_set_header X-Forwarded-For $http_x_forwarded_for;",
+        "proxy_pass http://karen60-friday:8787;",
     ):
         if needle not in conf:
             fail(f"nginx config missing {needle!r}")
     if re.search(r"location\s+/a/\s*\{", conf):
         fail("nginx must not proxy the whole /a/ prefix")
+    head, _, _ = conf.partition("server {")
+    if "limit_req_zone " not in head:
+        fail("limit_req_zone must sit in http context, above server {}")
     for header in (
         'X-Robots-Tag "noindex, nofollow, noarchive, nosnippet"',
         'Referrer-Policy "no-referrer"',
