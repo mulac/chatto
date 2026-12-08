@@ -153,17 +153,22 @@ def validate(body, menu):
                 out["flavours"] = fl
             person["courses"][c["id"]] = out
         person["needs_gf"] = bool(p.get("needs_gf")) and kind == "adult"  # the kids' menu has no gluten-free information
+        sides_in = p.get("sides")
+        if sides_in is None:
+            sides_in = []
+        if not isinstance(sides_in, list) or any(not isinstance(x, str) for x in sides_in):
+            raise ApiError(400, "side", "Sides must be a list.", index=i)
+        picked = []
+        for x in sides_in:
+            if x not in sides:
+                raise ApiError(400, "side", "Unknown side.", index=i)
+            if x in picked:
+                raise ApiError(400, "side", "The same side was picked twice.", index=i)
+            picked.append(x)
+        person["sides"] = [x for x in sides if x in picked]  # canonical menu order
         person["dietary"] = clean(p.get("dietary"), 300) if p.get("dietary") is not None else None  # None = keep
         people.append(person)
-    sides_out = {}
-    for sid, q in (body.get("sides") or {}).items():
-        if sid not in sides:
-            raise ApiError(400, "side", "Unknown side.")
-        if not isinstance(q, int) or isinstance(q, bool) or q < 0 or q > 10:
-            raise ApiError(400, "side", "Side quantities must be 0 to 10.")
-        if q:
-            sides_out[sid] = q
-    return {"name": name, "people": people, "sides": sides_out, "note": clean(body.get("note"), 300) if body.get("note") is not None else None}
+    return {"name": name, "people": people, "note": clean(body.get("note"), 300) if body.get("note") is not None else None}
 
 
 def store_order(body, token, menu):
@@ -264,7 +269,8 @@ class SafeWriter:
 def export_csv(menu):
     out = io.StringIO()
     w = SafeWriter(out)
-    w.writerow(["household", "person", "type", "starter", "starter_gf", "main", "main_gf", "dessert", "dessert_gf", "needs_gluten_free", "dietary_or_allergy", "household_note", "updated_at_utc"])
+    w.writerow(["household", "person", "type", "starter", "starter_gf", "main", "main_gf", "dessert", "dessert_gf", "sides", "needs_gluten_free", "dietary_or_allergy", "household_note", "updated_at_utc"])
+    side_names = {x["id"]: x["name"] for x in menu["sides"]}
     for r in all_orders():
         o = json.loads(r["payload"])
         for i, p in enumerate(o["people"]):
@@ -274,7 +280,7 @@ def export_csv(menu):
             for cid in ("starter", "main", "dessert"):
                 c = p["courses"].get(cid, {"skip": True})
                 row += [course_text(c, None) or "(skipped)", "GF" if c.get("gf") else ""]
-            row += ["YES" if p.get("needs_gf") else "", p.get("dietary", ""), o.get("note", "") if i == 0 else "", r["updated_at"]]
+            row += ["; ".join(side_names.get(x, x) for x in p.get("sides", [])), "YES" if p.get("needs_gf") else "", p.get("dietary", ""), o.get("note", "") if i == 0 else "", r["updated_at"]]
             w.writerow(row)
     return out.getvalue()
 
@@ -304,8 +310,8 @@ def tally_csv(menu):
                 counts[(cid, label)] = counts.get((cid, label), 0) + 1
                 if c.get("gf"):
                     gf_counts[(cid, label)] = gf_counts.get((cid, label), 0) + 1
-        for sid, q in o.get("sides", {}).items():
-            sides_total[sid] = sides_total.get(sid, 0) + q
+            for sid in p.get("sides", []):
+                sides_total[sid] = sides_total.get(sid, 0) + 1
     out = io.StringIO()
     w = SafeWriter(out)
     w.writerow(["course", "dish", "count", "of_which_gluten_free"])
