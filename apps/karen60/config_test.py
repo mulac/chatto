@@ -20,8 +20,8 @@ from pathlib import Path
 YAML = Path(__file__).with_name("karen60.yaml")
 CSP = (
     "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-    "font-src 'self'; script-src 'self'; connect-src 'self'; worker-src blob:; "
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "font-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
 )
 
 
@@ -120,17 +120,17 @@ def main() -> int:
     cm = kinds[("ConfigMap", "karen60-nginx")]
     conf = cm["data"]["default.conf"]
     if CSP not in conf:
-        fail("nginx CSP is missing or drifted (need script-src 'self', connect-src 'self', worker-src blob:, and the existing directives)")
+        fail("nginx CSP is missing or drifted (need script-src 'self', connect-src 'self', and the existing directives)")
     for needle in (
         "location = /a/script.js",
         "location = /a/recorder.js",
         "location = /a/api/send",
-        "location = /a/api/batch",
         "location = /a/api/record",
         'location ~ "^/a(/api/websites/',
         "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
         "absolute_redirect off;",
-        "holocron.holocron.svc.cluster.local:80",
+        "location / { try_files $uri $uri/ =404; }",
+        "umami.umami.svc.cluster.local:80",
     ):
         if needle not in conf:
             fail(f"nginx config missing {needle!r}")

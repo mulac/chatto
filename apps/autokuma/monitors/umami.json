@@ -1,7 +1,7 @@
 {
   "type": "http",
-  "name": "Holocron",
-  "url": "https://holocron.tail1bf2c0.ts.net/",
+  "name": "Umami",
+  "url": "https://umami.tail1bf2c0.ts.net/",
   "method": "GET",
   "interval": 60,
   "max_redirects": 10,
