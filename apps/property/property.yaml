@@ -1,0 +1,236 @@
+# Hestia Property Explorer API (github.com/mulac/hestia-api, private) on flint.
+# Tailnet-only HTTPS via Tailscale Ingress at https://property.tail1bf2c0.ts.net (NO Funnel).
+# Image: multi-arch, pulled from ghcr.io/mulac/hestia-api (pin exact digest once first CI image is published).
+# Secret ghcr-pull (namespace property) is created out-of-band, never in Git.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: property
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: property-data
+  namespace: property
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: property-api
+  namespace: property
+  labels:
+    app: property-api
+  annotations:
+    lab.mulac/accepted: pinned to flint because the local-path snapshot and state volume lives there (keeps thor memory free)
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO volume + SQLite state: never two pods at once
+  selector:
+    matchLabels:
+      app: property-api
+  template:
+    metadata:
+      labels:
+        app: property-api
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      imagePullSecrets: [{ name: ghcr-pull }]
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: property-api
+          # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia-api build is published
+          image: ghcr.io/mulac/hestia-api:sha-7112d6de6a3a18e2c98898389206907ddfe2cfe5@sha256:cc93bd35d130212542d4862b8d9b35c1bea44016367edc291f693fec80e8ac29
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: HESTIA_DATA_DIR
+              value: /data
+            - name: HESTIA_SNAPSHOT_DIR
+              value: /data/snapshots/current
+            - name: HESTIA_STATE_DB
+              value: /data/state/user_state.sqlite
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: property-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: property-state-backup
+  namespace: property
+spec:
+  schedule: "15 3 * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: property-state-backup
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: flint
+          imagePullSecrets: [{ name: ghcr-pull }]
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/mulac/hestia-api:sha-7112d6de6a3a18e2c98898389206907ddfe2cfe5@sha256:cc93bd35d130212542d4862b8d9b35c1bea44016367edc291f693fec80e8ac29
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-c"]
+              args:
+                - >-
+                  import datetime, glob, os, sqlite3;
+                  src = "/data/state/user_state.sqlite";
+                  os.makedirs("/data/backups", exist_ok=True);
+                  ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ");
+                  dst = f"/data/backups/user_state-{ts}.sqlite";
+                  c1 = sqlite3.connect(src); c2 = sqlite3.connect(dst);
+                  c1.backup(c2); c2.close(); c1.close();
+                  old = sorted(glob.glob("/data/backups/user_state-*.sqlite"), reverse=True)[14:];
+                  [os.remove(p) for p in old];
+                  print(f"backed up to {dst}, pruned {len(old)}")
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: property-data
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: property-api
+  namespace: property
+spec:
+  selector:
+    app: property-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxy may reach property-api in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: property-api-from-tailscale
+  namespace: property
+spec:
+  podSelector:
+    matchLabels:
+      app: property-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: property-backup-deny-ingress
+  namespace: property
+spec:
+  podSelector:
+    matchLabels:
+      app: property-state-backup
+  policyTypes: ["Ingress"]
+---
+# Tailnet-only HTTPS: https://property.tail1bf2c0.ts.net (NO Funnel / NO tag:k8s-funnel)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: property-api
+  namespace: property
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: property-api
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - property
