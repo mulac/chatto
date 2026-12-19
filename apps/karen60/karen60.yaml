@@ -1,20 +1,19 @@
-# Family itinerary for Karen's 60th (South Lodge, 9 to 13 Dec 2026): a public static page at
-# https://karen.tail1bf2c0.ts.net (Funnel, public HTTPS 443 only). No sign-in.
+# Family itinerary for Karen's 60th (South Lodge, 9 to 13 Dec 2026): a static page kept on the
+# tailnet only at https://karen60.tail1bf2c0.ts.net (Tailscale Ingress, NO Funnel). No sign-in.
 #
 # - The content is NOT in this public repo. It lives on a small local-path volume and is pushed with
 #   apps/karen60/publish.sh (one command, no restart). The volume can be rebuilt from the source folder.
-# - Pod: nginx only, listening on :8080, reached through the Tailscale Ingress. Namespace, Deployment
-#   and Service stay named karen60; the Funnel hostname is karen (tls.hosts).
-# - The page is noindex (X-Robots-Tag and CSP as below). It is otherwise intentionally public.
+# - Pod: nginx only, listening on :8080, reached through the Tailscale Ingress. Namespace, Deployment,
+#   Service and Ingress stay named karen60; the tailnet hostname is karen60 (tls.hosts).
+# - The page is noindex (X-Robots-Tag and CSP as below).
 # - Same-origin Umami under /a/ only: script.js, recorder.js, /api/send, /api/record,
 #   and /api/websites/<uuid>/recorder. The dashboard is not proxied.
 #   CSP keeps the existing directives and adds connect-src 'self' so the tracker can post.
 #   /, /dinner/ and /rooms/ stay on the static location / (try_files).
-# - Friday dinner orders (public, not linked from the page) are location /friday-dinner/ and
-#   /api/friday/ below. The API process is a second deployment, apps/karen60/friday.yaml.
-# - Not for after the trip: remove by deleting the Flux Kustomization in cluster/platform and the
-#   namespace (prune is off on this Kustomization, so the namespace and volume are not deleted from Git
-#   alone). Out-of-band leftovers are listed in the PR that made the site public.
+# - Friday dinner orders are location /friday-dinner/ and /api/friday/ below. The API process is a
+#   second deployment, apps/karen60/friday.yaml.
+# - Remove by deleting the Flux Kustomization in cluster/platform and the namespace (prune is off on
+#   this Kustomization, so the namespace and volume are not deleted from Git alone).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -262,20 +261,15 @@ spec:
       ports:
         - port: 8080
 ---
-# https://karen.tail1bf2c0.ts.net (Funnel, public, no sign-in).
+# Tailnet-only HTTPS: https://karen60.tail1bf2c0.ts.net (no Funnel, no Funnel tag).
 # The Ingress object stays named karen60 because this app's Flux Kustomization has prune: false
-# (to protect the namespace and content volume). Changing tls.hosts updates the Funnel hostname
-# on the same object; a rename would leave the old Ingress in place.
-# tag:k8s-funnel is the tag the tailnet policy already allows for Funnel.
+# (to protect the namespace and content volume). Changing tls.hosts updates the hostname on the
+# same object; a rename would leave the old Ingress in place.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: karen60
   namespace: karen60
-  annotations:
-    tailscale.com/tags: tag:k8s-funnel
-    tailscale.com/funnel: "true"
-    lab.mulac/accepted: Funnel is intended; the itinerary is a public family page at karen.tail1bf2c0.ts.net (noindex)
 spec:
   ingressClassName: tailscale
   defaultBackend:
@@ -285,4 +279,4 @@ spec:
         name: http
   tls:
     - hosts:
-        - karen
+        - karen60

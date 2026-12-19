@@ -60,7 +60,7 @@ The Pocket ID ingress was tailnet-only until the first admin passkey existed; it
 
 ## Karen 60 itinerary (private page)
 
-`apps/karen60`: a private static family page at `https://karen60.tail1bf2c0.ts.net` (Funnel, HTTPS 443 only), pinned to flint.
+`apps/karen60`: the Karen's 60th family itinerary, a static page on the tailnet only at `https://karen60.tail1bf2c0.ts.net` (Tailscale Ingress, no Funnel), pinned to flint.
 oauth2-proxy signs people in with Pocket ID (client "Karen 60", group `family` only) and fronts nginx, which listens on loopback only.
 The content is not in this public repo. It sits on a 128Mi local-path volume and is pushed with `apps/karen60/publish.sh <site-folder>` (one command, no restart).
 Secret `karen60/karen60-oauth2-proxy` (client-id, client-secret, cookie-secret) is created out-of-band, never in Git. The Pocket ID callback is `https://karen60.tail1bf2c0.ts.net/oauth2/callback`.

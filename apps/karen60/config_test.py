@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Checks the public karen60 itinerary manifest.
+"""Checks the tailnet-only karen60 itinerary manifest.
 
-The site is public at https://karen.tail1bf2c0.ts.net (Funnel). oauth2-proxy and the
-/join landing page must be gone. The Ingress object stays named karen60 (Flux prune is
-off) but tls.hosts must be karen only.
+The site is on the tailnet only at https://karen60.tail1bf2c0.ts.net (Tailscale Ingress,
+no Funnel). oauth2-proxy and the /join landing page must be gone. The Ingress object
+stays named karen60 (Flux prune is off) and tls.hosts must be karen60 only.
 
 Also checks the pod-template annotation lab.mulac/config-sha256 equals the hash of the
 karen60-nginx ConfigMap default.conf, so a config edit always rolls the pod.
@@ -98,14 +98,17 @@ def main() -> int:
 
     ing = kinds[("Ingress", "karen60")]
     hosts = [h for t in ing["spec"].get("tls") or [] for h in t.get("hosts") or []]
-    if hosts != ["karen"]:
-        fail(f"Ingress tls.hosts must be exactly [karen], found {hosts}")
-    if "karen60.tail1bf2c0.ts.net" in text:
-        fail("old Funnel hostname karen60.tail1bf2c0.ts.net still appears")
-    if 'tailscale.com/funnel: "true"' not in text and "tailscale.com/funnel: 'true'" not in text:
-        # yaml dump may have changed quotes; check parsed
-        if str(ing["metadata"].get("annotations", {}).get("tailscale.com/funnel")).lower() not in ("true", "1"):
-            fail("Ingress must keep tailscale.com/funnel")
+    if hosts != ["karen60"]:
+        fail(f"Ingress tls.hosts must be exactly [karen60], found {hosts}")
+    if ing["spec"].get("ingressClassName") != "tailscale":
+        fail("Ingress ingressClassName must be tailscale")
+    anns = ing["metadata"].get("annotations") or {}
+    if "tailscale.com/funnel" in anns or "tailscale.com/funnel" in text:
+        fail("Ingress must NOT enable tailscale.com/funnel (tailnet only)")
+    if "tag:k8s-funnel" in str(anns.get("tailscale.com/tags", "")):
+        fail("Ingress must not carry the Funnel tag tag:k8s-funnel")
+    if ing["spec"].get("rules"):
+        fail("Ingress must use defaultBackend only, found rules")
 
     svc = kinds[("Service", "karen60")]
     tp = svc["spec"]["ports"][0]["targetPort"]
@@ -162,7 +165,7 @@ def main() -> int:
     if failed:
         print(f"{failed} check(s) failed", file=sys.stderr)
         return 1
-    print("ok: public nginx-only manifest, hostname karen, config hash matches")
+    print("ok: tailnet-only nginx manifest, hostname karen60, no Funnel, config hash matches")
     return 0
 
 
