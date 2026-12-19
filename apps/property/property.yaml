@@ -1,6 +1,6 @@
-# Hestia Property Explorer API (github.com/mulac/hestia-api, private) on flint.
+# Hestia Property Explorer API (github.com/mulac/hestia, private) on flint.
 # Tailnet-only HTTPS via Tailscale Ingress at https://property.tail1bf2c0.ts.net (NO Funnel).
-# Image: multi-arch, pulled from ghcr.io/mulac/hestia-api (pin exact digest once first CI image is published).
+# Image: multi-arch, pulled from ghcr.io/mulac/hestia (pin exact digest once first CI image is published).
 # Secret ghcr-pull (namespace property) is created out-of-band, never in Git.
 apiVersion: v1
 kind: Namespace
@@ -54,8 +54,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: property-api
-          # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia-api build is published
-          image: ghcr.io/mulac/hestia-api:sha-9b9126c0db984b64abdce2c49f11deb06769bacd@sha256:a012bbd90b01870dbbcbffbd3c2d797708c000633376d4ee996f0386e7eece51
+          # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
+          image: ghcr.io/mulac/hestia:sha-089dccfaad5e64c1d1cfd37935c589c0a10f1422@sha256:3d895be2fb059670b863c08b31246a55ec1e55b97378384eaffbc560f422429f
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -137,7 +137,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia-api:sha-9b9126c0db984b64abdce2c49f11deb06769bacd@sha256:a012bbd90b01870dbbcbffbd3c2d797708c000633376d4ee996f0386e7eece51
+              image: ghcr.io/mulac/hestia:sha-089dccfaad5e64c1d1cfd37935c589c0a10f1422@sha256:3d895be2fb059670b863c08b31246a55ec1e55b97378384eaffbc560f422429f
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
