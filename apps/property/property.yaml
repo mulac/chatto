@@ -55,7 +55,7 @@ spec:
       containers:
         - name: property-api
           # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
-          image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
+          image: ghcr.io/mulac/hestia:sha-0b4111eda77524e6e8d3ec5153f70476fcccf74a@sha256:2ed20cc490f73e98cb274073beceb3aef96f113af0f40184c61eff4074a99bdf
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -137,7 +137,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
+              image: ghcr.io/mulac/hestia:sha-0b4111eda77524e6e8d3ec5153f70476fcccf74a@sha256:2ed20cc490f73e98cb274073beceb3aef96f113af0f40184c61eff4074a99bdf
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
@@ -213,7 +213,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: sweep
-              image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
+              image: ghcr.io/mulac/hestia:sha-0b4111eda77524e6e8d3ec5153f70476fcccf74a@sha256:2ed20cc490f73e98cb274073beceb3aef96f113af0f40184c61eff4074a99bdf
               imagePullPolicy: IfNotPresent
               command: ["python", "-m", "app.scraper.cron"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
