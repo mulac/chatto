@@ -55,7 +55,7 @@ spec:
       containers:
         - name: property-api
           # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
-          image: ghcr.io/mulac/hestia:sha-faaad5e001a406689214cbcb99c3408441ac9dad@sha256:de9ac0c5e658fce4a7652465c1b2c6e54079eda56da73b3615dfe398bd3d58ed
+          image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -137,7 +137,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia:sha-faaad5e001a406689214cbcb99c3408441ac9dad@sha256:de9ac0c5e658fce4a7652465c1b2c6e54079eda56da73b3615dfe398bd3d58ed
+              image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
@@ -174,6 +174,93 @@ spec:
                 claimName: property-data
             - name: tmp
               emptyDir: {}
+---
+# Nightly listing sweep: Rightmove index + multi-portal (curl_cffi) + dedupe, then atomically
+# swaps /data/state/live_listings.sqlite which property-api reads per request.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: property-listing-sweep
+  namespace: property
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 14400
+      ttlSecondsAfterFinished: 172800
+      template:
+        metadata:
+          labels:
+            app: property-listing-sweep
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: flint
+          imagePullSecrets: [{ name: ghcr-pull }]
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sweep
+              image: ghcr.io/mulac/hestia:sha-7f05cd94accdc4d3099b4d336ca928e2c69d2ab1@sha256:48d4fc6f4e09227099edf9e2522be250c98b906bb2c5b373be6ea3ec58e184ab
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "app.scraper.cron"]
+              args: ["--region", "all", "--pages", "2", "--include-residential"]
+              env:
+                - name: HESTIA_DATA_DIR
+                  value: /data
+                - name: HESTIA_SNAPSHOT_DIR
+                  value: /data/snapshots/current
+                - name: HESTIA_SCRAPER_DIR
+                  value: /data/state/scraper
+                - name: HESTIA_LIVE_LISTINGS_DB
+                  value: /data/state/live_listings.sqlite
+                - name: HOME
+                  value: /tmp
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: property-data
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: property-listing-sweep-deny-ingress
+  namespace: property
+spec:
+  podSelector:
+    matchLabels:
+      app: property-listing-sweep
+  policyTypes: ["Ingress"]
 ---
 apiVersion: v1
 kind: Service
