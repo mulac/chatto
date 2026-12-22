@@ -55,7 +55,7 @@ spec:
       containers:
         - name: property-api
           # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
-          image: ghcr.io/mulac/hestia:sha-4d39c1a3516bbf6440df25ee3f770af0c8d0b1f8@sha256:5a17adefc6b2b4438d10ae1e09121a24f0b700383fb87c5395b64a3b5cc09f74
+          image: ghcr.io/mulac/hestia:sha-e93ef11878de0090f65793e777ed42d2c331a8a9@sha256:4b8c364e133f4872c5bc6592679f3431aab13aa227e60874921aeba000fa1633
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -74,10 +74,11 @@ spec:
               mountPath: /tmp
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 5
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
           livenessProbe:
             httpGet:
               path: /healthz
@@ -137,7 +138,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia:sha-4d39c1a3516bbf6440df25ee3f770af0c8d0b1f8@sha256:5a17adefc6b2b4438d10ae1e09121a24f0b700383fb87c5395b64a3b5cc09f74
+              image: ghcr.io/mulac/hestia:sha-e93ef11878de0090f65793e777ed42d2c331a8a9@sha256:4b8c364e133f4872c5bc6592679f3431aab13aa227e60874921aeba000fa1633
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
@@ -213,7 +214,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: sweep
-              image: ghcr.io/mulac/hestia:sha-4d39c1a3516bbf6440df25ee3f770af0c8d0b1f8@sha256:5a17adefc6b2b4438d10ae1e09121a24f0b700383fb87c5395b64a3b5cc09f74
+              image: ghcr.io/mulac/hestia:sha-e93ef11878de0090f65793e777ed42d2c331a8a9@sha256:4b8c364e133f4872c5bc6592679f3431aab13aa227e60874921aeba000fa1633
               imagePullPolicy: IfNotPresent
               command: ["python", "-m", "app.scraper.cron"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
