@@ -21,6 +21,7 @@ resources:
   - backrest.yaml
   - karen60.yaml
   - property.yaml
+  - alpholio.yaml
   - umami.yaml
   - autokuma.yaml
   - coredns-custom.yaml

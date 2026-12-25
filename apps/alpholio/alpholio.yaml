@@ -1,0 +1,166 @@
+# Alpholio portfolio ledger (github.com/mulac/alpholio) on flint.
+# Tailnet-only HTTPS via Tailscale Ingress at https://alpholio.tail1bf2c0.ts.net (NO Funnel).
+# Image: multi-arch, ghcr.io/mulac/alpholio is publicly pullable, so no ghcr-pull secret is needed.
+# Secret alpholio-secrets (namespace alpholio) is optional and created out-of-band by Calum, never in Git.
+# Keys (env var names): TRADING212_ISA_API_KEY, TRADING212_ISA_SECRET_KEY,
+#   TRADING212_INVEST_API_KEY, TRADING212_INVEST_SECRET_KEY,
+#   optional MONZO_CLIENT_ID, MONZO_CLIENT_SECRET, MONZO_ACCOUNT_ID,
+#   optional IBKR_FLEX_TOKEN, IBKR_FLEX_QUERY_ID, IBKR_ACCOUNT_ID,
+#   optional SYNC_ACCOUNTS (comma-separated isa,invest,monzo,ibkr), SYNC_INTERVAL (seconds).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: alpholio
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alpholio-data
+  namespace: alpholio
+  annotations:
+    lab.mulac/accepted: local-path RWO volume pinned to flint with the pod, same as property
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alpholio
+  namespace: alpholio
+  labels:
+    app: alpholio
+  annotations:
+    lab.mulac/accepted: pinned to flint because the local-path ledger volume lives there (keeps thor memory free)
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # RWO volume + SQLite ledger: never two pods at once
+  selector:
+    matchLabels:
+      app: alpholio
+  template:
+    metadata:
+      labels:
+        app: alpholio
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alpholio
+          image: ghcr.io/mulac/alpholio:sha-f519b40fa99ace459d490a64cb48a61f34e8ce40@sha256:41d07bd9142996bf307882124b77f0e3da6a2d572d03ed405367f816a972a43c
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DB
+              value: /data/alpholio.sqlite
+            - name: MONZO_TOKEN_FILE
+              value: /data/monzo.json
+            - name: ALPHOLIO_HOST
+              value: 0.0.0.0
+            - name: ALPHOLIO_PORT
+              value: "8080"
+            - name: HOME
+              value: /tmp
+          envFrom:
+            - secretRef:
+                name: alpholio-secrets
+                optional: true # pod starts before Calum creates the provider credentials
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 96Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: alpholio-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alpholio
+  namespace: alpholio
+spec:
+  selector:
+    app: alpholio
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Only the Tailscale ingress proxy may reach alpholio in-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alpholio-from-tailscale
+  namespace: alpholio
+spec:
+  podSelector:
+    matchLabels:
+      app: alpholio
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8080
+---
+# Tailnet-only HTTPS: https://alpholio.tail1bf2c0.ts.net (NO Funnel / NO tag:k8s-funnel)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alpholio
+  namespace: alpholio
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: alpholio
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - alpholio
