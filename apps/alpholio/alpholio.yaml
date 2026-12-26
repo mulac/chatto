@@ -60,7 +60,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: alpholio
-          image: ghcr.io/mulac/alpholio:sha-176faac51438f088174fded0f9279c50ea904531@sha256:32978253ef37dbed050788ca0d279cbf5060fc400cdcea50d2cd4df94e958205
+          image: ghcr.io/mulac/alpholio:sha-3528f030a14e4a08c536f52fc8831dd249291642@sha256:35b0b767161a00b0dd60eb21ccb4451671cbc9aa463c0c3c20adf7e0d15872aa
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
