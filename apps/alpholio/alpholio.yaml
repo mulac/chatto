@@ -60,7 +60,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: alpholio
-          image: ghcr.io/mulac/alpholio:sha-bb6e1c532d990b87e219ac871587f1dc2c993679@sha256:ae9e33f5bd3c53fa7347a37f2055604718e47583e51ccd2c90bf367851fb2c48
+          image: ghcr.io/mulac/alpholio:sha-e0f49724f4525b6cf3b072dc7c143902e2e43390@sha256:f3953dea0f2ef18baf6fcd64149736791737e6189d947cab8580e04d6726fbb4
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -152,7 +152,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/alpholio:sha-bb6e1c532d990b87e219ac871587f1dc2c993679@sha256:ae9e33f5bd3c53fa7347a37f2055604718e47583e51ccd2c90bf367851fb2c48
+              image: ghcr.io/mulac/alpholio:sha-e0f49724f4525b6cf3b072dc7c143902e2e43390@sha256:f3953dea0f2ef18baf6fcd64149736791737e6189d947cab8580e04d6726fbb4
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
