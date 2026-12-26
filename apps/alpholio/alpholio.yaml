@@ -56,11 +56,12 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: alpholio
-          image: ghcr.io/mulac/alpholio:sha-e28fbe6917e6d1a8d164eecdf996c31307605535@sha256:c8fa6813c9ac683b91561e2b62b7554621d1a7f664befc20e8cf73e4c200e76f
+          image: ghcr.io/mulac/alpholio:sha-063d3025df144d0a3375bb03f9b59de7d847c3fb@sha256:54f4344b2fc37f76e8f99ccd760f2e9d798e1d06b86903fb0168914400a301ed
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -152,7 +153,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/alpholio:sha-e28fbe6917e6d1a8d164eecdf996c31307605535@sha256:c8fa6813c9ac683b91561e2b62b7554621d1a7f664befc20e8cf73e4c200e76f
+              image: ghcr.io/mulac/alpholio:sha-063d3025df144d0a3375bb03f9b59de7d847c3fb@sha256:54f4344b2fc37f76e8f99ccd760f2e9d798e1d06b86903fb0168914400a301ed
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
