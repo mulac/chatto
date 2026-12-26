@@ -116,6 +116,87 @@ spec:
         - name: tmp
           emptyDir: {}
 ---
+# Nightly online SQLite backup of the ledger into /data/backups on the same PVC,
+# keeping the newest 14. Mirrors property-state-backup, 5 minutes later.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: alpholio-state-backup
+  namespace: alpholio
+spec:
+  schedule: "20 3 * * *"
+  timeZone: Europe/London
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: alpholio-state-backup
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: flint
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/mulac/alpholio:sha-3528f030a14e4a08c536f52fc8831dd249291642@sha256:35b0b767161a00b0dd60eb21ccb4451671cbc9aa463c0c3c20adf7e0d15872aa
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-c"]
+              args:
+                - >-
+                  import datetime, glob, os, sqlite3;
+                  src = "/data/alpholio.sqlite";
+                  os.makedirs("/data/backups", exist_ok=True);
+                  ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ");
+                  dst = f"/data/backups/alpholio-{ts}.sqlite";
+                  tmp = dst + ".tmp";
+                  os.umask(0o077);
+                  c1 = sqlite3.connect(f"file:{src}?mode=ro", uri=True); c2 = sqlite3.connect(tmp);
+                  c1.backup(c2); c2.close(); c1.close();
+                  os.chmod(tmp, 0o600);
+                  os.replace(tmp, dst);
+                  old = sorted(glob.glob("/data/backups/alpholio-*.sqlite"), reverse=True)[14:];
+                  [os.remove(p) for p in old];
+                  print(f"backed up to {dst}, pruned {len(old)}")
+              env:
+                - name: HOME
+                  value: /tmp
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: alpholio-data
+            - name: tmp
+              emptyDir: {}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -147,6 +228,17 @@ spec:
               kubernetes.io/metadata.name: tailscale
       ports:
         - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alpholio-backup-deny-ingress
+  namespace: alpholio
+spec:
+  podSelector:
+    matchLabels:
+      app: alpholio-state-backup
+  policyTypes: ["Ingress"]
 ---
 # Tailnet-only HTTPS: https://alpholio.tail1bf2c0.ts.net (NO Funnel / NO tag:k8s-funnel)
 apiVersion: networking.k8s.io/v1
