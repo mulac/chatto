@@ -36,6 +36,5 @@ resources:
   - registry-proxy.yaml
   - agent-bus.yaml
   - gvisor.yaml
-  - arrivegrid-staging.yaml
   - ../../sources
 
