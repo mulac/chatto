@@ -25,4 +25,4 @@ roleRef:
 subjects:
   - kind: Group
     apiGroup: rbac.authorization.k8s.io
-    name: tag:codex-hestia
+    name: tag:codex

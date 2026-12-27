@@ -6,7 +6,7 @@ a writable local-path claim. There is no Service, host mount or dataset mount.
 NetworkPolicy requests isolation in both directions. Confirm enforcement on
 the cluster. The 4 GiB storage request is **not a filesystem quota**.
 
-The private Tailscale Kubernetes proxy supplies group `tag:codex-hestia`.
+Access requires the private Tailscale Kubernetes proxy to supply group `tag:codex`.
 Every caller in that group can run arbitrary commands as UID 10001 in this
 one container and read, change or remove anything in the staging volume.
 Keep unrelated data and credentials out. Never reuse the pod name for another
