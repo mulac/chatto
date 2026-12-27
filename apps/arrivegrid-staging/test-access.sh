@@ -2,7 +2,7 @@
 # Use an isolated test API with impersonation rights. No resources are changed.
 set -euo pipefail
 k=${KUBECTL:-kubectl}
-group=tag:codex-hestia
+group=tag:codex
 ns=arrivegrid-staging
 check() {
   local expected=$1 result status=0
@@ -27,4 +27,5 @@ for verb in get create; do
   check no "$verb" pods --subresource=exec
   ns=default check no "$verb" pods/inbox-0 --subresource=exec
   group=other check no "$verb" pods/inbox-0 --subresource=exec
+  group=tag:codex-hestia check no "$verb" pods/inbox-0 --subresource=exec
 done
