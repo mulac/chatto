@@ -130,7 +130,7 @@ metadata:
 spec:
   interval: 30m
   releaseName: lab-hestia
-  # Remains suspended until a dedicated GitHub credential secret and live isolation canary are ready.
+  # Remains suspended until the shared GitHub App Secret and live isolation canary are ready.
   suspend: true
   dependsOn:
     - name: arc-controller
@@ -140,7 +140,7 @@ spec:
     name: arc-runner-set
   values:
     githubConfigUrl: https://github.com/mulac/hestia
-    githubConfigSecret: hestia-arc-github-auth
+    githubConfigSecret: mulac-arc-github-auth
     runnerScaleSetName: lab-hestia
     minRunners: 0
     maxRunners: 1
