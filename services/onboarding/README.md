@@ -79,3 +79,10 @@ Hestia is Tailnet-only. Pocket ID is Funnel-exposed. A phone on cellular without
 2. Record OS, browser and whether WhatsApp opened an embedded browser. If passkeys are unavailable, open the **original message link** in system Safari or Chrome before signup. Check the invitation remains unused. Never copy a stripped address bar URL or transfer cookies.
 3. Enter a test first name. Record actual platform authenticator and biometric/PIN method. Cancel creation and retry in the same browser. Verify one new Pocket subject, no pre-enrollment application access and a new challenge. If the in-app session was already created and cannot transfer, stop and use provider recovery.
 4. Count stock consent, Sign in and passkey prompts. Confirm OIDC returns to the exact Hestia callback, lands in the workspace and verifies the expected subject and group. Check returning login, account switch, local logout, revoked links and replay. Record redacted outcomes only. Remove disposable fixtures after review.
+
+## Later property promotion
+
+[Offline preparation and drill](promotion/README.md) produce a separate, auth-off
+promotion patch only after the compatible Hestia release is available. No live
+manifest depends on this directory. Do not change just the image tags or just
+the nightly command.
