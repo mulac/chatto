@@ -1,5 +1,6 @@
 """Disposable local integration only. Run as a script with the Hestia checkout on PYTHONPATH."""
 
+import os
 import secrets
 import subprocess as sp
 import time
@@ -23,13 +24,22 @@ container = (
             "-p",
             "127.0.0.1:9143:1411",
             "-e",
+            "UI_CONFIG_DISABLED=true",
+            "-e",
+            "REQUIRE_USER_EMAIL=false",
+            "-e",
             "APP_URL=" + issuer,
             "-e",
-            "STATIC_API_KEY=" + key,
+            "STATIC_API_KEY",
             "-e",
-            "ENCRYPTION_KEY=" + secrets.token_hex(16),
+            "ENCRYPTION_KEY",
             "ghcr.io/pocket-id/pocket-id:v2.19.3",
-        ]
+        ],
+        env={
+            **os.environ,
+            "STATIC_API_KEY": key,
+            "ENCRYPTION_KEY": secrets.token_hex(16),
+        },
     )
     .decode()
     .strip()
@@ -85,15 +95,18 @@ try:
         callbackURLs=[app + "/auth/callback"],
         pkceEnabled=True,
         skipConsent=True,
+        requiresReauthentication=True,
         isGroupRestricted=True,
     )["id"]
     secret = post("oidc/clients/" + client + "/secrets")["secret"]
-    print("configured")
+    assert any(
+        v["key"] == "requireUserEmail" and v["value"] == "false"
+        for v in p.get("/api/application-configuration").json()
+    )
     p.put(
         "/api/oidc/clients/" + client + "/allowed-user-groups",
         json={"userGroupIds": [group]},
     ).raise_for_status()
-    import os
     import ssl
     import tempfile
     import threading
@@ -158,7 +171,9 @@ try:
             stack.callback(th.join, 3)
             stack.callback(setattr, server, "should_exit", True)
 
-        cfg = join.Settings(issuer, app, UUID(group), td + "/db", key)
+        cfg = join.Settings(
+            issuer, app, UUID(group), td + "/db", key, first_name_only=True
+        )
         service = join.build(
             cfg,
             transport=httpx.HTTPTransport(
@@ -179,13 +194,13 @@ try:
             elif req.url.path.startswith(join.ROOT):
                 return await service(scope, receive, send)
             else:
-                async with httpx.AsyncClient(trust_env=False) as c:
+                async with httpx.AsyncClient(trust_env=False, verify=False) as c:
                     upstream = await c.request(
                         req.method,
                         "http://127.0.0.1:9143"
                         + req.url.path
                         + ("?" + req.url.query if req.url.query else ""),
-                        headers=req.headers.raw,
+                        headers={**req.headers, "accept-encoding": "identity"},
                         content=await req.body(),
                     )
                     resp = Response(upstream.content, upstream.status_code)
@@ -231,7 +246,7 @@ try:
         page = browser.new_page(ignore_https_errors=True)
         cdp = page.context.new_cdp_session(page)
         cdp.send("WebAuthn.enable")
-        cdp.send(
+        device = cdp.send(
             "WebAuthn.addVirtualAuthenticator",
             {
                 "options": {
@@ -245,6 +260,9 @@ try:
             },
         )
         assert page.request.get(app + "/").status == 401
+        page.route(
+            app + "/api/v1/**", lambda route: route.abort()
+        )  # no map fixture, APIRequestContext checks profiles directly
         page.goto(url)
         assert admin.get("/invitations").json()[0]["status"] == "active"
 
@@ -255,7 +273,7 @@ try:
     return [r.status,await r.json()]}""",
                 [action, body],
             )
-            print(action, result[0])
+            print(action, result[0], result[1].get("detail", ""))
             return result
 
         revoked = admin.post("/invitations").json()
@@ -266,26 +284,29 @@ try:
         assert call("inspect")[0] == 410
         page.goto(url)
         assert call("inspect")[0] == 200
-        assert (
-            call(
-                "signup",
-                dict(username="fixture", firstName="Test", email="a@example.invalid"),
-            )[0]
-            == 409
-        )
-        assert call("inspect")[0] == 200
-        assert (
-            call(
-                "signup",
-                dict(
-                    username="guest",
-                    firstName="Test",
-                    lastName="Member",
-                    email="guest@example.invalid",
-                ),
-            )[0]
-            == 201
-        )
+        assert call("inspect")[1]["emailRequired"] is False
+        assert call("signup", {"firstName": "Test"})[0] == 201
+        me = page.request.get(issuer + "/api/users/me").json()
+        assert not me["email"] and me["username"].startswith("guest")
+        assert me["firstName"] == "Test"
+        # Both a direct start and a browser which removes prompt must hit provider reauthentication.
+        for strip in (False, True):
+            if strip:
+                r = page.request.get(app + "/auth/start", max_redirects=0)
+                page.goto(r.headers["location"].replace("&prompt=login", ""))
+            else:
+                page.goto(app + "/auth/start")
+            assert page.url.startswith(issuer + "/interaction")
+            with page.expect_response(
+                lambda r: r.url == issuer + "/api/webauthn/reauthenticate",
+                timeout=10000,
+            ) as challenge:
+                page.get_by_role("button", name="Sign in", exact=True).click()
+            print("reauthentication", challenge.value.status)
+            assert challenge.value.status in (400, 401)
+            assert page.request.get(app + "/auth/session").status == 401
+            print("Pre-enrollment blocked", strip)
+        page.goto(url)
         assert call("resume")[1]["next"] == "passkey"
         assert (
             page.evaluate("""async ()=>{const r=await fetch('/api/webauthn/register/start');
@@ -296,23 +317,51 @@ try:
             == "AbortError"
         )
         assert call("resume")[1]["next"] == "passkey"
-        assert (
-            page.evaluate("""async()=>{const r=await fetch('/api/webauthn/register/start');let x=await r.json();
+
+        def enroll():
+            assert (
+                page.evaluate("""async()=>{const r=await fetch('/api/webauthn/register/start');let x=await r.json();
   const publicKey=PublicKeyCredential.parseCreationOptionsFromJSON(x);
   let cred=await navigator.credentials.create({publicKey});
   let f=await fetch('/api/webauthn/register/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cred.toJSON())});
   return f.status}""")
-            == 200
-        )
+                == 200
+            )
+
+        enroll()
         dest = call("resume")[1]["signIn"]
         assert call("inspect")[0] == 410
         assert sorted(v["status"] for v in admin.get("/invitations").json()) == [
             "revoked",
             "used",
         ]
-        for i in range(2):
+        # Pocket limits reauthentication to five requests plus one every ten seconds.
+        # Each stock interaction can spend two (recent-session check and assertion).
+        for i in range(3):
+            if i:
+                time.sleep(21)
+            if i == 2:
+                page.goto(admin.post("/invitations").json()["url"])
+                assert call("signup", {"firstName": "Other"})[0] == 409
+                assert (
+                    page.evaluate(
+                        "async()=> (await fetch('/api/webauthn/logout',{method:'POST'})).status"
+                    )
+                    == 204
+                )
+                assert page.request.get(issuer + "/api/users/me").status == 401
+                cdp.send(
+                    "WebAuthn.clearCredentials",
+                    {"authenticatorId": device["authenticatorId"]},
+                )
+                assert call("signup", {"firstName": "Other", "email": ""})[0] == 201
+                second = page.request.get(issuer + "/api/users/me").json()
+                assert second["username"] != me["username"] and not second["email"]
+                enroll()
+                assert call("resume")[1]["signIn"] == dest
             page.goto(dest)
-            page.wait_for_url(app + "/", timeout=10000)
+            page.get_by_role("button", name="Sign in", exact=True).click(timeout=15000)
+            page.wait_for_url(app + "/", timeout=20000)
             assert page.url == app + "/"
             res = page.request.get(app + "/auth/session")
             print(res.status, res.json().keys())
@@ -320,8 +369,10 @@ try:
             assert res.json()["issuer"] == issuer and res.json()["authorized"]
             if i == 0:
                 subject = res.json()["subject"]
-            else:
+            elif i == 1:
                 assert res.json()["subject"] == subject
+            else:
+                assert subject != res.json()["subject"] == second["id"]
             assert page.request.get(app + "/api/v1/profiles").status == 200
             assert (
                 page.request.post(app + "/auth/logout", headers={"Origin": app}).status
@@ -335,7 +386,10 @@ try:
             json={"userGroupIds": [other]},
         ).raise_for_status()
         page.goto(dest)
-        page.wait_for_timeout(1200)
+        print("Restricted path", page.url.split("?")[0])
+        assert page.url.startswith(
+            issuer + "/interaction/error"
+        ) or page.url.startswith(app + "/auth/callback")
         assert page.request.get(app + "/auth/session").status == 401
         print("Provider restricted to other group: no Hestia session")
 finally:

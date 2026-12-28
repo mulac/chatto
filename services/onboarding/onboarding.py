@@ -30,6 +30,7 @@ class Settings:
     group: UUID
     database: str
     credential: str
+    first_name_only: bool = False
 
     def __post_init__(self):
         for url in (self.issuer, self.hestia):
@@ -137,10 +138,9 @@ class Invite(BaseModel):
 
 
 class Signup(Invite):
-    username: str = Field(min_length=1, max_length=50)
     firstName: str = Field(min_length=1, max_length=50)
     lastName: str = Field(default="", max_length=50)
-    email: str = Field(min_length=3, max_length=254)
+    email: str | None = Field(default=None, max_length=254)
 
 
 def check_group(obj, cfg):
@@ -232,7 +232,11 @@ def build(cfg, admin=False, transport=None):
     @api.post(ROOT + "inspect")
     def inspect(body: Invite):
         store.active(body.invite)
-        return {"status": "active", "signIn": start}
+        return {
+            "status": "active",
+            "signIn": start,
+            "emailRequired": not cfg.first_name_only,
+        }
 
     def provider():
         return httpx.Client(
@@ -241,12 +245,37 @@ def build(cfg, admin=False, transport=None):
 
     @api.post(ROOT + "signup")
     def signup(body: Signup, request: Request):
-        if ACCESS in request.cookies:
+        if request.cookies.get(ACCESS):
             raise HTTPException(409, "existing_session")
+        details = {
+            "firstName": body.firstName.strip(),
+            "username": "guest" + secrets.token_hex(16),
+        }
+        if not details["firstName"]:
+            raise HTTPException(400, "invalid_request")
+        if cfg.first_name_only:
+            if body.email or body.lastName:
+                raise HTTPException(400, "invalid_request")
+        else:
+            if not body.email:
+                raise HTTPException(400, "email_required")
+            details.update(email=body.email, lastName=body.lastName)
         id = store.active(body.invite, claim=True)
         with provider() as client:
             # No signup has been sent yet. A lost mint response cannot create an account.
             try:
+                if cfg.first_name_only:
+                    config = (
+                        client.get("/api/application-configuration")
+                        .raise_for_status()
+                        .json()
+                    )
+                    values = {v["key"]: v["value"] for v in config}
+                    if values.get("requireUserEmail") != "false" or values.get(
+                        "emailVerification"
+                    ) not in ("disabled", "optional"):
+                        raise HTTPException(503, "provider_policy")
+                    client.cookies.clear()
                 minted = (
                     client.post(
                         "/api/signup-tokens",
@@ -274,7 +303,7 @@ def build(cfg, admin=False, transport=None):
             client.cookies.clear()
             result = client.post(
                 "/api/signup",
-                json={**body.model_dump(exclude={"invite"}), "token": minted["token"]},
+                json={**details, "token": minted["token"]},
             )
             if result.status_code in (400, 409, 422):
                 store.resolve(id)
@@ -351,6 +380,7 @@ def factory():
             UUID(os.environ["JOIN_GROUP_ID"]),
             os.environ["JOIN_DATABASE"],
             os.environ[credential],
+            first_name_only=os.getenv("JOIN_FIRST_NAME_ONLY") == "1",
         ),
         admin=role == "admin",
     )

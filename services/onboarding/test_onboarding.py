@@ -83,7 +83,6 @@ def env(tmp_path):
     invitation = admin.post("/invitations").json()
     data = dict(
         invite=invitation["url"].split("#")[1],
-        username="tester",
         firstName="Test",
         email="test@example.invalid",
     )
@@ -141,7 +140,7 @@ def test_revoke(env):
 
 def test_csrf_and_injection(env):
     _, c, _, d, _ = env
-    for extra in ("userGroupIds", "isAdmin", "sub", "redirect", "token"):
+    for extra in ("username", "userGroupIds", "isAdmin", "sub", "redirect", "token"):
         r = c.post(j.ROOT + "signup", json={**d, extra: "bad"})
         assert r.status_code == 400 and d["invite"] not in r.text
     for headers in [
@@ -205,3 +204,77 @@ def test_concurrent(env):
 def test_off(monkeypatch):
     monkeypatch.delenv("JOIN_ENABLED", raising=False)
     assert TestClient(j.factory()).get(j.ROOT).status_code == 404
+
+
+def test_pending_survives_restart(tmp_path):
+    from fastapi import HTTPException
+
+    cfg = j.Settings(
+        "https://id.example",
+        "https://house.example",
+        uuid4(),
+        str(tmp_path / "db"),
+        secrets.token_hex(32),
+    )
+    store = j.Store(cfg)
+    invite = store.issue(cfg)
+    token = invite["url"].split("#")[1]
+    store.active(token, claim=True)
+    restarted = j.Store(cfg)
+    assert restarted.records()[0]["status"] == "pending"
+    with pytest.raises(HTTPException) as unavailable:
+        restarted.active(token, claim=True)
+    assert unavailable.value.status_code == 410
+    with pytest.raises(HTTPException) as locked:
+        restarted.revoke(invite["id"])
+    assert locked.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "require,verification",
+    [("true", "disabled"), ("false", "required"), ("false", "unknown")],
+)
+def test_provider_policy_drift(tmp_path, require, verification):
+    cfg = j.Settings(
+        "https://id.example",
+        "https://house.example",
+        uuid4(),
+        str(tmp_path / "db"),
+        secrets.token_hex(32),
+        True,
+    )
+
+    def provider(r):
+        assert (
+            r.url.path == "/api/application-configuration"
+            and "X-API-Key" not in r.headers
+        )
+        return httpx.Response(
+            200,
+            json=[
+                {"key": "requireUserEmail", "value": require},
+                {"key": "emailVerification", "value": verification},
+            ],
+        )
+
+    store = j.Store(cfg)
+    d = {"invite": store.issue(cfg)["url"].split("#")[1], "firstName": "Test"}
+    c = TestClient(
+        j.build(cfg, transport=httpx.MockTransport(provider)),
+        base_url=cfg.issuer,
+        headers={"Origin": cfg.issuer, "X-Join": "1"},
+    )
+    assert c.post(j.ROOT + "signup", json=d).json()["detail"] == "provider_policy"
+    assert store.records()[0]["status"] == "active"
+
+
+def test_default_email_required(env):
+    _, c, _, d, _ = env
+    del d["email"]
+    assert c.post(j.ROOT + "signup", json=d).json()["detail"] == "email_required"
+
+
+def test_logout_empty_provider_cookie(env):
+    _, c, _, d, _ = env
+    c.cookies.set(j.ACCESS, "")
+    assert c.post(j.ROOT + "signup", json=d).status_code == 201
