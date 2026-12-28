@@ -14,6 +14,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from origins import require_origin
+import ledger
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -39,6 +41,7 @@ class Settings:
     group_name: str = GROUP
     brand: Path | None = None
     grant_key: str | None = None
+    ledger_id: UUID | None = None
 
     @property
     def root(self):
@@ -52,13 +55,7 @@ class Settings:
         ):
             raise ValueError("Invalid app policy")
         for url in (self.issuer, self.destination):
-            parts = urlsplit(url)
-            if (
-                not parts.hostname
-                or parts.username is not None
-                or url != "https://" + parts.netloc
-            ):
-                raise ValueError("Expected bare HTTPS origin")
+            require_origin(url)
         if self.issuer == self.destination or len(self.credential.strip()) < 32:
             raise ValueError("Invalid onboarding configuration")
 
@@ -74,17 +71,33 @@ def now():
 class Store:
     def __init__(self, cfg):
         self.path = cfg.database
+        self.identity = cfg.ledger_id
+        self.resource = digest(json.dumps([cfg.issuer, str(cfg.group)]))
+        if self.identity:
+            path = Path(self.path)
+            if (
+                path != ledger.DATABASE
+                or path.resolve(strict=True) != path
+                or path.stat().st_nlink != 1
+            ):
+                raise ValueError("Expected dedicated shared ledger")
+            self.path = path.as_uri() + "?mode=rw"
+            self.query("SELECT resource FROM invitations LIMIT 0")
         self.policy = digest(
             "|".join(
                 [cfg.issuer, cfg.destination, str(cfg.group), cfg.root, cfg.group_name]
             )
         )
-        self.query("""CREATE TABLE IF NOT EXISTS invitations (
-            id TEXT PRIMARY KEY, policy TEXT, digest TEXT UNIQUE, expires INTEGER,
-            state TEXT, subject TEXT)""")
+        if not self.identity:  # isolated development and test fixtures
+            self.query(ledger.SCHEMA)
+            self.query("SELECT resource FROM invitations LIMIT 0")
 
     def query(self, sql, *args):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, uri=bool(self.identity))) as db, db:
+            if self.identity and db.execute("SELECT id FROM ledger").fetchall() != [
+                (str(self.identity),)
+            ]:
+                raise ValueError("Unexpected ledger identity")
             db.row_factory = sqlite3.Row
             return db.execute(sql, args).fetchall()
 
@@ -93,11 +106,12 @@ class Store:
         id = str(uuid4())
         expires = now() + DAY
         self.query(
-            "INSERT INTO invitations VALUES (?,?,?,?,'active',NULL)",
+            "INSERT INTO invitations VALUES (?,?,?,?,'active',NULL,?)",
             id,
             self.policy,
             digest(token),
             expires,
+            self.resource,
         )
         return dict(id=id, expiresAt=expires, url=cfg.issuer + cfg.root + "#" + token)
 
@@ -114,16 +128,21 @@ class Store:
         ]
 
     def active(self, token, claim=False):
-        predicate = "WHERE policy=? AND digest=? AND state='active' AND expires>?"
+        predicate = "WHERE policy=? AND resource=? AND digest=? AND state='active' AND expires>?"
         sql = (
             "UPDATE invitations SET state='pending' "
             + predicate
-            + " AND NOT EXISTS (SELECT 1 FROM invitations WHERE policy=? AND state='pending') RETURNING id"
+            + " AND NOT EXISTS (SELECT 1 FROM invitations WHERE resource=? AND state='pending') RETURNING id"
             if claim
             else "SELECT id FROM invitations " + predicate
         )
         rows = self.query(
-            sql, self.policy, digest(token), now(), *([self.policy] if claim else [])
+            sql,
+            self.policy,
+            self.resource,
+            digest(token),
+            now(),
+            *([self.resource] if claim else []),
         )
         if not rows:
             if claim and self.query(
@@ -149,10 +168,12 @@ class Store:
 
     def resolve(self, id, subject=None, marker=""):
         self.query(
-            "UPDATE invitations SET state=?,subject=? WHERE id=? AND state='pending'",
+            "UPDATE invitations SET state=?,subject=? WHERE id=? AND policy=? AND resource=? AND state='pending'",
             "used" if subject else "active",
             digest(subject + ":" + marker) if subject else None,
             id,
+            self.policy,
+            self.resource,
         )
 
     def registered(self, subject, marker):
@@ -558,10 +579,14 @@ def factory():
     role = os.environ["JOIN_ROLE"]
     credential = {"admin": "JOIN_OPERATOR_KEY", "public": "JOIN_POCKET_KEY"}[role]
     grant_key = os.getenv("JOIN_GRANT_KEY") if role == "public" else None
-    if grant_key and (
+    if (
         os.getenv("JOIN_EXCLUSIVE_GROUP_WRITER") != "1"
-        or grant_key == os.environ[credential]
+        or os.getenv("JOIN_SHARED_LOCAL_LEDGER") != "1"
     ):
+        raise ValueError(
+            "All roles require one shared ledger and an exclusive group writer"
+        )
+    if grant_key and grant_key == os.environ[credential]:
         raise ValueError(
             "Existing-member grants require an exclusive group writer and separate credential"
         )
@@ -575,6 +600,7 @@ def factory():
             slug=os.getenv("JOIN_APP", "hestia"),
             group_name=os.environ["JOIN_GROUP_NAME"],
             brand=Path(os.environ["JOIN_BRAND"]) if role == "public" else None,
+            ledger_id=UUID(os.environ["JOIN_LEDGER_ID"]),
             grant_key=grant_key,
             first_name_only=os.getenv("JOIN_FIRST_NAME_ONLY") == "1",
         ),

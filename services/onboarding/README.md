@@ -4,7 +4,7 @@ One implementation, one fixed app policy per instance. The same template, script
 
 ## Configuration after separate approval
 
-Use Docker with BuildKit in this directory. In managed builds an optional CA bundle may be mounted via --secret id=build_ca,src=/etc/ssl/certs/ca-certificates.crt. Run a single worker for each role. Both share one durable SQLite file on a private writable local filesystem supporting locking. Do not share credentials between roles or applications.
+Use Docker with BuildKit in this directory. In managed builds an optional CA bundle may be mounted via --secret id=build_ca,src=/etc/ssl/certs/ca-certificates.crt. Run a single worker for each role. All roles and app configurations on an issuer must share the same pinned SQLite ledger on one private local volume with working locking. Do not share credentials between roles or applications.
 
 | Setting | Hestia | Example only |
 |---|---|---|
@@ -13,7 +13,10 @@ Use Docker with BuildKit in this directory. In managed builds an optional CA bun
 | JOIN_DESTINATION | https://property.tail1bf2c0.ts.net | https://portfolio.example |
 | JOIN_GROUP_NAME | Hestia-users | Alpholio-users |
 | JOIN_GROUP_ID | exact approved non-admin UUID | different test UUID |
-| JOIN_DATABASE | /state/hestia.sqlite | /state/example.sqlite |
+| JOIN_DATABASE | /state/invitations.sqlite | same file |
+| JOIN_LEDGER_ID | provisioned UUID | same ID |
+| JOIN_SHARED_LOCAL_LEDGER | 1 after verifying shared mount | same |
+| JOIN_EXCLUSIVE_GROUP_WRITER | 1 after proving exclusive ownership | same |
 | JOIN_BRAND (public role) | /brands/hestia | /brands/alpholio |
 | JOIN_FIRST_NAME_ONLY | 1 only if issuer permits | 1 in test |
 | JOIN_ENABLED | 0 | 0 |
@@ -34,7 +37,7 @@ The 256-bit link is a transferable bearer invitation for **one account**, valid 
 3. After an atomic claim, mint a two-minute usageLimit=1 token via POST /api/signup-tokens and verify exactly the intended group before POST /api/signup. Pocket silently filters unknown group IDs. Grant takes effect during signup. The browser receives only the native HttpOnly Secure Lax session and a Strict recovery marker. Rejected fields permit correction. For interrupted setup, POST account and resume check the subject and private marker against GET /api/users/me and /api/webauthn/credentials. Never register a second user to recover.
 4. Browser GET /api/webauthn/register/start supplies flat options. navigator.credentials.create and POST /api/webauthn/register/finish enroll a real passkey. Cancellation allows a fresh challenge. Use the original browser within 24 hours. After losing that session or marker, use provider recovery. Returning login uses /api/webauthn/login/start and /finish, with navigator.credentials.get. Switch account explicitly signs out through /api/webauthn/logout. The receiving app handles local logout separately.
 5. Continue to the fixed app /auth/start. An active Hestia session skips the join page entirely. A fresh signup session alone could authorize before enrollment with stock defaults. **Never rely on the page, group membership alone, or the browser-supplied prompt parameter to enforce enrollment.** With the required Pocket client policy, the tested first visit has two WebAuthn ceremonies, creation and a fresh assertion after stock Sign in. A recent passkey session may satisfy reauthentication on return. No seamless-return guarantee.
-6. On lost responses, resume and inspect before any retry. Ambiguous signup or membership writes remain pending across restarts and block further writes to that app policy. Never replay the operation or restore a stale DB. Stop writes and reconcile the subject, group and provider audit before retiring an uncertain link as spent under administrator review. Issue a replacement only after ruling out duplicate access. No automated pending reset. Back up invitation state and limit retention without deleting unresolved records.
+6. On lost responses, resume and inspect before any retry. Ambiguous signup or membership writes remain pending across restarts and block writes to that canonical issuer and group UUID across policies. Never replay the operation or restore a stale DB. Stop writes and reconcile the subject, group and provider audit before retiring an uncertain link as spent under administrator review. Issue a replacement only after ruling out duplicate access. No automated pending reset. Back up invitation state and limit retention without deleting unresolved records.
 
 ## Existing-account grant boundary
 
@@ -42,7 +45,15 @@ No grant is possible unless JOIN_GRANT_KEY and JOIN_EXCLUSIVE_GROUP_WRITER=1 are
 
 POST account with the invitation validates the Pocket session using the pinned issuer's own API and checks for an enrolled credential. It returns only display name, access flags and a short-lived confirmation for eligible non-admin nonmembers. The name is never used as identity. Confirming calls POST accept with invite, confirmation and expires. The server revalidates the session and checks a five-minute MAC over the exact app policy, cookie, subject, link and deadline. Switching sessions invalidates it. Only then can the invitation be claimed. A server restart invalidates confirmations.
 
-All signups and grants for one policy must use the same database. SQLite serializes claims, including against pending requests. The service checks the group name, UUID, directory management and current member set, adds just the validated UUID, and verifies exact readback. **External writers cannot be serialized by SQLite.** No parallel admin, LDAP, sync or other broker edits are safe. Stop this writer and reconcile before any manual change. A second app still needs its own approved invitation, group, client and server-side data partition.
+The invitation policy remains app-specific. All signups and grants for an issuer use one ledger. A separate claim key uses the exact canonical issuer and stable provider group UUID, independent of slug, group display name and destination. SQLite serializes claims, including against pending requests. The service checks the group name, UUID, directory management and current member set, adds just the validated UUID, and verifies exact readback. **External writers cannot be serialized by SQLite.** No parallel admin, LDAP, sync or other broker edits are safe. Stop this writer and reconcile before any manual change. A second app still needs its own approved invitation, group, client and server-side data partition.
+
+## Provisioning, recovery and reconciliation
+
+* Both services accept only canonical bare HTTPS origins. Use lowercase ASCII or canonical punycode, dotted-decimal IPv4 or compressed bracketed IPv6. Omit the default port, paths, trailing dot and credentials. Never use aliases for the same issuer. Reconcile outstanding operations before changing policy.
+* Offline on a new encrypted local volume run python ledger.py initialize once. Pin the returned UUID in JOIN_LEDGER_ID for all workers. The factory requires the pre-existing file at /state/invitations.sqlite and checks its identity on every operation. Never mount a clone, create one ledger per pod, use a network filesystem or reuse an old schema. Do not enable unless all roles see the same inode, the directory is private, exactly one service controls all writes to each group and all policy changes are serialized. A process cannot detect another host running a volume clone. The two explicit configuration attestations are mandatory, even for signup alone. No external writer coordination is implied.
+* With writers stopped, run python ledger.py backup /encrypted-scratch/ledger.sqlite and encrypt the verified copy immediately on the trusted host using a separately verified recovery key. Retain it off-host with a protected digest, Pocket ID recovery point, Hestia backup and private operator receipt. Include the invitation ledger in retention and deletion policy. No credentials, raw links or database dumps in test evidence. No public recovery endpoints.
+* Disaster recovery requires all writers offline and the original volume fenced. Reconcile the provider, audit history, signup subjects and group memberships through the present, including operations after backup. If uncertain keep admission closed. On a fresh empty volume run python ledger.py recover /encrypted-scratch/ledger.sqlite --provider-reconciled only after review. This rotates ledger identity, revokes all restored active links, retains spent and pending records, and never overwrites an existing file. Re-pin every instance together. Never restore a database in place. Reissue only after proving the intended membership is absent.
+* For a pending claim, verify exact issuer, group, previous policy and provider result under maintenance. Do not replay a PUT. After explicit reconciliation only, python ledger.py retire INVITATION_UUID --provider-reconciled permanently closes the pending invitation. This does not undo a completed grant or reactivate the link. Verify group contents, run the pending/reconfiguration drill and only then reopen writes.
 
 ## Reproduction and rollout gates
 
@@ -50,7 +61,7 @@ Run python -m pytest -q here with requirements.txt and pytest. For the browser f
 
     PYTHONPATH=hestia hestia/.venv/bin/python chatto/services/onboarding/pocket_e2e.py
 
-TEST_SHOTS optionally points to a private output directory. Tests use isolated TLS, temporary storage, a local mTLS gateway and stock Pocket ID v2.19.3 (source c0abd9322d0a67e200434baacc662e9c7cde1389, tested image sha256:189e03bb73bb86d7108fe81cbe2237c408cff2176b14cd7a39cc12a2ee8b2762). Only the disposable fixture uses a static API key. It sets skipConsent, requiresReauthentication and optional email. Stock rate limits require waiting between logins. Map requests are excluded. The real workspace loads profiles. The example second app is an isolated test receiver. Recheck DTOs, session cookies, group write behavior, grant scopes, WebAuthn options and origin, verification, OIDC signing algorithms and enforcement on every upgrade.
+TEST_SHOTS optionally points to a private output directory. The log reports primary action rectangles for comparison against the private preview-free reference at 390×844 and 1440×900. Fingerprint paths use Lucide under web/LUCIDE-LICENSE. Recovery stays in the header so the retry action retains its original position. Tests use isolated TLS, temporary storage, a local mTLS gateway and stock Pocket ID v2.19.3 (source c0abd9322d0a67e200434baacc662e9c7cde1389, tested image sha256:189e03bb73bb86d7108fe81cbe2237c408cff2176b14cd7a39cc12a2ee8b2762). Only the disposable fixture uses a static API key. It sets skipConsent, requiresReauthentication and optional email. Stock rate limits require waiting between logins. Map requests are excluded. The real workspace loads profiles. The example second app is an isolated test receiver. Recheck DTOs, session cookies, group write behavior, grant scopes, WebAuthn options and origin, verification, OIDC signing algorithms and enforcement on every upgrade.
 
 ### Physical phone acceptance before rollout
 

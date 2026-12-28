@@ -33,8 +33,11 @@ async function request(path, body, method = body ? "POST" : "GET") {
   return result;
 }
 function view(title, copy, ...actions) {
+  document.querySelector("header .recovery")?.remove();
   document.title = title + " · " + (app?.name || "Pocket ID");
-  main.replaceChildren(node("h1", title), node("p", copy), ...actions);
+  const content = node("div", "", "enter");
+  content.append(node("h1", title), node("p", copy), ...actions);
+  main.replaceChildren(content);
   footer.textContent = "";
 }
 function button(label, action, primary = true, fingerprint = false) {
@@ -44,19 +47,26 @@ function button(label, action, primary = true, fingerprint = false) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
-    const path = document.createElementNS(svg.namespaceURI, "path");
-    path.setAttribute(
-      "d",
-      "M12 10a2 2 0 0 0-2 2c0 3-1 6-2 8m4-7c0 4-1 7-2 9m5-1c1-4 1-6 1-9a4 4 0 0 0-8 0c0 2-.5 4-1 5m-3-2c.5-1 0-3 1-6a8 8 0 0 1 14 0m1 3c0 2 0 4-1 6M4 5a11 11 0 0 1 16 0",
-    );
-    for (const [k, v] of Object.entries({
-      stroke: "currentColor",
-      "stroke-width": "1.8",
-      "stroke-linecap": "round",
-      fill: "none",
-    }))
-      path.setAttribute(k, v);
-    svg.append(path);
+    // Lucide Fingerprint. See LUCIDE-LICENSE.
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const d of [
+      "M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4",
+      "M14 13.12c0 2.38 0 6.38-1 8.88",
+      "M17.29 21.02c.12-.6.43-2.3.5-3.02",
+      "M2 12a10 10 0 0 1 18-6",
+      "M2 16h.01",
+      "M21.8 16c.2-2 .131-5.354 0-6",
+      "M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2",
+      "M8.65 22c.21-.66.45-1.32.57-2",
+      "M9 6.8a6 6 0 0 1 9 5.2v2",
+    ]) {
+      const path = document.createElementNS(svg.namespaceURI, "path");
+      path.setAttribute("d", d);
+      svg.append(path);
+    }
     el.prepend(svg);
   }
   el.onclick = () => run(action);
@@ -118,8 +128,10 @@ function retry() {
     "Finish setting up",
     "Your Pocket ID account is ready. Create a passkey to finish joining " + app.name + ".",
     button("Create passkey", enroll, true, true),
-    alt("", "Open Pocket ID", recovery),
   );
+  const help = button("Open Pocket ID", recovery, false);
+  help.classList.add("recovery");
+  document.querySelector("header").append(help);
 }
 function login(message) {
   view("Welcome back", message || app.returning, button("Sign in with Pocket ID", authenticate, true, true));

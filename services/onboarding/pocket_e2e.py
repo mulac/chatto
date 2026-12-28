@@ -143,7 +143,10 @@ try:
     import onboarding as join
 
     with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
-        os.environ["HESTIA_STATE_DB"] = td + "/state.sqlite"
+        os.environ["HESTIA_DATA_DIR"] = td
+        os.environ["HESTIA_STATE_DB"] = td + "/state/user_state.sqlite"
+        join.ledger.DATABASE = Path(td) / "db"
+        identity = UUID(join.ledger.create(join.ledger.DATABASE))
         from app.db import init_state_db
 
         init_state_db()
@@ -201,6 +204,7 @@ try:
             UUID(group),
             td + "/db",
             key,
+            ledger_id=identity,
             first_name_only=True,
             brand=pack / "hestia",
             grant_key=key,
@@ -370,7 +374,9 @@ try:
             for w, h in [(390, 844), (1440, 900)]:
                 page.set_viewport_size({"width": w, "height": h})
                 page.evaluate("document.fonts.ready")
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(500)
+                geometry = page.locator(".cta").first.bounding_box()
+                print("Action geometry", name, w, geometry)
                 page.screenshot(path=str(Path(output) / f"{name}-{w}.png"))
 
         def see(title):
@@ -492,6 +498,8 @@ try:
         click("Hestia menu")
         click("New profile")
         page.locator("#profile-title").fill("Personal profile")
+        page.locator('[data-act="iconPicker"]').click()
+        page.locator('[data-act="iconChoice:paw-print"]').click()
         with page.expect_response(
             lambda r: r.url == app + "/auth/workspace" and r.request.method == "PUT"
         ) as write:
@@ -502,7 +510,35 @@ try:
         )
         page.reload()
         click("Hestia menu")
-        page.locator(".profile-row").filter(has_text="Personal profile").wait_for()
+        personal = page.locator(".profile-row").filter(has_text="Personal profile")
+        personal.locator(".lucide-paw-print").wait_for()
+        page.get_by_text("Coastal search", exact=True).wait_for()
+        coastal = next(
+            item
+            for item in page.request.get(app + "/api/v1/profiles").json()["profiles"]
+            if item["track"] == "coastal_mum"
+        )
+        session = page.request.get(app + "/auth/session").json()
+        changed = page.request.put(
+            app + "/api/v1/profiles/coastal_mum",
+            headers={"Origin": app, "X-Hestia-Context": session["context"]},
+            data={
+                "expected_revision": coastal["revision"],
+                "weights": coastal["weights"],
+                "label": "Retirement search",
+            },
+        )
+        assert changed.status == 200 and changed.json()["label"] == "Retirement search"
+        page.reload()
+        click("Hestia menu")
+        page.get_by_text("Retirement search", exact=True).wait_for()
+        personal.locator(".lucide-paw-print").wait_for()
+        page.evaluate("localStorage.removeItem('hestia.device')")
+        page.reload()
+        page.get_by_role("button", name="Copy workspace", exact=False).click()
+        click("Hestia menu")
+        personal.locator(".lucide-paw-print").wait_for()
+        print("Coastal label, manual icon and same-owner device recovery verified")
         assert page.url == app + "/"
         page.goto(url)
         see("Invitation already used")
@@ -570,6 +606,8 @@ try:
         click("Hestia menu")
         page.get_by_role("button", name="Sign out", exact=True).wait_for()
         assert "Personal profile" not in page.locator(".hf-menu").inner_text()
+        assert "Retirement search" not in page.locator(".hf-menu").inner_text()
+        assert page.locator(".profile-row .lucide-paw-print").count() == 0
         assert "Invite someone" not in page.locator(".hf-menu").inner_text()
         assert (
             page.request.post(
