@@ -1,0 +1,296 @@
+"use strict";
+// The invitation fragment lives in this document only. No analytics, persistent
+// storage or user-controlled destination, including on errors.
+const main = document.querySelector("main");
+const footer = document.querySelector("footer");
+const fragment = location.hash.slice(1);
+const signedOut = fragment === "out";
+const interrupted = fragment === "interrupted";
+let invite = signedOut || interrupted ? "" : fragment;
+history.replaceState(null, "", location.pathname);
+let app,
+  account,
+  policy,
+  busy = false;
+
+function node(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+async function request(path, body, method = body ? "POST" : "GET") {
+  const response = await fetch(path, {
+    method,
+    redirect: "error",
+    cache: "no-store",
+    headers: body ? { "Content-Type": "application/json", "X-Join": "1" } : {},
+    body: body && JSON.stringify(body),
+  });
+  if (response.status === 204) return;
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.detail || "failed");
+  return result;
+}
+function view(title, copy, ...actions) {
+  document.title = title + " · " + (app?.name || "Pocket ID");
+  main.replaceChildren(node("h1", title), node("p", copy), ...actions);
+  footer.textContent = "";
+}
+function button(label, action, primary = true, fingerprint = false) {
+  const el = node("button", label, primary ? "cta" : "link");
+  el.type = "button";
+  if (fingerprint) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute(
+      "d",
+      "M12 10a2 2 0 0 0-2 2c0 3-1 6-2 8m4-7c0 4-1 7-2 9m5-1c1-4 1-6 1-9a4 4 0 0 0-8 0c0 2-.5 4-1 5m-3-2c.5-1 0-3 1-6a8 8 0 0 1 14 0m1 3c0 2 0 4-1 6M4 5a11 11 0 0 1 16 0",
+    );
+    for (const [k, v] of Object.entries({
+      stroke: "currentColor",
+      "stroke-width": "1.8",
+      "stroke-linecap": "round",
+      fill: "none",
+    }))
+      path.setAttribute(k, v);
+    svg.append(path);
+    el.prepend(svg);
+  }
+  el.onclick = () => run(action);
+  return el;
+}
+function alt(message, label, action) {
+  const el = node("div", message, "alternate");
+  el.append(button(label, action, false));
+  return el;
+}
+async function run(action) {
+  if (busy) return;
+  busy = true;
+  main.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  try {
+    await action();
+  } catch (error) {
+    if (["AbortError", "NotAllowedError", "InvalidStateError"].includes(error.name)) {
+      if (account?.resume) retry();
+      else login("Your passkey wasn’t confirmed. Try again when you’re ready.");
+    } else if (["expired", "used", "pending", "revoked", "unavailable"].includes(error.message)) {
+      unavailable(error.message);
+    } else if (error.message === "registration_rejected") {
+      footer.textContent = "Check your details. If you already have a passkey, choose Sign in.";
+    } else if (error.message === "different_account" || error.message === "existing_session") {
+      view(
+        "Confirm your account",
+        "Your sign-in changed. Check the account before continuing.",
+        button("Check account", load),
+      );
+    } else {
+      view(
+        "Couldn’t finish",
+        "Check your connection and try again. If setup has already started, use the same device.",
+        button("Try again", load),
+        alt("", "Open Pocket ID", recovery),
+      );
+    }
+  } finally {
+    busy = false;
+    main.querySelectorAll("button").forEach((b) => (b.disabled = false));
+  }
+}
+function recovery() {
+  location.assign("/settings/account");
+}
+function enter() {
+  location.replace(app.signIn);
+}
+function confirmEntry() {
+  view(
+    "Passkey ready",
+    "Pocket ID will ask you to sign in and confirm your passkey to open " + app.name + ".",
+    button("Continue to Pocket ID", enter, true, true),
+  );
+}
+function retry() {
+  view(
+    "Finish setting up",
+    "Your Pocket ID account is ready. Create a passkey to finish joining " + app.name + ".",
+    button("Create passkey", enroll, true, true),
+    alt("", "Open Pocket ID", recovery),
+  );
+}
+function login(message) {
+  view("Welcome back", message || app.returning, button("Sign in with Pocket ID", authenticate, true, true));
+}
+function unavailable(state) {
+  const [title, copy] = {
+    expired: [
+      "This link has expired",
+      "Ask for a new invitation to " + app.name + ". Each link lasts 24 hours.",
+    ],
+    used: [
+      "Invitation already used",
+      "If you’ve already joined " + app.name + ", sign in with your passkey. Otherwise, ask for a new link.",
+    ],
+    pending: [
+      "Setup in progress",
+      "Check your Pocket ID account or ask the person who invited you for help.",
+    ],
+  }[state] || ["Invitation unavailable", "Ask for a new invitation to " + app.name + "."];
+  view(
+    title,
+    copy,
+    button(
+      "Sign in with Pocket ID",
+      () => {
+        invite = "";
+        return load(false);
+      },
+      true,
+      true,
+    ),
+  );
+}
+async function switchAccount() {
+  await request("/api/webauthn/logout", {});
+  account = null;
+  login();
+}
+async function authenticate() {
+  if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON) return recovery();
+  const options = await request("/api/webauthn/login/start");
+  const credential = await navigator.credentials.get({
+    publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options),
+  });
+  await request("/api/webauthn/login/finish", credential.toJSON());
+  await load(false);
+}
+async function enroll() {
+  if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON) return recovery();
+  // Recheck the account immediately before requesting a fresh challenge.
+  account = await request("account", {});
+  if (!account.resume) return load(false);
+  const options = await request("/api/webauthn/register/start");
+  const credential = await navigator.credentials.create({
+    publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options),
+  });
+  await request("/api/webauthn/register/finish", credential.toJSON());
+  const result = await request("resume", {});
+  if (result.next !== "sign_in") return retry();
+  confirmEntry();
+}
+async function accept() {
+  await request("accept", { invite, confirmation: account.confirmation, expires: account.expires });
+  invite = "";
+  enter();
+}
+function signup() {
+  if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON ||
+      !window.PublicKeyCredential?.parseRequestOptionsFromJSON ||
+      !window.PublicKeyCredential.prototype.toJSON) {
+    return view("Open in your browser",
+      "Open the original invitation in an up-to-date Safari or Chrome window to create a passkey. Your invitation hasn’t been used.",
+      alt("Already a member?", "Sign in", enter));
+  }
+  const form = node("form");
+  for (const [name, title] of [
+    ["firstName", "First name"],
+    ...(policy.emailRequired ? [["email", "Email"]] : []),
+  ]) {
+    const label = node("label", title),
+      input = node("input");
+    Object.assign(input, {
+      name,
+      placeholder: name === "email" ? "Your email" : "Your first name",
+      required: true,
+      maxLength: name === "email" ? 254 : 36,
+      type: name === "email" ? "email" : "text",
+      autocomplete: name === "email" ? "email" : "given-name",
+    });
+    label.append(input);
+    form.append(label);
+  }
+  const submit = button("Join with Pocket ID", null, true, true);
+  submit.type = "submit";
+  submit.onclick = null;
+  form.append(submit);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const fields = Object.fromEntries(new FormData(form));
+    fields.firstName = fields.firstName.trim();
+    if (!fields.firstName) {
+      form.elements.firstName.focus();
+      return;
+    }
+    run(async () => {
+      await request("signup", { ...fields, invite });
+      invite = "";
+      await enroll();
+    });
+  };
+  view(
+    "You’re invited",
+    "You’ve been invited to " + app.name + ". " + app.intro,
+    form,
+    alt("Already use Pocket ID?", "Sign in", authenticate),
+  );
+}
+async function load(initial = true) {
+  app = await request("config");
+  document.querySelector("header span").textContent = app.name;
+  account = await request("account", {});
+  if (account.resume) return retry();
+  if (initial && interrupted)
+    return view(
+      "Sign-in interrupted",
+      "Check that you have access to " + app.name + ", then try signing in again.",
+      button("Try again", () => load(false)),
+      alt("", "Switch account", switchAccount),
+    );
+  if (invite) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(invite)) return unavailable();
+    policy = await request("inspect", { invite });
+    if (!account.signedIn) return signup();
+    if (!account.member && account.enrolled) account = await request("account", { invite });
+  }
+  if (!account.signedIn) return login();
+  const other = alt("Signed in with Pocket ID.", "Switch account", switchAccount);
+  if (initial && signedOut)
+    return view(
+      "You’re signed out",
+      "You’ve left " + app.name + ". Pocket ID is still signed in on this device.",
+      button("Continue as " + account.name, () => load(false)),
+      alt("", "Sign out of Pocket ID too", switchAccount),
+    );
+  if (account.member && account.enrolled) return enter();
+  if (account.confirmation)
+    return view(
+      "You’re invited",
+      "You’ve been invited to " + app.name + ". " + app.intro,
+      button("Continue as " + account.name, accept),
+      other,
+    );
+  if (!account.enrolled)
+    return view(
+      "Finish setting up",
+      "Complete your passkey setup in Pocket ID.",
+      button("Open Pocket ID", recovery),
+      other,
+    );
+  view(
+    "Access needed",
+    "This Pocket ID account doesn’t have access to " +
+      app.name +
+      ". Ask for an invitation or use another account.",
+    button("Use another account", switchAccount),
+  );
+}
+addEventListener("pageshow", (event) => {
+  if (event.persisted) location.reload();
+});
+run(load);
+addEventListener("hashchange", () => {
+  if (location.hash) location.reload();
+});

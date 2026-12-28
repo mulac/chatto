@@ -5,6 +5,7 @@ import secrets
 import subprocess as sp
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import httpx
 
@@ -107,6 +108,24 @@ try:
         "/api/oidc/clients/" + client + "/allowed-user-groups",
         json={"userGroupIds": [group]},
     ).raise_for_status()
+    second_app = "https://127.0.0.2:9446"
+    group2 = post("user-groups", name="Alpholio-users", friendlyName="Alpholio users")[
+        "id"
+    ]
+    client2 = post(
+        "oidc/clients",
+        name="Alpholio",
+        callbackURLs=[second_app + "/auth/callback"],
+        pkceEnabled=True,
+        skipConsent=True,
+        requiresReauthentication=True,
+        isGroupRestricted=True,
+    )["id"]
+    secret2 = post("oidc/clients/" + client2 + "/secrets")["secret"]
+    p.put(
+        "/api/oidc/clients/" + client2 + "/allowed-user-groups",
+        json={"userGroupIds": [group2]},
+    ).raise_for_status()
     import ssl
     import tempfile
     import threading
@@ -147,7 +166,7 @@ try:
                 "-subj",
                 "/CN=localhost",
                 "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2",
             ],
             check=True,
             stderr=sp.DEVNULL,
@@ -157,9 +176,11 @@ try:
             server = uvicorn.Server(
                 uvicorn.Config(
                     asgi,
-                    host="127.0.0.1",
+                    host="127.0.0.2" if port == 9446 else "127.0.0.1",
                     port=port,
                     ssl_certfile=cert,
+                    ssl_ca_certs=cert if port == 9475 else None,
+                    ssl_cert_reqs=ssl.CERT_REQUIRED if port == 9475 else ssl.CERT_NONE,
                     ssl_keyfile=priv,
                     access_log=False,
                     log_level="error",
@@ -171,8 +192,18 @@ try:
             stack.callback(th.join, 3)
             stack.callback(setattr, server, "should_exit", True)
 
+        from app import main
+
+        pack = Path(main.__file__).resolve().parents[1] / "onboarding"
         cfg = join.Settings(
-            issuer, app, UUID(group), td + "/db", key, first_name_only=True
+            issuer,
+            app,
+            UUID(group),
+            td + "/db",
+            key,
+            first_name_only=True,
+            brand=pack / "hestia",
+            grant_key=key,
         )
         service = join.build(
             cfg,
@@ -185,12 +216,31 @@ try:
             join.build(replace(cfg, credential=operator), admin=True),
             headers={"Authorization": "Bearer " + operator},
         )
-        url = admin.post("/invitations").json()["url"]
+        cfg2 = replace(
+            cfg,
+            slug="alpholio",
+            destination=second_app,
+            group=UUID(group2),
+            group_name="Alpholio-users",
+            brand=pack / "alpholio",
+        )
+        second_service = join.build(
+            cfg2,
+            transport=httpx.HTTPTransport(
+                verify=ssl.create_default_context(cafile=cert)
+            ),
+        )
+        second_admin = TestClient(
+            join.build(replace(cfg2, credential=operator), admin=True),
+            headers={"Authorization": "Bearer " + operator},
+        )
+        invitation = admin.post("/invitations").json()
+        url = invitation["url"]
 
         async def proxy(scope, receive, send):
             req = Request(scope, receive)
-            if req.url.path == join.ROOT:
-                resp = HTMLResponse("<title>Test</title>")
+            if req.url.path.startswith(cfg2.root):
+                return await second_service(scope, receive, send)
             elif req.url.path.startswith(join.ROOT):
                 return await service(scope, receive, send)
             else:
@@ -217,16 +267,40 @@ try:
             await resp(scope, receive, send)
 
         serve(proxy, 9443)
+
+        async def example(scope, receive, send):
+            await HTMLResponse("<title>Example application</title>")(
+                scope, receive, send
+            )
+
         serve(
             Boundary(
-                hestia,
-                Config(app, issuer, client, secret),
+                example,
+                Config(second_app, issuer, client2, secret2, "Alpholio-users"),
                 httpx.AsyncHTTPTransport(
                     verify=ssl.create_default_context(cafile=cert)
                 ),
             ),
-            9444,
+            9446,
         )
+        from app.invitations import Broker
+
+        async def gateway(scope, receive, send):
+            scope["headers"] = [
+                (k, v) for k, v in scope["headers"] if k != b"authorization"
+            ]
+            scope["headers"].append((b"authorization", ("Bearer " + operator).encode()))
+            await admin.app(scope, receive, send)
+
+        serve(gateway, 9475)
+        tls = ssl.create_default_context(cafile=cert)
+        tls.load_cert_chain(cert, priv)
+        house = Boundary(
+            hestia,
+            Config(app, issuer, client, secret),
+            httpx.AsyncHTTPTransport(verify=ssl.create_default_context(cafile=cert)),
+        )
+        serve(house, 9444)
         for attempt in range(50):
             try:
                 if (
@@ -259,37 +333,130 @@ try:
                 }
             },
         )
-        assert page.request.get(app + "/").status == 401
+        page.set_default_timeout(13000)
+        page.on(
+            "pageerror",
+            lambda exc: print(
+                "browser error", type(exc).__name__, str(exc).split("?")[0][:80]
+            ),
+        )
+        page.on(
+            "response",
+            lambda r: (
+                print("join response", r.url.split("/")[-1], r.status)
+                if "/join/" in r.url and r.status >= 400
+                else None
+            ),
+        )
         page.route(
-            app + "/api/v1/**", lambda route: route.abort()
-        )  # no map fixture, APIRequestContext checks profiles directly
-        page.goto(url)
-        assert admin.get("/invitations").json()[0]["status"] == "active"
+            app + "/api/v1/**",
+            lambda route: (
+                route.continue_() if "/profiles" in route.request.url else route.abort()
+            ),
+        )
+        page.route(
+            "https://**/*",
+            lambda route: (
+                route.fallback()
+                if route.request.url.startswith((app, issuer, second_app))
+                else route.abort()
+            ),
+        )
 
-        def call(action, body={}):
-            result = page.evaluate(
-                """async ([action,body])=>{if(action!=='resume')body.invite=location.hash.slice(1);
-    let r=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json','X-Join':'1'},body:JSON.stringify(body)});
-    return [r.status,await r.json()]}""",
-                [action, body],
+        def shot(name):
+            output = os.getenv("TEST_SHOTS")
+            if not output:
+                return
+            for w, h in [(390, 844), (1440, 900)]:
+                page.set_viewport_size({"width": w, "height": h})
+                page.evaluate("document.fonts.ready")
+                page.wait_for_timeout(300)
+                page.screenshot(path=str(Path(output) / f"{name}-{w}.png"))
+
+        def see(title):
+            page.get_by_role("heading", name=title, exact=True).wait_for()
+
+        def click(label):
+            if label == "Hestia menu":
+                page.wait_for_function(
+                    """()=>document.querySelector(".hf-body").children.length && !document.querySelector(".hf-body").textContent.includes("Loading searches")"""
+                )
+            page.get_by_role("button", name=label, exact=True).click()
+
+        def stock(destination):
+            page.wait_for_url(issuer + "/interaction?*")
+            click("Sign in")
+            page.wait_for_url(destination + "/", timeout=20000)
+            assert page.request.get(destination + "/auth/session").status == 200
+
+        def signup(name):
+            page.get_by_label("First name").fill(name)
+            click("Join with Pocket ID")
+
+        # Public app entry routes to the real issuer-hosted login.
+        page.goto(app + "/")
+        see("Welcome back")
+        shot("login")
+        # A chat crawler sees the path, never the fragment. No browser cookies.
+        preview = pw.request.new_context(
+            ignore_https_errors=True, user_agent="WhatsApp/2.0 link preview"
+        )
+        try:
+            for method, headers in [
+                ("HEAD", {}),
+                ("GET", {}),
+                ("GET", {"Sec-Purpose": "prefetch", "Purpose": "prefetch"}),
+            ]:
+                res = preview.fetch(url, method=method, headers=headers)
+                assert res.status == 200 and "set-cookie" not in res.headers
+                assert url.split("#")[1] not in res.text()
+                assert "no-store" in res.headers["cache-control"]
+        finally:
+            preview.dispose()
+
+        def invitation_status():
+            return next(
+                row["status"]
+                for row in admin.get("/invitations").json()
+                if row["id"] == invitation["id"]
             )
-            print(action, result[0], result[1].get("detail", ""))
-            return result
 
+        assert invitation_status() == "active"
+        expired = admin.post("/invitations").json()
+        join.Store(cfg).query(
+            "UPDATE invitations SET expires=0 WHERE id=?", expired["id"]
+        )
+        page.goto(expired["url"])
+        see("This link has expired")
         revoked = admin.post("/invitations").json()
+        admin.delete("/invitations/" + revoked["id"])
         page.goto(revoked["url"])
-        assert admin.delete("/invitations/" + revoked["id"]).status_code == 200
-        assert call("inspect")[0] == 410
-        page.goto(url.split("#")[0] + "#" + "z" * 43)
-        assert call("inspect")[0] == 410
+        see("Invitation unavailable")
+        page.goto(second_app + "/")
         page.goto(url)
-        assert call("inspect")[0] == 200
-        assert call("inspect")[1]["emailRequired"] is False
-        assert call("signup", {"firstName": "Test"})[0] == 201
+        see("You’re invited")
+        shot("invite")
+        assert invitation_status() == "active"
+        cdp.send(
+            "WebAuthn.setAutomaticPresenceSimulation",
+            {"authenticatorId": device["authenticatorId"], "enabled": False},
+        )
+        with page.expect_response(
+            lambda r: r.url == issuer + "/api/webauthn/register/start"
+        ):
+            signup("Test")
         me = page.request.get(issuer + "/api/users/me").json()
+        house.broker = Broker("https://127.0.0.1:9475", frozenset([me["id"]]), tls)
+        assert invitation_status() == "used"
+        print("Anonymous preview, prefetch, expiry and first use verified")
         assert not me["email"] and me["username"].startswith("guest")
-        assert me["firstName"] == "Test"
-        # Both a direct start and a browser which removes prompt must hit provider reauthentication.
+        page.reload()
+        see("Finish setting up")
+        shot("retry")
+        cdp.send(
+            "WebAuthn.setAutomaticPresenceSimulation",
+            {"authenticatorId": device["authenticatorId"], "enabled": True},
+        )
         for strip in (False, True):
             if strip:
                 r = page.request.get(app + "/auth/start", max_redirects=0)
@@ -298,99 +465,128 @@ try:
                 page.goto(app + "/auth/start")
             assert page.url.startswith(issuer + "/interaction")
             with page.expect_response(
-                lambda r: r.url == issuer + "/api/webauthn/reauthenticate",
-                timeout=10000,
+                lambda r: r.url == issuer + "/api/webauthn/reauthenticate"
             ) as challenge:
-                page.get_by_role("button", name="Sign in", exact=True).click()
-            print("reauthentication", challenge.value.status)
+                click("Sign in")
             assert challenge.value.status in (400, 401)
             assert page.request.get(app + "/auth/session").status == 401
             print("Pre-enrollment blocked", strip)
-        page.goto(url)
-        assert call("resume")[1]["next"] == "passkey"
+        page.goto(issuer + join.ROOT)
+        click("Create passkey")
+        see("Passkey ready")
+        click("Continue to Pocket ID")
+        stock(app)
+        click("Hestia menu")
+        page.get_by_role("button", name="Sign out", exact=True).wait_for()
+        click("Invite someone")
+        click("Create invitation")
+        page.get_by_label("Private invitation link").wait_for()
         assert (
-            page.evaluate("""async ()=>{const r=await fetch('/api/webauthn/register/start');
-  const publicKey=PublicKeyCredential.parseCreationOptionsFromJSON(await r.json());
-  const controller=new AbortController();controller.abort();
-  try {await navigator.credentials.create({publicKey,signal:controller.signal})}
-  catch(e){return e.name}}""")
-            == "AbortError"
+            page.get_by_label("Private invitation link")
+            .input_value()
+            .startswith(issuer + join.ROOT + "#")
         )
-        assert call("resume")[1]["next"] == "passkey"
-
-        def enroll():
-            assert (
-                page.evaluate("""async()=>{const r=await fetch('/api/webauthn/register/start');let x=await r.json();
-  const publicKey=PublicKeyCredential.parseCreationOptionsFromJSON(x);
-  let cred=await navigator.credentials.create({publicKey});
-  let f=await fetch('/api/webauthn/register/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cred.toJSON())});
-  return f.status}""")
-                == 200
-            )
-
-        enroll()
-        dest = call("resume")[1]["signIn"]
-        assert call("inspect")[0] == 410
-        assert sorted(v["status"] for v in admin.get("/invitations").json()) == [
-            "revoked",
-            "used",
-        ]
-        # Pocket limits reauthentication to five requests plus one every ten seconds.
-        # Each stock interaction can spend two (recent-session check and assertion).
-        for i in range(3):
-            if i:
-                time.sleep(21)
-            if i == 2:
-                page.goto(admin.post("/invitations").json()["url"])
-                assert call("signup", {"firstName": "Other"})[0] == 409
-                assert (
-                    page.evaluate(
-                        "async()=> (await fetch('/api/webauthn/logout',{method:'POST'})).status"
-                    )
-                    == 204
-                )
-                assert page.request.get(issuer + "/api/users/me").status == 401
-                cdp.send(
-                    "WebAuthn.clearCredentials",
-                    {"authenticatorId": device["authenticatorId"]},
-                )
-                assert call("signup", {"firstName": "Other", "email": ""})[0] == 201
-                second = page.request.get(issuer + "/api/users/me").json()
-                assert second["username"] != me["username"] and not second["email"]
-                enroll()
-                assert call("resume")[1]["signIn"] == dest
-            page.goto(dest)
-            page.get_by_role("button", name="Sign in", exact=True).click(timeout=15000)
-            page.wait_for_url(app + "/", timeout=20000)
-            assert page.url == app + "/"
-            res = page.request.get(app + "/auth/session")
-            print(res.status, res.json().keys())
-            assert res.status == 200
-            assert res.json()["issuer"] == issuer and res.json()["authorized"]
-            if i == 0:
-                subject = res.json()["subject"]
-            elif i == 1:
-                assert res.json()["subject"] == subject
-            else:
-                assert subject != res.json()["subject"] == second["id"]
-            assert page.request.get(app + "/api/v1/profiles").status == 200
-            assert (
-                page.request.post(app + "/auth/logout", headers={"Origin": app}).status
-                == 200
-            )
-            assert page.request.get(app + "/auth/session").status == 401
-            print("passkey + OIDC session, protected API and local logout OK", i + 1)
-        other = post("user-groups", name="another", friendlyName="Other group")["id"]
-        p.put(
-            "/api/oidc/clients/" + client + "/allowed-user-groups",
-            json={"userGroupIds": [other]},
-        ).raise_for_status()
-        page.goto(dest)
-        print("Restricted path", page.url.split("?")[0])
+        click("Revoke")
+        page.get_by_role("button", name="Revoke").wait_for(state="detached")
+        click("Close")
+        click("Hestia menu")
+        click("New profile")
+        page.locator("#profile-title").fill("Personal profile")
+        with page.expect_response(
+            lambda r: r.url == app + "/auth/workspace" and r.request.method == "PUT"
+        ) as write:
+            click("Create profile")
+        assert write.value.status == 200
+        print(
+            "Admin create and revoke through mTLS, workspace write and active session"
+        )
+        page.reload()
+        click("Hestia menu")
+        page.locator(".profile-row").filter(has_text="Personal profile").wait_for()
+        assert page.url == app + "/"
+        page.goto(url)
+        see("Invitation already used")
+        page.goto(issuer + "/join/alpholio/#" + url.split("#")[1])
+        see("Invitation unavailable")
+        other_invite = second_admin.post("/invitations").json()["url"]
+        page.goto(app + "/")
+        page.goto(other_invite)
+        see("You’re invited")
+        page.get_by_text("Continue as Test").wait_for()
+        shot("known")
+        click("Switch account")
+        see("Welcome back")
+        click("Sign in with Pocket ID")
+        page.get_by_text("Continue as Test").wait_for()
+        # Stock reauthentication limit is five requests plus one per ten seconds.
+        time.sleep(21)
+        with page.expect_response(lambda r: r.url.endswith("/accept")) as grant:
+            click("Continue as Test")
+        print("second app grant", grant.value.status)
+        assert grant.value.status == 200
+        stock(second_app)
+        assert (
+            page.request.get(second_app + "/auth/session").json()["subject"] == me["id"]
+        )
+        groups = page.request.get(issuer + "/api/users/me").json()["userGroups"]
+        assert {g["id"] for g in groups} == {group, group2}
+        page.goto(other_invite)
+        see("Invitation already used")
+        page.goto(app + "/")
+        click("Hestia menu")
+        click("Sign out")
+        see("You’re signed out")
+        assert page.request.get(app + "/auth/session").status == 401
+        click("Sign out of Pocket ID too")
+        see("Welcome back")
+        time.sleep(21)
+        click("Sign in with Pocket ID")
+        stock(app)
+        assert page.request.get(app + "/auth/session").json()["subject"] == me["id"]
+        print("Returning login and second app verified")
+        new_link = admin.post("/invitations").json()["url"]
+        page.goto(new_link)
+        # A current member skips joining and goes to the sign-in flow.
+        page.wait_for_url(issuer + "/interaction?*")
+        assert (
+            page.request.post(app + "/auth/logout", headers={"Origin": app}).status
+            == 200
+        )
+        page.goto(issuer + join.ROOT + "#out")
+        click("Sign out of Pocket ID too")
+        page.goto(new_link)
+        cdp.send(
+            "WebAuthn.clearCredentials", {"authenticatorId": device["authenticatorId"]}
+        )
+        signup("Other")
+        see("Passkey ready")
+        second = page.request.get(issuer + "/api/users/me").json()
+        assert second["id"] != me["id"] and second["username"] != me["username"]
+        time.sleep(21)
+        click("Continue to Pocket ID")
+        stock(app)
+        assert page.request.get(app + "/auth/session").json()["subject"] == second["id"]
+        assert {g["id"] for g in second["userGroups"]} == {group}
+        click("Hestia menu")
+        page.get_by_role("button", name="Sign out", exact=True).wait_for()
+        assert "Personal profile" not in page.locator(".hf-menu").inner_text()
+        assert "Invite someone" not in page.locator(".hf-menu").inner_text()
+        assert (
+            page.request.post(
+                app + "/auth/invitations",
+                headers={"Origin": app, "X-Hestia-CSRF": "fake"},
+            ).status
+            == 403
+        )
+        assert (
+            page.request.post(app + "/auth/logout", headers={"Origin": app}).status
+            == 200
+        )
+        page.goto(second_app + "/auth/start")
         assert page.url.startswith(
             issuer + "/interaction/error"
-        ) or page.url.startswith(app + "/auth/callback")
-        assert page.request.get(app + "/auth/session").status == 401
-        print("Provider restricted to other group: no Hestia session")
+        ) or page.url.startswith(second_app + "/auth/callback")
+        assert page.request.get(second_app + "/auth/session").status == 401
+        print("Switched account and wrong group denied")
 finally:
     sp.run(["docker", "stop", container], stdout=sp.DEVNULL)

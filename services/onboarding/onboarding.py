@@ -1,12 +1,16 @@
 """One app per instance. No routes mounted by Chatto's Flux tree."""
 
 import hashlib
+import hmac
+import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -26,14 +30,28 @@ DAY = 86400
 @dataclass(frozen=True)
 class Settings:
     issuer: str
-    hestia: str
+    destination: str
     group: UUID
     database: str
     credential: str
     first_name_only: bool = False
+    slug: str = "hestia"
+    group_name: str = GROUP
+    brand: Path | None = None
+    grant_key: str | None = None
+
+    @property
+    def root(self):
+        return "/join/" + self.slug + "/"
 
     def __post_init__(self):
-        for url in (self.issuer, self.hestia):
+        if (
+            not re.fullmatch("[a-z][a-z0-9-]{0,31}", self.slug)
+            or not self.group_name
+            or (self.grant_key is not None and len(self.grant_key.strip()) < 32)
+        ):
+            raise ValueError("Invalid app policy")
+        for url in (self.issuer, self.destination):
             parts = urlsplit(url)
             if (
                 not parts.hostname
@@ -41,7 +59,7 @@ class Settings:
                 or url != "https://" + parts.netloc
             ):
                 raise ValueError("Expected bare HTTPS origin")
-        if self.issuer == self.hestia or len(self.credential.strip()) < 32:
+        if self.issuer == self.destination or len(self.credential.strip()) < 32:
             raise ValueError("Invalid onboarding configuration")
 
 
@@ -56,7 +74,11 @@ def now():
 class Store:
     def __init__(self, cfg):
         self.path = cfg.database
-        self.policy = digest("|".join([cfg.issuer, cfg.hestia, str(cfg.group), ROOT]))
+        self.policy = digest(
+            "|".join(
+                [cfg.issuer, cfg.destination, str(cfg.group), cfg.root, cfg.group_name]
+            )
+        )
         self.query("""CREATE TABLE IF NOT EXISTS invitations (
             id TEXT PRIMARY KEY, policy TEXT, digest TEXT UNIQUE, expires INTEGER,
             state TEXT, subject TEXT)""")
@@ -77,7 +99,7 @@ class Store:
             digest(token),
             expires,
         )
-        return dict(id=id, expiresAt=expires, url=cfg.issuer + ROOT + "#" + token)
+        return dict(id=id, expiresAt=expires, url=cfg.issuer + cfg.root + "#" + token)
 
     def records(self):
         return [
@@ -94,12 +116,23 @@ class Store:
     def active(self, token, claim=False):
         predicate = "WHERE policy=? AND digest=? AND state='active' AND expires>?"
         sql = (
-            "UPDATE invitations SET state='pending' " + predicate + " RETURNING id"
+            "UPDATE invitations SET state='pending' "
+            + predicate
+            + " AND NOT EXISTS (SELECT 1 FROM invitations WHERE policy=? AND state='pending') RETURNING id"
             if claim
             else "SELECT id FROM invitations " + predicate
         )
-        rows = self.query(sql, self.policy, digest(token), now())
+        rows = self.query(
+            sql, self.policy, digest(token), now(), *([self.policy] if claim else [])
+        )
         if not rows:
+            if claim and self.query(
+                "SELECT 1 FROM invitations WHERE policy=? AND digest=? AND state='active' AND expires>?",
+                self.policy,
+                digest(token),
+                now(),
+            ):
+                raise HTTPException(409, "busy")
             raise HTTPException(410, "unavailable")
         return rows[0]["id"]
 
@@ -137,6 +170,16 @@ class Invite(BaseModel):
     invite: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 
 
+class Recognition(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    invite: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class Acceptance(Invite):
+    confirmation: str = Field(pattern="^[a-f0-9]{64}$")
+    expires: int
+
+
 class Signup(Invite):
     firstName: str = Field(min_length=1, max_length=50)
     lastName: str = Field(default="", max_length=50)
@@ -148,7 +191,7 @@ def check_group(obj, cfg):
     if (
         len(groups) != 1
         or groups[0]["id"] != str(cfg.group)
-        or groups[0]["name"] != GROUP
+        or groups[0]["name"] != cfg.group_name
         or obj.get("isAdmin")
     ):
         raise HTTPException(503, "provider_policy")
@@ -173,7 +216,7 @@ def build(cfg, admin=False, transport=None):
             )
         else:
             allowed = req.headers.getlist("host") == [urlsplit(cfg.issuer).netloc] and (
-                req.method == "GET"
+                req.method in ("GET", "HEAD")
                 or (
                     req.headers.getlist("origin") == [cfg.issuer]
                     and req.headers.getlist("content-type") == ["application/json"]
@@ -201,7 +244,10 @@ def build(cfg, admin=False, transport=None):
             {
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                "Content-Security-Policy": response.headers.get(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                ),
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -223,14 +269,33 @@ def build(cfg, admin=False, transport=None):
 
         return api
 
-    start = cfg.hestia + "/auth/start"
+    root = cfg.root
+    marker_cookie = "__Host-" + cfg.slug + "-join"
+    start = cfg.destination + "/auth/start"
 
-    @api.get(ROOT)
-    def info():
-        return {"brand": "Hestia", "signIn": start}
+    if cfg.brand:
+        from pages import mount
 
-    @api.post(ROOT + "inspect")
+        mount(api, cfg)
+    else:
+
+        @api.get(root)
+        def info():
+            return {"brand": cfg.slug, "signIn": start}
+
+    @api.post(root + "inspect")
     def inspect(body: Invite):
+        record = store.query(
+            "SELECT state,expires FROM invitations WHERE policy=? AND digest=?",
+            store.policy,
+            digest(body.invite),
+        )
+        if record:
+            state = record[0]["state"]
+            if state == "active" and record[0]["expires"] <= now():
+                raise HTTPException(410, "expired")
+            if state in ("used", "pending", "revoked"):
+                raise HTTPException(410, state)
         store.active(body.invite)
         return {
             "status": "active",
@@ -243,7 +308,126 @@ def build(cfg, admin=False, transport=None):
             base_url=cfg.issuer, timeout=8, transport=transport, trust_env=False
         )
 
-    @api.post(ROOT + "signup")
+    # Confirmation binds the app, private provider cookie, member, bearer link and deadline.
+    # A restart invalidates outstanding confirmations. Consumption is a separate atomic CAS.
+    signing_key = secrets.token_bytes(32)
+
+    def current(request, client):
+        access = request.cookies.get(ACCESS, "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", access):
+            return None
+        client.cookies.set(ACCESS, access)
+        res = client.get("/api/users/me")
+        if res.status_code == 401:
+            return None
+        user = res.raise_for_status().json()
+        if user["disabled"] or str(UUID(user["id"])) != user["id"]:
+            raise HTTPException(403, "sign_in")
+        keys = client.get("/api/webauthn/credentials").raise_for_status().json()
+        if not isinstance(keys, list):
+            raise HTTPException(503, "provider_policy")
+        return user, bool(keys)
+
+    def proof(request, user, invite, expires):
+        message = json.dumps(
+            [store.policy, request.cookies[ACCESS], user["id"], invite, expires]
+        )
+        return hmac.new(signing_key, message.encode(), "sha256").hexdigest()
+
+    @api.post(root + "account")
+    def account(request: Request, body: Recognition):
+        with provider() as client:
+            person = current(request, client)
+            if not person:
+                response = JSONResponse({"signedIn": False})
+                if ACCESS in request.cookies:
+                    response.delete_cookie(ACCESS, secure=True, httponly=True)
+                return response
+            user, enrolled = person
+            member = any(
+                g["id"] == str(cfg.group) and g["name"] == cfg.group_name
+                for g in (user["userGroups"] or [])
+            )
+            info = {
+                "signedIn": True,
+                "name": user["firstName"] or user["username"],
+                "member": member,
+                "enrolled": enrolled,
+                "resume": not enrolled
+                and member
+                and store.registered(
+                    user["id"], request.cookies.get(marker_cookie, "")
+                ),
+            }
+            if (
+                body.invite
+                and enrolled
+                and not member
+                and cfg.grant_key
+                and not user["isAdmin"]
+            ):
+                store.active(body.invite)
+                expires = now() + 300
+                info.update(
+                    expires=expires,
+                    confirmation=proof(request, user, body.invite, expires),
+                )
+            return info
+
+    @api.post(root + "accept")
+    def accept(request: Request, body: Acceptance):
+        if not cfg.grant_key:
+            raise HTTPException(403, "approval_required")
+        with provider() as browser:
+            person = current(request, browser)
+            if not person or not person[1]:
+                raise HTTPException(403, "sign_in")
+            user = person[0]
+            if (
+                user["isAdmin"]
+                or body.expires <= now()
+                or not secrets.compare_digest(
+                    proof(request, user, body.invite, body.expires), body.confirmation
+                )
+            ):
+                raise HTTPException(403, "different_account")
+            with provider() as operator:
+                url = "/api/user-groups/" + str(cfg.group)
+                operator.headers["X-API-Key"] = cfg.grant_key
+                # v2.19.3 replaces the entire list. Require an exclusive writer for
+                # this group, including signup. Never retry an uncertain PUT.
+                claim = store.active(body.invite, claim=True)
+                try:
+
+                    def members():
+                        group = operator.get(url).raise_for_status().json()
+                        if (
+                            group["id"] != str(cfg.group)
+                            or group["name"] != cfg.group_name
+                            or group.get("ldapId")
+                            or not isinstance(group["users"], list)
+                        ):
+                            raise HTTPException(503, "provider_policy")
+                        return {str(UUID(u["id"])) for u in group["users"]}
+
+                    before = members()
+                    if user["id"] in before:
+                        raise HTTPException(409, "already_member")
+                    if body.expires <= now():
+                        raise HTTPException(403, "different_account")
+                except Exception:
+                    store.resolve(claim)
+                    raise
+                after = before | {user["id"]}
+                operator.put(
+                    url + "/users", json={"userIds": sorted(after)}
+                ).raise_for_status()
+                if members() != after:
+                    raise HTTPException(503, "check_account")
+                store.resolve(claim, user["id"])
+                return {"signIn": start}
+
+    @api.post(root + "signup")
     def signup(body: Signup, request: Request):
         if request.cookies.get(ACCESS):
             raise HTTPException(409, "existing_session")
@@ -322,7 +506,7 @@ def build(cfg, admin=False, transport=None):
                 ACCESS, access, secure=True, httponly=True, samesite="lax", path="/"
             )
             response.set_cookie(
-                RESUME,
+                marker_cookie,
                 marker,
                 max_age=DAY,
                 secure=True,
@@ -332,7 +516,7 @@ def build(cfg, admin=False, transport=None):
             )
             return response
 
-    @api.post(ROOT + "resume")
+    @api.post(root + "resume")
     def resume(request: Request):
         access = request.cookies.get(ACCESS)
         if (
@@ -351,7 +535,7 @@ def build(cfg, admin=False, transport=None):
             if me.status_code in (401, 403):
                 raise HTTPException(401, "sign_in")
             user = me.raise_for_status().json()
-            if not store.registered(user["id"], request.cookies.get(RESUME, "")):
+            if not store.registered(user["id"], request.cookies.get(marker_cookie, "")):
                 raise HTTPException(403, "different_account")
             check_group(user, cfg)
             credentials = (
@@ -373,13 +557,25 @@ def factory():
         return FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     role = os.environ["JOIN_ROLE"]
     credential = {"admin": "JOIN_OPERATOR_KEY", "public": "JOIN_POCKET_KEY"}[role]
+    grant_key = os.getenv("JOIN_GRANT_KEY") if role == "public" else None
+    if grant_key and (
+        os.getenv("JOIN_EXCLUSIVE_GROUP_WRITER") != "1"
+        or grant_key == os.environ[credential]
+    ):
+        raise ValueError(
+            "Existing-member grants require an exclusive group writer and separate credential"
+        )
     return build(
         Settings(
             os.environ["JOIN_ISSUER"],
-            os.environ["JOIN_HESTIA"],
+            os.environ.get("JOIN_DESTINATION") or os.environ["JOIN_HESTIA"],
             UUID(os.environ["JOIN_GROUP_ID"]),
             os.environ["JOIN_DATABASE"],
             os.environ[credential],
+            slug=os.getenv("JOIN_APP", "hestia"),
+            group_name=os.environ["JOIN_GROUP_NAME"],
+            brand=Path(os.environ["JOIN_BRAND"]) if role == "public" else None,
+            grant_key=grant_key,
             first_name_only=os.getenv("JOIN_FIRST_NAME_ONLY") == "1",
         ),
         admin=role == "admin",

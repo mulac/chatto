@@ -86,6 +86,7 @@ def env(tmp_path):
         firstName="Test",
         email="test@example.invalid",
     )
+    state.update(config=cfg, provider=pocket)
     return admin, public, invitation, data, state
 
 
@@ -278,3 +279,40 @@ def test_logout_empty_provider_cookie(env):
     _, c, _, d, _ = env
     c.cookies.set(j.ACCESS, "")
     assert c.post(j.ROOT + "signup", json=d).status_code == 201
+
+
+def test_anonymous_preview(env, tmp_path):
+    admin, _, invite, d, state = env
+    cfg = state["config"]
+    assets = tmp_path / cfg.slug
+    assets.mkdir()
+    for name in ("Inter.woff2", "SpaceGrotesk_700Bold.ttf"):
+        (tmp_path / name).write_bytes(b"fixture")
+    for name in ("mark.svg", "art.png", "brand.css"):
+        (assets / name).write_bytes(b"fixture")
+    (assets / "brand.json").write_text(
+        '{"name":"Test","art":"art.png","intro":"Test","returning":"Welcome"}'
+    )
+    c = TestClient(
+        j.build(
+            replace(cfg, brand=assets), transport=httpx.MockTransport(state["provider"])
+        ),
+        base_url=cfg.issuer,
+    )
+    for method, headers in (
+        ("HEAD", {}),
+        ("GET", {"User-Agent": "WhatsApp link preview"}),
+        ("GET", {"Sec-Purpose": "prefetch"}),
+    ):
+        response = c.request(method, invite["url"], headers=headers)
+        assert response.status_code == 200 and d["invite"] not in response.text
+        assert (
+            "set-cookie" not in response.headers
+            and "sha256-" in response.headers["content-security-policy"]
+        )
+    assert admin.get("/invitations").json()[0]["status"] == "active"
+    headers = {"Origin": cfg.issuer, "X-Join": "1"}
+    assert c.post(cfg.root + "signup", headers=headers, json=d).status_code == 201
+    c.cookies.clear()
+    assert c.post(cfg.root + "signup", headers=headers, json=d).status_code == 410
+    assert state["created"] == 1
