@@ -258,6 +258,21 @@ try:
             print(action, result[0])
             return result
 
+        revoked = admin.post("/invitations").json()
+        page.goto(revoked["url"])
+        assert admin.delete("/invitations/" + revoked["id"]).status_code == 200
+        assert call("inspect")[0] == 410
+        page.goto(url.split("#")[0] + "#" + "z" * 43)
+        assert call("inspect")[0] == 410
+        page.goto(url)
+        assert call("inspect")[0] == 200
+        assert (
+            call(
+                "signup",
+                dict(username="fixture", firstName="Test", email="a@example.invalid"),
+            )[0]
+            == 409
+        )
         assert call("inspect")[0] == 200
         assert (
             call(
@@ -291,7 +306,10 @@ try:
         )
         dest = call("resume")[1]["signIn"]
         assert call("inspect")[0] == 410
-        assert admin.get("/invitations").json()[0]["status"] == "used"
+        assert sorted(v["status"] for v in admin.get("/invitations").json()) == [
+            "revoked",
+            "used",
+        ]
         for i in range(2):
             page.goto(dest)
             page.wait_for_url(app + "/", timeout=10000)
@@ -311,5 +329,14 @@ try:
             )
             assert page.request.get(app + "/auth/session").status == 401
             print("passkey + OIDC session, protected API and local logout OK", i + 1)
+        other = post("user-groups", name="another", friendlyName="Other group")["id"]
+        p.put(
+            "/api/oidc/clients/" + client + "/allowed-user-groups",
+            json={"userGroupIds": [other]},
+        ).raise_for_status()
+        page.goto(dest)
+        page.wait_for_timeout(1200)
+        assert page.request.get(app + "/auth/session").status == 401
+        print("Provider restricted to other group: no Hestia session")
 finally:
     sp.run(["docker", "stop", container], stdout=sp.DEVNULL)
