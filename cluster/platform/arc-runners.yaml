@@ -1,0 +1,16 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: arc-runners
+  namespace: flux-system
+spec:
+  path: ./apps/arc-runners
+  prune: true
+  # The runner release is intentionally suspended until private credential setup.
+  wait: false
+  interval: 10m
+  dependsOn:
+    - name: gvisor
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
