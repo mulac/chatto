@@ -66,7 +66,7 @@ def grant(tmp_path):
                     "id": state["subject"],
                     "disabled": False,
                     "firstName": "Example",
-                    "userGroups": [],
+                    "userGroups": state.get("groups", []),
                     "isAdmin": False,
                 },
             )
@@ -162,6 +162,7 @@ def test_revocation_and_expiry(grant, monkeypatch):
 
 def test_resource_lock_across_reconfiguration_and_restore(tmp_path, monkeypatch):
     from fastapi import HTTPException
+
     import ledger
 
     path = tmp_path / "shared.sqlite"
@@ -280,3 +281,45 @@ def test_canonical_origin(bad):
 def test_origins():
     for valid in ("https://[::1]:8443", "https://127.0.0.1", "https://xn--9ca.example"):
         require_origin(valid)
+
+
+def test_one_use_session_comparison(grant, monkeypatch):
+    c, cfg, state, issue = grant
+    invite = issue()["invite"]
+    request = {"invite": invite, "continue_session": True}
+
+    def recognize():
+        return c.post(cfg.root + "account", json=request).json()
+
+    assert "ticket" not in recognize()
+    state["groups"] = [{"name": cfg.group_name, "id": str(cfg.group)}]
+    state["enrolled"] = False
+    assert "ticket" not in recognize()
+    state["enrolled"] = True
+    server = TestClient(c.app, base_url=cfg.issuer, headers={"X-Session-Match": "1"})
+    path = cfg.root + "match"
+
+    def check(ticket, **kwargs):
+        data = {
+            "ticket": ticket,
+            "subject": state["subject"],
+            "issuer": cfg.issuer,
+            "destination": cfg.destination,
+            "group": cfg.group_name,
+        }
+        return server.post(path, json={**data, **kwargs}).json()["matches"]
+
+    ticket = recognize()["ticket"]
+    assert c.post(path, json={}).status_code == 403
+    assert check(ticket)
+    assert not check(ticket)
+    for key in ("issuer", "destination", "subject", "group"):
+        ticket = recognize()["ticket"]
+        assert not check(ticket, **{key: "different"})
+        assert not check(ticket)
+    ticket = recognize()["ticket"]
+    clock = j.time.monotonic()
+    monkeypatch.setattr(j.time, "monotonic", lambda: clock + 31)
+    assert not check(ticket)
+    assert state["writes"] == 0
+    j.Store(cfg).active(invite)

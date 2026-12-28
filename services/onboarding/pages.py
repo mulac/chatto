@@ -36,6 +36,9 @@ def mount(api, cfg):
     public = {k: config[k] for k in ("name", "intro", "returning")}
     public["signIn"] = cfg.destination + "/auth/start"
 
+    if config.get("continueSession") is True:
+        public["continueSession"] = cfg.destination + "/auth/continue"
+
     @api.head(cfg.root)
     @api.get(cfg.root)
     def page():

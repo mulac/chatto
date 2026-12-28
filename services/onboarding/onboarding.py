@@ -11,16 +11,18 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from origins import require_origin
-import ledger
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+
+import ledger
+from origins import require_origin
 
 ROOT = "/join/hestia/"
 RESUME = "__Host-hestia-join"
@@ -113,7 +115,11 @@ class Store:
             expires,
             self.resource,
         )
-        return dict(id=id, expiresAt=expires, url=cfg.issuer + cfg.root + "#" + token)
+        return {
+            "id": id,
+            "expiresAt": expires,
+            "url": cfg.issuer + cfg.root + "#" + token,
+        }
 
     def records(self):
         return [
@@ -191,7 +197,17 @@ class Invite(BaseModel):
     invite: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 
 
+class Match(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ticket: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    subject: str = Field(min_length=1, max_length=255)
+    destination: str
+    issuer: str
+    group: str
+
+
 class Recognition(BaseModel):
+    continue_session: bool = False
     model_config = ConfigDict(extra="forbid", strict=True)
     invite: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
 
@@ -239,7 +255,16 @@ def build(cfg, admin=False, transport=None):
             allowed = req.headers.getlist("host") == [urlsplit(cfg.issuer).netloc] and (
                 req.method in ("GET", "HEAD")
                 or (
-                    req.headers.getlist("origin") == [cfg.issuer]
+                    req.method == "POST"
+                    and req.url.path == cfg.root + "match"
+                    and "origin" not in req.headers
+                    and "cookie" not in req.headers
+                    and req.headers.getlist("content-type") == ["application/json"]
+                    and req.headers.getlist("x-session-match") == ["1"]
+                )
+                or (
+                    req.url.path != cfg.root + "match"
+                    and req.headers.getlist("origin") == [cfg.issuer]
                     and req.headers.getlist("content-type") == ["application/json"]
                     and req.headers.getlist("x-join") == ["1"]
                 )
@@ -355,6 +380,26 @@ def build(cfg, admin=False, transport=None):
         )
         return hmac.new(signing_key, message.encode(), "sha256").hexdigest()
 
+    # Ephemeral equality check only. No account data leaves the issuer and a
+    # successful comparison can neither establish a session nor grant access.
+    tickets = {}
+    lock = Lock()
+
+    @api.post(root + "match")
+    def match(body: Match):
+        with lock:
+            record = tickets.pop(body.ticket, None)
+        return {
+            "matches": bool(
+                record
+                and record[0] > time.monotonic()
+                and record[1] == body.subject
+                and body.destination == cfg.destination
+                and body.issuer == cfg.issuer
+                and body.group == cfg.group_name
+            )
+        }
+
     @api.post(root + "account")
     def account(request: Request, body: Recognition):
         with provider() as client:
@@ -393,6 +438,16 @@ def build(cfg, admin=False, transport=None):
                     expires=expires,
                     confirmation=proof(request, user, body.invite, expires),
                 )
+            if member and enrolled and body.continue_session and body.invite:
+                store.active(body.invite)
+                with lock:
+                    clock = time.monotonic()
+                    for key in list(tickets):
+                        if tickets[key][0] <= clock:
+                            del tickets[key]
+                    if len(tickets) < 4096:
+                        info["ticket"] = secrets.token_urlsafe(32)
+                        tickets[info["ticket"]] = (clock + 30, user["id"])
             return info
 
     @api.post(root + "accept")

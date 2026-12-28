@@ -119,7 +119,7 @@ function enter() {
 function confirmEntry() {
   view(
     "Passkey ready",
-    "Pocket ID will ask you to sign in and confirm your passkey to open " + app.name + ".",
+    "Pocket ID will ask you to sign in and confirm your passkey to open " + app.name + ". Cancel opens account settings. To resume, reopen your invitation in this browser and choose Sign in.",
     button("Continue to Pocket ID", enter, true, true),
   );
 }
@@ -144,31 +144,39 @@ function unavailable(state) {
     ],
     used: [
       "Invitation already used",
-      "If you’ve already joined " + app.name + ", sign in with your passkey. Otherwise, ask for a new link.",
+      "If you’ve already joined " + app.name + ", sign in with your passkey. Otherwise, request a new invitation.",
     ],
     pending: [
       "Setup in progress",
       "Check your Pocket ID account or ask the person who invited you for help.",
     ],
   }[state] || ["Invitation unavailable", "Ask for a new invitation to " + app.name + "."];
-  view(
-    title,
-    copy,
-    button(
-      "Sign in with Pocket ID",
-      () => {
-        invite = "";
-        return load(false);
-      },
-      true,
-      true,
-    ),
-  );
+  invite = "";
+  view(title, copy, state === "expired"
+    ? alt("Already joined?", "Sign in", directSignIn)
+    : button("Sign in with Pocket ID", directSignIn, true, true));
+}
+async function directSignIn() {
+  account = await request("account", {});
+  if (account.signedIn) return load(false);
+  return authenticate();
+}
+async function signOut() {
+  await request("/api/webauthn/logout", {});
+  account = await request("account", {});
+  if (account.signedIn) throw new Error("logout_failed");
 }
 async function switchAccount() {
-  await request("/api/webauthn/logout", {});
-  account = null;
-  login();
+  await signOut();
+  return authenticate();
+}
+async function fullLogout() {
+  await signOut();
+  view(
+    "You’re signed out",
+    "You’ve signed out of " + app.name + " and Pocket ID on this device.",
+    button("Sign in with Pocket ID", directSignIn, true, true),
+  );
 }
 async function authenticate() {
   if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON) return recovery();
@@ -265,7 +273,12 @@ async function load(initial = true) {
     if (!/^[A-Za-z0-9_-]{43}$/.test(invite)) return unavailable();
     policy = await request("inspect", { invite });
     if (!account.signedIn) return signup();
-    if (!account.member && account.enrolled) account = await request("account", { invite });
+    if (account.enrolled) {
+      account = await request("account", {
+        invite, continue_session: Boolean(initial && app.continueSession),
+      });
+      if (account.ticket) return location.replace(app.continueSession + "#" + account.ticket);
+    }
   }
   if (!account.signedIn) return login();
   const other = alt("Signed in with Pocket ID.", "Switch account", switchAccount);
@@ -274,7 +287,7 @@ async function load(initial = true) {
       "You’re signed out",
       "You’ve left " + app.name + ". Pocket ID is still signed in on this device.",
       button("Continue as " + account.name, () => load(false)),
-      alt("", "Sign out of Pocket ID too", switchAccount),
+      alt("", "Sign out of Pocket ID too", fullLogout),
     );
   if (account.member && account.enrolled) return enter();
   if (account.confirmation)

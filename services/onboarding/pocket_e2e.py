@@ -371,12 +371,15 @@ try:
             output = os.getenv("TEST_SHOTS")
             if not output:
                 return
-            for w, h in [(390, 844), (1440, 900)]:
+            for w, h in [(360, 800), (390, 844), (430, 932), (1440, 900)]:
                 page.set_viewport_size({"width": w, "height": h})
                 page.evaluate("document.fonts.ready")
                 page.wait_for_timeout(500)
-                geometry = page.locator(".cta").first.bounding_box()
-                print("Action geometry", name, w, geometry)
+                if page.locator("#panel main h1").count():
+                    geometry = page.evaluate("""()=>['#panel','main h1','main p','main button'].map(k=>{
+                        const {y,height}=document.querySelector(k).getBoundingClientRect();
+                        return [y,height]})""")
+                    print("Geometry", name, w, geometry)
                 page.screenshot(path=str(Path(output) / f"{name}-{w}.png"))
 
         def see(title):
@@ -434,11 +437,22 @@ try:
         )
         page.goto(expired["url"])
         see("This link has expired")
+        shot("expired")
         revoked = admin.post("/invitations").json()
         admin.delete("/invitations/" + revoked["id"])
         page.goto(revoked["url"])
         see("Invitation unavailable")
+        shot("unavailable")
         page.goto(second_app + "/")
+        embedded = browser.new_page(ignore_https_errors=True)
+        embedded.add_init_script(
+            "Object.defineProperty(window, 'PublicKeyCredential', {value: undefined})"
+        )
+        embedded.goto(url)
+        embedded.get_by_role("heading", name="Open in your browser").wait_for()
+        embedded.close()
+        assert invitation_status() == "active"
+        print("Unsupported browser fallback retained invitation")
         page.goto(url)
         see("You’re invited")
         shot("invite")
@@ -480,8 +494,18 @@ try:
         page.goto(issuer + join.ROOT)
         click("Create passkey")
         see("Passkey ready")
+        shot("ready")
         click("Continue to Pocket ID")
+        page.wait_for_url(issuer + "/interaction?*")
+        page.get_by_text("Cancel", exact=True).click()
+        page.wait_for_url(issuer + "/settings/account*")
+        assert page.request.get(app + "/auth/session").status == 401
+        print("Stock cancel landed on settings, no Hestia session")
+        page.goto(url)
+        see("Invitation already used")
+        click("Sign in with Pocket ID")
         stock(app)
+        shot("workspace")
         click("Hestia menu")
         page.get_by_role("button", name="Sign out", exact=True).wait_for()
         click("Invite someone")
@@ -539,20 +563,25 @@ try:
         click("Hestia menu")
         personal.locator(".lucide-paw-print").wait_for()
         print("Coastal label, manual icon and same-owner device recovery verified")
+        shot("profiles")
         assert page.url == app + "/"
         page.goto(url)
         see("Invitation already used")
+        shot("used")
         page.goto(issuer + "/join/alpholio/#" + url.split("#")[1])
         see("Invitation unavailable")
+        page.goto(issuer + cfg2.root)
+        see("Access needed")
+        shot("denied")
         other_invite = second_admin.post("/invitations").json()["url"]
         page.goto(app + "/")
         page.goto(other_invite)
         see("You’re invited")
         page.get_by_text("Continue as Test").wait_for()
         shot("known")
-        click("Switch account")
-        see("Welcome back")
-        click("Sign in with Pocket ID")
+        with page.expect_request(issuer + "/api/webauthn/login/start"):
+            click("Switch account")
+        print("Switch: one action to passkey")
         page.get_by_text("Continue as Test").wait_for()
         # Stock reauthentication limit is five requests plus one per ten seconds.
         time.sleep(21)
@@ -572,24 +601,45 @@ try:
         click("Hestia menu")
         click("Sign out")
         see("You’re signed out")
+        shot("out")
         assert page.request.get(app + "/auth/session").status == 401
         click("Sign out of Pocket ID too")
-        see("Welcome back")
+        page.get_by_text(
+            "You’ve signed out of Hestia and Pocket ID on this device."
+        ).wait_for()
+        assert page.request.get(issuer + "/api/users/me").status == 401
+        shot("fullout")
+        page.goto(expired["url"])
+        see("This link has expired")
         time.sleep(21)
-        click("Sign in with Pocket ID")
+        with page.expect_request(issuer + "/api/webauthn/login/start"):
+            click("Sign in")
+        print("Expired: one action to passkey")
         stock(app)
         assert page.request.get(app + "/auth/session").json()["subject"] == me["id"]
         print("Returning login and second app verified")
         new_link = admin.post("/invitations").json()["url"]
-        page.goto(new_link)
-        # A current member skips joining and goes to the sign-in flow.
-        page.wait_for_url(issuer + "/interaction?*")
+        current = page.request.get(app + "/auth/session").json()
+        with page.expect_response(
+            lambda r: r.url == app + "/auth/continue" and r.request.method == "POST"
+        ) as resumed:
+            page.goto(new_link)
+        assert resumed.value.status == 204
+        page.wait_for_url(app + "/")
+        assert page.request.get(app + "/auth/session").json() == current
+        print("Fresh invitation: zero actions, same session; invite reused below")
+        click("Hestia menu")
+        personal.locator(".lucide-paw-print").wait_for()
+        page.get_by_text("Retirement search", exact=True).wait_for()
         assert (
             page.request.post(app + "/auth/logout", headers={"Origin": app}).status
             == 200
         )
         page.goto(issuer + join.ROOT + "#out")
         click("Sign out of Pocket ID too")
+        page.get_by_text(
+            "You’ve signed out of Hestia and Pocket ID on this device."
+        ).wait_for()
         page.goto(new_link)
         cdp.send(
             "WebAuthn.clearCredentials", {"authenticatorId": device["authenticatorId"]}
@@ -627,4 +677,4 @@ try:
         assert page.request.get(second_app + "/auth/session").status == 401
         print("Switched account and wrong group denied")
 finally:
-    sp.run(["docker", "stop", container], stdout=sp.DEVNULL)
+    sp.run(["docker", "stop", container], stdout=sp.DEVNULL, check=True)
