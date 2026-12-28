@@ -130,8 +130,8 @@ metadata:
 spec:
   interval: 30m
   releaseName: lab-hestia
-  # Remains suspended until the shared GitHub App Secret and live isolation canary are ready.
-  suspend: true
+  # Repository-scoped pilot. Scale to zero while idle.
+  suspend: false
   dependsOn:
     - name: arc-controller
       namespace: arc-system
@@ -184,6 +184,54 @@ spec:
           runAsGroup: 1001
           seccompProfile:
             type: RuntimeDefault
+        # kube-router may apply egress policy after pod creation. Keep the
+        # runner process stopped until the sandbox passes repeated checks.
+        initContainers:
+          - name: verify-isolation
+            image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+            env:
+              - name: NODE_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+            command:
+              - /bin/bash
+              - -ec
+              - |
+                set -uo pipefail
+                test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+                test ! -e /var/run/docker.sock
+                uname -r | grep -qi gvisor
+                blocked() {
+                  local rc=0 msg
+                  msg=$(LC_ALL=C timeout 3 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "$1" "$2" 2>&1) || rc=$?
+                  if [[ $rc == 124 || ( $rc == 1 && "$msg" == *"Connection refused"* ) ]]; then
+                    return 0
+                  fi
+                  echo "Private endpoint reachable or isolation check failed" >&2
+                  exit 1
+                }
+                test -n "$NODE_IP" && test -n "$KUBERNETES_SERVICE_HOST" || exit 1
+                sleep 5
+                for attempt in 1 2 3; do
+                  curl --noproxy '*' -fsS --max-time 5 -o /dev/null https://github.com/
+                  blocked "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT_HTTPS"
+                  blocked "$NODE_IP" 10250
+                  blocked "$NODE_IP" 9100
+                  sleep 1
+                done
+                echo "Runner isolation checks passed"
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+            resources:
+              requests:
+                cpu: 25m
+                memory: 32Mi
+              limits:
+                cpu: 250m
+                memory: 128Mi
         containers:
           - name: runner
             image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
