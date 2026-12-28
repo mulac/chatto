@@ -52,3 +52,16 @@ jobs:
           version: "0.21.12"
           module: ci
           call: check --source=.
+
+  onboarding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: services/onboarding
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 -m pip install -r requirements.txt pytest
+      - run: python3 -m pytest -q
