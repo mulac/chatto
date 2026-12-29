@@ -1,0 +1,35 @@
+# Strategic merge patch for Deployment property-api, container property-api.
+# NOT referenced by apps/property/kustomization.yaml. Applying it is a separate,
+# reviewed change after the gates in README.md pass.
+#
+# Only the OIDC login settings. The optional H-menu invitation bridge
+# (HESTIA_INVITE_BROKER, hestia-invite-admins, hestia-invite-client) is left out
+# on purpose: its private mTLS gateway and onboarding workers are not deployed,
+# and a missing referenced Secret would stop the pod from starting.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: property-api
+  namespace: property
+spec:
+  template:
+    spec:
+      containers:
+        - name: property-api
+          env:
+            - name: HESTIA_AUTH
+              value: oidc
+            - name: HESTIA_ORIGIN
+              value: https://property.tail1bf2c0.ts.net
+            - name: HESTIA_ISSUER
+              value: https://id.tail1bf2c0.ts.net
+            - name: HESTIA_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: hestia-oidc
+                  key: client-id
+            - name: HESTIA_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: hestia-oidc
+                  key: client-secret
