@@ -31,3 +31,27 @@ Retire the VM worker only after ARC passes the full suite, live container tests,
 ## Rollback
 
 Stop routing jobs to `lab-hestia` before de-registering it; cancel pending jobs, ensure idle, and suspend/remove its HelmRelease in GitOps. Verify deletion of the runner registration/listener and remove the retired scale set from GitOps. With account-wide access, removing a scale set does not revoke the App’s repository permissions. Keep the App and Secret while other scale sets depend on them. Do not remove any existing production configuration. If the controller is later removed, first remove its scale sets; CRDs are cluster-scoped though controller RBAC is namespace-scoped.
+
+## Homelab NixOS runner
+
+`lab-homelab` is a separate repository-scoped scale set for the private
+`mulac/homelab` repository. It uses the same ARC chart, digest-pinned runner
+image, gVisor runtime, isolation checks and restricted network policy as
+`lab-hestia`. It scales from zero to one runner and runs on `slate`.
+
+It reuses `arc-runners/mulac-arc-github-auth`, the existing GitHub App
+credential, which must include `mulac/homelab`. For separate credentials,
+Calum can install a dedicated GitHub App on that repository only with
+Administration read/write and Metadata read-only, create the Secret himself,
+and change `githubConfigSecret` in `lab-homelab.yaml`. Never mount the
+credential in a workflow pod.
+
+The dedicated 30 GiB PVC `lab-homelab-nix-cache` is mounted at `/nix` only in
+the homelab runner. It stores Nix itself, the Nix store and fetched flake
+inputs between jobs. Hestia runners do not mount it. Flux retains this PVC if
+it is removed from Git; delete it manually only after removing the runner.
+
+Merge and deploy this change first. Check that the `lab-homelab` HelmRelease
+is Ready, then merge the companion `mulac/homelab` workflow change. Run the
+homelab NixOS workflow twice to verify the initial download and subsequent
+cache reuse.
