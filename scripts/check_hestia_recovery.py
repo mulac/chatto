@@ -298,3 +298,36 @@ def test_invalid_history(zero_household, sql):
         db.execute(sql)
     with pytest.raises(ValueError):
         gate.run("stage", root, work, "oidc", TARGET, policy)
+
+
+def test_anchored_v7_encrypted_restore(fixture, monkeypatch):
+    from app.db import init_state_db
+    from tests.test_transition_coastal_gb_heatmap import _write_gb_coastal_snapshot
+
+    source, _, work, _ = fixture
+    old = work.parent / "anchored-house"
+    monkeypatch.setenv("HESTIA_AUTH", "off")
+    monkeypatch.setenv("HESTIA_DATA_DIR", str(old))
+    init_state_db()
+    snap = old / "snapshots" / gate.V7_NAME
+    shutil.copytree(source / "snapshots/current", snap)
+    (snap.parent / "current").symlink_to(snap.name)
+    (snap / "release.json").unlink()
+    _write_gb_coastal_snapshot(snap)
+    for name in ("uk_towns.parquet", "uk_enrichments.parquet", "price_paid_resolved.parquet"):
+        shutil.copyfile(snap / "uk_locations.parquet", snap / name)
+    manifest = snap / "manifest.json"
+    manifest.write_text(json.dumps({
+        "files": {n: (snap / n).stat().st_size for n in gate.V7_FILES},
+        "sha256": {n: gate.digest(snap / n) for n in gate.V7_FILES},
+    }))
+    # Fix the synthetic anchor before running either phase.
+    monkeypatch.setattr(gate, "V7_MANIFEST", gate.digest(manifest))
+    policy = {"v7": {"manifest": gate.V7_MANIFEST}}
+    gate.run("stage", old, work, "off", TARGET, policy)
+    encrypted_readback(work)
+    gate.run("verify", old, work, "off", TARGET, policy)
+    assert not (snap / "release.json").exists()
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    with pytest.raises(ValueError):
+        gate.run("verify", old, work, "off", TARGET, policy)

@@ -79,6 +79,79 @@ class Recovery(unittest.TestCase):
             self.stage()
 
 
+class AnchoredCatalogue(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "snapshots" / gate.V7_NAME
+        self.path.mkdir(parents=True)
+        (self.path.parent / "current").symlink_to(self.path.name)
+        for name in gate.V7_FILES:
+            (self.path / name).write_bytes(b"fixture")
+        self.data = {
+            "files": {n: 7 for n in gate.V7_FILES},
+            "sha256": {n: gate.digest(self.path / n) for n in gate.V7_FILES},
+        }
+        self.raw = json.dumps(self.data).encode()
+        self.manifest = self.path / "manifest.json"
+        self.manifest.write_bytes(self.raw)
+        self.pin = gate.digest(self.manifest)
+
+    def check(self, mode="off"):
+        # A disposable trust anchor. The production constant must reject it.
+        with patch.object(gate, "V7_MANIFEST", self.pin):
+            gate.snapshot(self.root, mode, {"manifest": self.pin})
+
+    def test_changed_manifest_or_file(self):
+        with self.assertRaises(ValueError):
+            gate.snapshot(self.root, "off", {"manifest": self.pin})
+        for mode in ("legacy", "oidc"):
+            with self.assertRaises(ValueError):
+                self.check(mode)
+        self.manifest.write_bytes(self.raw + b" ")
+        with self.assertRaises(ValueError):
+            self.check()
+        self.manifest.write_bytes(self.raw)
+        extra = self.path / "extra"
+        extra.write_bytes(b"fixture")
+        with self.assertRaises(ValueError):
+            self.check()
+        extra.unlink()
+        item = self.path / "uk_towns.parquet"
+        item.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.check()
+        item.unlink()
+        with self.assertRaises(ValueError):
+            self.check()
+        item.symlink_to("uk_locations.parquet")
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_even_authenticated_malformed_catalogue_fails(self):
+        hashes = self.data["sha256"]
+        name = "uk_towns.parquet"
+        sizes = self.data["files"]
+        invalid = [
+            self.data | {"sha256": hashes | {"../extra": hashes[name]}},
+            self.data | {"sha256": hashes | {name: "0" * 64}},
+            self.data | {"sha256": hashes | {name: "bad"}},
+            self.data | {"sha256": {k: v for k, v in hashes.items() if k != name}},
+            self.data | {"files": sizes | {name: True}},
+            self.data | {"files": sizes | {name: 8}},
+            self.data | {"files": {}},
+        ]
+        for raw in [json.dumps(d).encode() for d in invalid] + [
+            b'{', b'{"sha256": {},' + self.raw[1:],
+            self.raw.replace(b'"files": {', b'"files": {"uk_towns.parquet":7,'),
+        ]:
+            self.manifest.write_bytes(raw)
+            self.pin = gate.digest(self.manifest)
+            with self.assertRaises(ValueError):
+                self.check()
+
+
 class Promotion(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -268,6 +341,17 @@ class Promotion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pins.verify_predeploy_alignment(self.root, LOCK["index"])
             path.write_text(prior)
+
+    def test_anchor_policy(self):
+        policy = self.job.parent / "policy.json"
+        expected = json.dumps({"v7": {"manifest": gate.V7_MANIFEST}})
+        policy.write_text(expected)
+        self.promote()
+        for invalid in (expected.replace(gate.V7_MANIFEST, "0" * 64),
+                        '{"v7": {},' + expected[1:], '{"v7": {}}'):
+            policy.write_text(invalid)
+            with self.assertRaises(ValueError):
+                self.promote()
 
     def test_same_mode_policy_change(self):
         name = self.promote()

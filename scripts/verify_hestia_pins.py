@@ -270,7 +270,13 @@ def verify_predeploy_alignment(root, expected_digest):
         if d["kind"] == "ConfigMap" and d["metadata"]["name"] == code
     ]
     r.require(mounted["gate.py"] == (gate / "gate.py").read_text())
-    policy = json.loads(mounted["policy.json"])
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        r.require(len(obj) == len(pairs))
+        return obj
+
+    policy = json.loads(mounted["policy.json"], object_pairs_hook=unique_keys)
+    r.require(isinstance(policy, dict))
     mode = r.auth(backup)
     r.require(set(policy) <= {"inventorySha256", "v7"})
     if mode == "oidc":
@@ -282,15 +288,19 @@ def verify_predeploy_alignment(root, expected_digest):
         r.require("inventorySha256" not in policy)
         if "v7" in policy:
             v7 = policy["v7"]
-            r.require(
-                lock
-                and set(v7) == {"files", "manifest"}
-                and len(v7["files"]) == 9
-                and all(
-                    re.fullmatch("[a-f0-9]{64}", d)
-                    for d in [v7["manifest"], *v7["files"].values()]
+            r.require(lock and mode == "off" and isinstance(v7, dict))
+            if set(v7) == {"manifest"}:
+                r.require(v7["manifest"] == "b3187c68660b52d5f15bbc1e8fe48041a8cd12537b6e4fff049e42265eae952b")
+            else:
+                r.require(
+                    set(v7) == {"files", "manifest"}
+                    and isinstance(v7["files"], dict)
+                    and len(v7["files"]) == 9
+                    and all(
+                        re.fullmatch("[a-f0-9]{64}", d)
+                        for d in [v7["manifest"], *v7["files"].values()]
+                    )
                 )
-            )
     app_render = r.render(root / "apps/property")
     r.resources(
         app_render,

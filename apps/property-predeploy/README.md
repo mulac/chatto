@@ -10,10 +10,21 @@ Do not change the existing ingress. Never write to the source PVC from a recover
   1.0.219 image, auth off, a readable manifest and no member, assignment or index state.
   It copies household, scraper, live and decision databases where present. This is a
   state backup only. It cannot recover a lost snapshot. A missing manifest fails.
-* For an unsealed v7 **auth-off only** candidate, require an independently
-  reviewed and retained matching dataset with original metadata. In policy.json
-  set only `{"v7":{"manifest":"<sha256 of manifest.json>","files":{"<basename>":"<sha256>"}}}`
-  with all nine data files. Never derive these pins from the PVC under test.
+* For the retained unsealed **auth-off only** dataset uk-enriched-20261226v7,
+  use the independent 2026-12-28 20:06:48 read-only receipt in policy.json.
+
+      {"v7":{"manifest":"b3187c68660b52d5f15bbc1e8fe48041a8cd12537b6e4fff049e42265eae952b"}}
+
+  The receipt confirmed all nine hashes against the SHA-256 map. Verify the
+  pinned raw manifest bytes before parsing. Require exactly the approved nine
+  regular files, positive sizes, matching hash and size maps and a valid UK
+  grid pair. Reject duplicate keys. Other unsealed datasets still require
+  independent explicit manifest and nine-file pins in v7.manifest and v7.files.
+  Never derive policy from the PVC under test. Regenerate the Job after edits.
+  At cutover compare the disk, serving process and X-Hestia-Release versions
+  with 76c61656cecc41f2f89e601e21c2f5d91e61e6676a676afe7016136c3f67f403.
+  This metadata-derived identifier is separate from the content anchor.
+  Recheck readiness, grid coverage and overlay consistency before reopening.
   Confirm the actual catalogue layout before use. Missing, extra or changed files,
   a published snap-* path requiring a seal at startup, or candidate validation
   failure block this path. Restore the retained dataset plus the encrypted

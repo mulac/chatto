@@ -135,36 +135,70 @@ def roster(assigned, owners):
     ).hexdigest()
 
 
+# Independently retained read-only receipt, 2026-12-28 20:06:48.
+V7_NAME = "uk-enriched-20261226v7"
+V7_MANIFEST = "b3187c68660b52d5f15bbc1e8fe48041a8cd12537b6e4fff049e42265eae952b"
+V7_FILES = frozenset((
+    "hestia_snapshot.sqlite", "london_postcodes.pmtiles", "london_streets.pmtiles",
+    "geography.duckdb", "uk_locations.parquet", "uk_assets.duckdb",
+    "uk_towns.parquet", "uk_enrichments.parquet", "price_paid_resolved.parquet",
+))
+
+
+def unique_keys(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
+def anchored_v7(path, raw, policy):
+    require(policy == {"manifest": V7_MANIFEST} and path.name == V7_NAME)
+    # Authenticate the exact bytes we parse, before trusting any filenames.
+    require(hashlib.sha256(raw).hexdigest() == V7_MANIFEST)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    require(isinstance(data, dict))
+    hashes, sizes = data.get("sha256"), data.get("files")
+    require(isinstance(hashes, dict) and set(hashes) == V7_FILES)
+    require(isinstance(sizes, dict) and set(sizes) == V7_FILES)
+    require({p.name for p in path.iterdir()} == V7_FILES | {"manifest.json"})
+    for name in V7_FILES:
+        item = path / name
+        require(not item.is_symlink() and item.is_file())
+        require(type(sizes[name]) is int and 0 < sizes[name] == item.stat().st_size)
+        require(isinstance(hashes[name], str) and re.fullmatch("[0-9a-f]{64}", hashes[name]))
+        require(digest(item) == hashes[name])
+
+
 def snapshot(root, mode, v7):
-    path = (root / "snapshots/current").resolve(strict=True)
-    require(path.is_relative_to((root / "snapshots").resolve()) and path.is_dir())
+    base = (root / "snapshots").resolve(strict=True)
+    path = (base / "current").resolve(strict=True)
+    require(path.is_relative_to(base) and path.is_dir())
     manifest = path / "manifest.json"
-    require(
-        not manifest.is_symlink()
-        and isinstance(json.loads(manifest.read_bytes()), dict)
-    )
+    require(not manifest.is_symlink() and manifest.stat().st_size and manifest.is_file())
     receipt = path / "release.json"
     sealed = os.path.lexists(receipt)
     require(not receipt.is_symlink())
+    anchored = isinstance(v7, dict) and set(v7) == {"manifest"}
+    if anchored:
+        require(mode == "off" and not sealed and path == base / V7_NAME)
+        require(manifest.stat().st_size <= 4 * 1024 * 1024)
+    raw = manifest.read_bytes()
+    if anchored:
+        anchored_v7(path, raw, v7)
+    else:
+        require(isinstance(json.loads(raw, object_pairs_hook=unique_keys), dict))
     if not sealed:
         if mode != "legacy":
-            require(
-                mode == "off"
-                and v7
-                and len(v7["files"]) == 9
-                and digest(manifest) == v7["manifest"]
-                and "release.json" not in v7["files"]
-            )
-            # The independent catalogue pins every file including the separately
-            # hashed manifest. No release.json is synthesized.
-            files = {
-                f.name: digest(f)
-                for f in path.iterdir()
-                if f.is_file() and not f.is_symlink() and f.name != "manifest.json"
-            }
-            require(
-                len(list(path.iterdir())) == len(files) + 1 and files == v7["files"]
-            )
+            require(mode == "off" and v7)
+            if not anchored:
+                require(set(v7) == {"files", "manifest"} and len(v7["files"]) == 9)
+                require(digest(manifest) == v7["manifest"] and "release.json" not in v7["files"])
+                files = {
+                    f.name: digest(f)
+                    for f in path.iterdir()
+                    if f.is_file() and not f.is_symlink() and f.name != "manifest.json"
+                }
+                require(len(list(path.iterdir())) == len(files) + 1 and files == v7["files"])
             from app.releases import validate, verify_receipt
 
             verify_receipt(path)
@@ -207,7 +241,8 @@ def source_files(root):
 
 
 def run(step, root, work, mode, target, policy=None):
-    policy = policy or {}
+    policy = {} if policy is None else policy
+    require(isinstance(policy, dict) and ("v7" not in policy or (mode == "off" and policy["v7"])))
     require(set(policy) <= {"inventorySha256", "v7"})
     expected = policy.get("inventorySha256")
     require(bool(expected) == (mode == "oidc"))
@@ -353,7 +388,7 @@ if __name__ == "__main__":
             Path("/scratch"),
             os.environ["GATE_MODE"],
             os.environ["HESTIA_TARGET_DIGEST"],
-            json.loads(Path("/recovery/policy.json").read_text()),
+            json.loads(Path("/recovery/policy.json").read_text(), object_pairs_hook=unique_keys),
         )
     except Exception:
         sys.exit("Recovery gate failed. Keep writers closed and inspect privately.")
