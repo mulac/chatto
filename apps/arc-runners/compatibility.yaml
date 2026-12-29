@@ -3,10 +3,11 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: gvisor-compat
+  name: gvisor-compat-v2
   namespace: arc-runners
 spec:
-  backoffLimit: 0
+  completionMode: Indexed
+  backoffLimitPerIndex: 0
   activeDeadlineSeconds: 420
   completions: 2
   parallelism: 2
@@ -123,8 +124,7 @@ spec:
                 echo 'binfmt registration unavailable'
               fi
               export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock
-              export DOCKERD_ROOTLESS_ROOTLESSKIT_NET=host
-              dockerd-rootless.sh --host="$DOCKER_HOST" --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --feature containerd-snapshotter=false >/tmp/daemon.log 2>&1 &
+              dockerd-entrypoint.sh dockerd --host="$DOCKER_HOST" --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --feature containerd-snapshotter=false >/tmp/daemon.log 2>&1 &
               pid=$!
               trap 'kill "$pid" 2>/dev/null || true' EXIT
               for i in $(seq 1 25); do
@@ -234,10 +234,12 @@ spec:
                 gl.clear(gl.COLOR_BUFFER_BIT);
                 const p=new Uint8Array(4);
                 gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
-                if (p.join(",")==="255,0,0,255") document.body.innerText="WEBGL_OK";
+                document.documentElement.setAttribute("data-pixel",p.join(","));
               }
               </script></body>
               HTML
               # Match Playwright's Chromium launch inside the existing gVisor sandbox.
               timeout 45 "$chrome" --headless --no-sandbox --disable-dev-shm-usage --disable-background-networking --enable-unsafe-swiftshader --dump-dom file:///tmp/test.html >/tmp/page
-              grep -F '<body>WEBGL_OK</body>' /tmp/page
+              head -c 300 /tmp/page
+              grep -qF 'data-pixel="255,0,0,255"' /tmp/page
+              echo 'WEBGL_OK'
