@@ -63,7 +63,7 @@ def main(argv: list[str]) -> int:
     job_path = root / "apps" / "property-predeploy" / "job.yaml"
     job_text = job_path.read_text(encoding="utf-8")
     job_text = re.sub(
-        r"(hestia\.mulac/release:\s*)property-predeploy-[0-9a-f]{12}",
+        r"(hestia\.mulac/release:\s*)property-predeploy-[0-9a-f]{12}(?:-[a-z0-9]+)?",
         rf"\g<1>property-predeploy-{short}",
         job_text,
     )

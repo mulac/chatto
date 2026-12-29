@@ -7,10 +7,18 @@ Every Hestia upgrade in `mulac/chatto` is gated by two automated checks:
    - The only exception is the exact layout live when the gate was installed: API, backup and the temporary `web-assets` init on `ad1a2fc`, sweep on `36b5b86`. Both images are checked in GHCR.
    - Verifies the pinned tag and digest exist in `ghcr.io/mulac/hestia`, both `linux/amd64` and `linux/arm64` platform manifests exist, and both carry SLSA provenance attestations matching the tag and platform digest.
 2. **Flux (`Kustomization/property-predeploy` -> `Kustomization/property`):**
-   - `property-predeploy` runs a one-shot Job named `property-predeploy-<digest12>` on `flint` with `wait: true`.
-   - InitContainer `stage-state` mounts `property-data` **read-only** and uses SQLite's online backup API to copy `user_state.sqlite` (plus `live_listings.sqlite` and `scraper/comps.sqlite` if present), runs `PRAGMA integrity_check`, and writes `manifest.json` + `SHA256SUMS`.
-   - Main container `backup-and-verify` backs up `/scratch/stage` to the encrypted restic repo on `slate`, **reads back** that exact snapshot ID into `/scratch/verify`, and verifies `sha256sum -c SHA256SUMS` and `manifest.json`.
+   - `property-predeploy` runs a one-shot Job named `property-predeploy-<digest12>[-<suffix>]` on `flint` with `wait: true`. To force a fresh backup on the same image (for example before an auth cutover), change the suffix in `hestia.mulac/release`.
+   - InitContainer `stage-state` mounts `property-data` **read-only**, takes the same directory lock Hestia uses for member state, and uses SQLite's online backup API to copy `user_state.sqlite`, every `members/<owner>/user_state.sqlite` with its `member-index` marker, and, if present, `before-assignment.tar`, `decisions.sqlite`, `live_listings.sqlite` and `scraper/comps.sqlite`. It runs `PRAGMA integrity_check`, checks assignment and member bindings, and writes `manifest.json` + `SHA256SUMS`.
+   - InitContainer `backup-and-verify` backs up `/scratch/stage` to the encrypted restic repo on `slate`, **reads back** that exact snapshot ID into `/scratch/verify`, and checks the checksums. Main container `verify-restore` then re-checks the restored file set, SQLite integrity, row counts and member bindings, and prints the receipt.
    - Only after `property-predeploy` is `Ready=True` does Flux reconcile `property` and roll out the new image pins. If the Job fails, the old `property-api` keeps running untouched.
+
+## Fail-closed layout checks
+
+The gate fails on any unrecognised entry in `/data`, `/data/state` or a member directory, on a mismatch between `members/` and `member-index/`, and on inconsistent assignment records. Only rebuildable output is left out on purpose: `detail_cache.sqlite`, `live_listings.attempt.json`, scraper working files other than `comps.sqlite`, nightly archives, dataset snapshots and ArriveGrid data. If a Hestia release adds a new state file, teach `stage-state.py` about it in the same PR.
+
+`HESTIA_EXPECT_LAYOUT` (set on both Python containers) is `any` by default. `legacy` refuses member state and `members` requires it.
+
+The nightly `property-state-backup` CronJob runs `python -m app.recovery nightly`, which covers the same member state. CI requires that command and the same `HESTIA_AUTH` mode as the API.
 
 ## One-time setup (Calum, out of band)
 
@@ -60,5 +68,5 @@ Every Hestia upgrade in `mulac/chatto` is gated by two automated checks:
    kubectl -n property scale deploy/property-api --replicas=0
    ```
 2. Identify the pre-deploy snapshot ID (tagged `hestia-predeploy` and `target-<digest12>`) on `slate` or via `restic snapshots --tag hestia-predeploy`.
-3. Restore that snapshot into a temporary directory, verify `sha256sum -c SHA256SUMS`, and copy the verified `user_state.sqlite` (removing any stale `-wal`/`-shm` sidecars) back into `/data/state/` on `property-data`.
+3. Restore that snapshot into a temporary directory, verify `sha256sum -c SHA256SUMS`, and copy the verified `user_state.sqlite` (removing any stale `-wal`/`-shm` sidecars) back into `/data/state/` on `property-data`. Restore `members/`, `member-index/` and `before-assignment.tar` (into `/data/backups/`) as one set with `user_state.sqlite`; remove any of them that the snapshot does not contain. Hestia refuses to start with auth off while any member state or `before-assignment.tar` remains.
 4. Revert the `mulac/chatto` PR to the previous Hestia image pin, resume Flux (`flux resume kustomization property`), and verify `/readyz` returns `200`.

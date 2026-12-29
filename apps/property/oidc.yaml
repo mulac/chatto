@@ -1,0 +1,111 @@
+# Hestia Pocket ID sign-in helpers. No credentials here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: property-oidc
+  namespace: property
+data:
+  assign-legacy.py: |
+    """One-time assignment of the legacy Hestia state to its owner. Safe to rerun."""
+    import os, sqlite3, sys
+    from contextlib import closing
+    from pathlib import Path
+    from app.assign_legacy import assign
+    from app.members import members, owner_key
+
+    os.umask(0o077)
+    data = Path(os.environ["HESTIA_DATA_DIR"])
+    issuer, client = os.environ["HESTIA_ISSUER"], os.environ["HESTIA_CLIENT_ID"]
+    subject = os.environ["HESTIA_LEGACY_OWNER"]
+    if client != "hestia":
+        sys.exit("unexpected OIDC client")
+    owner = owner_key(issuer, client, subject)
+    state = data / "state"
+
+
+    def assigned():
+        with closing(sqlite3.connect(state / "user_state.sqlite")) as db:
+            cols = [r[1] for r in db.execute("PRAGMA table_info(owner_assignment)")]
+            if not cols:
+                return False
+            if cols != ["owner"] or db.execute("SELECT owner FROM owner_assignment").fetchall() != [(owner,)]:
+                sys.exit("legacy state is assigned to someone else")
+        if owner not in members(state):
+            sys.exit("assignment is incomplete")
+        return True
+
+
+    if assigned():
+        print("legacy state already assigned")
+    else:
+        assign(data, {"issuer": issuer, "client": client, "subject": subject,
+                      "soleOwnerApproved": True, "allowBrowserImport": True})
+        if not assigned():
+            sys.exit("assignment did not complete")
+        print("legacy state assigned")
+  default.conf: |
+    # Front proxy for Hestia. Authentication stays in Hestia itself.
+    map $http_x_forwarded_for $hestia_client {
+      ""      $binary_remote_addr;
+      default $http_x_forwarded_for;
+    }
+    limit_req_zone $hestia_client zone=hestia_login:1m rate=20r/m;
+    limit_req_zone $server_name zone=hestia_login_all:1m rate=120r/m;
+
+    server {
+      listen 8081;
+      server_name _;
+      server_tokens off;
+      absolute_redirect off;
+      access_log off;
+      error_log /dev/stderr crit;
+      client_max_body_size 4m;
+      limit_req_status 429;
+      proxy_http_version 1.1;
+      proxy_set_header Host $http_host;
+      proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_read_timeout 300s;
+      proxy_buffering off;
+
+      location = /_proxy_ready { access_log off; return 204; }
+      # Probes stay inside the cluster.
+      location ~* ^/(healthz|readyz) { return 404; }
+
+      location = /signin/interrupted {
+        default_type text/html;
+        add_header Cache-Control "no-store" always;
+        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" always;
+        return 200 '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign-in was interrupted</title><style>body{font:17px system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1.5rem;color:#1f2d3a}a.b{display:inline-block;background:#e8a317;color:#1f2d3a;padding:.8rem 1.2rem;border-radius:.5rem;text-decoration:none;font-weight:600}</style><h1>Sign-in was interrupted</h1><p>Please try again. If it keeps failing, check that your Pocket ID account has access to Hestia.</p><p><a class="b" href="/auth/start">Sign in with Pocket ID</a></p><p><a href="https://id.tail1bf2c0.ts.net/settings/account">Pocket ID account</a></p></html>';
+      }
+      location = /signin/out {
+        default_type text/html;
+        add_header Cache-Control "no-store" always;
+        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" always;
+        return 200 '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Signed out of Hestia</title><style>body{font:17px system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1.5rem;color:#1f2d3a}a.b{display:inline-block;background:#e8a317;color:#1f2d3a;padding:.8rem 1.2rem;border-radius:.5rem;text-decoration:none;font-weight:600}</style><h1>Signed out of Hestia</h1><p>To switch accounts, sign out of Pocket ID as well.</p><p><a class="b" href="/auth/start">Sign in with Pocket ID</a></p><p><a href="https://id.tail1bf2c0.ts.net/settings/account">Pocket ID account</a></p></html>';
+      }
+
+      # Hestia sends these to a join page on the issuer, which is not deployed.
+      location = /auth/callback {
+        limit_req zone=hestia_login burst=10 nodelay;
+        proxy_redirect https://id.tail1bf2c0.ts.net/join/hestia/#interrupted /signin/interrupted;
+        proxy_pass http://127.0.0.1:8080;
+      }
+      location = /auth/start {
+        limit_req zone=hestia_login burst=10 nodelay;
+        limit_req zone=hestia_login_all burst=30 nodelay;
+        proxy_redirect off;
+        proxy_pass http://127.0.0.1:8080;
+      }
+      location = /auth/logout {
+        proxy_set_header Host $http_host;
+        proxy_set_header Accept-Encoding "";
+        sub_filter_types application/json;
+        sub_filter 'https://id.tail1bf2c0.ts.net/join/hestia/#out' '/signin/out';
+        proxy_pass http://127.0.0.1:8080;
+      }
+      location / {
+        proxy_redirect https://id.tail1bf2c0.ts.net/join/hestia/ /auth/start;
+        proxy_pass http://127.0.0.1:8080;
+      }
+    }

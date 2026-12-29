@@ -81,7 +81,9 @@ class TestVerifyHestiaPins(unittest.TestCase):
     def test_repo_manifest_can_be_bumped(self) -> None:
         prop = (REPO_ROOT / "apps" / "property" / "property.yaml").read_text(encoding="utf-8")
         bumped = bump_hestia.bump_manifest(prop, self.A)
-        self.assertEqual(vhp.collect_pins(bumped), dict.fromkeys(vhp.REQUIRED_CONTAINERS, self.A))
+        pins = vhp.collect_pins(bumped)
+        self.assertLessEqual(set(vhp.REQUIRED_CONTAINERS), set(pins))
+        self.assertEqual(set(pins.values()), {self.A})
 
     def test_stale_predeploy_digest_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
