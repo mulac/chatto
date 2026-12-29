@@ -1,5 +1,5 @@
 # Hestia Property Explorer API (github.com/mulac/hestia, private) on flint.
-# Tailnet-only HTTPS via Tailscale Ingress at https://property.tail1bf2c0.ts.net (NO Funnel).
+# Public HTTPS via Tailscale Funnel at https://property.tail1bf2c0.ts.net, behind Pocket ID sign-in.
 # Image: multi-arch, pulled from ghcr.io/mulac/hestia (pin exact digest once first CI image is published).
 # Secret ghcr-pull (namespace property) is created out-of-band, never in Git.
 apiVersion: v1
@@ -484,12 +484,17 @@ spec:
       app: property-state-backup
   policyTypes: ["Ingress"]
 ---
-# Tailnet-only HTTPS: https://property.tail1bf2c0.ts.net (NO Funnel / NO tag:k8s-funnel)
+# https://property.tail1bf2c0.ts.net (Funnel, public). Every app route needs a Pocket ID
+# sign-in in group Hestia-users. tag:k8s-funnel is fixed at first join.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: property-api
   namespace: property
+  annotations:
+    tailscale.com/tags: tag:k8s-funnel
+    tailscale.com/funnel: "true"
+    lab.mulac/accepted: Funnel is intended; Hestia requires Pocket ID group Hestia-users on every app route
 spec:
   ingressClassName: tailscale
   defaultBackend:
