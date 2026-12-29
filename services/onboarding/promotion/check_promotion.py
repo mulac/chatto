@@ -43,7 +43,7 @@ def release(tmp_path_factory):
     return folder, repo, sha
 
 
-@pytest.mark.parametrize("rev", ["6e54a414", "ad1a2fc"])
+@pytest.mark.parametrize("rev", ["6e54a414", "ad1a2fc", "d3c9ed40"])
 def test_old_release(release, rev):
     artifact, repo, _ = release
     sha = run("git", "rev-parse", rev, cwd=repo).stdout.strip()
@@ -53,7 +53,10 @@ def test_old_release(release, rev):
 
 def test_reject_drift_and_inconsistent_artifacts(release, tmp_path):
     artifact, repo, sha = release
-    for digest in [*("sha256:" + old for old in OLD), "latest", "sha256:" + "a" * 64]:
+    for old in OLD:
+        with pytest.raises(ValueError, match="new immutable index"):
+            prepare(Path(PATH), artifact, repo, sha, "sha256:" + old)
+    for digest in ["latest", "sha256:" + "a" * 64]:
         with pytest.raises(ValueError):
             prepare(Path(PATH), artifact, repo, sha, digest)
     drift = tmp_path / "other"
@@ -64,6 +67,7 @@ def test_reject_drift_and_inconsistent_artifacts(release, tmp_path):
     shutil.copytree(artifact / "app", altered / "app")
     shutil.copytree(artifact / "predeploy", altered / "predeploy")
     for part, before, after in (
+        ("app", sha, "0" * 40),
         ("app", "app.recovery", "app.unrelated"),
         ("app", "HESTIA_DATA_DIR", "HESTIA_AUTH"),
         ("predeploy", DIGEST, "sha256:" + "c" * 64),
