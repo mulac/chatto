@@ -606,8 +606,15 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, KeyError, urllib.error.URLError, subprocess.CalledProcessError):
-        sys.exit("Hestia gate failed: invalid evidence or registry read failed")
+    except (ValueError, KeyError, urllib.error.URLError, subprocess.CalledProcessError) as exc:
+        # Report local checks only. Registry errors can include signed URLs.
+        import traceback
+        checks = [
+            f"{Path(frame.filename).name}:{frame.lineno}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+            if frame.filename in (__file__, r.__file__)
+        ]
+        sys.exit(f"Hestia gate failed: {type(exc).__name__} at {', '.join(checks)}")
     except VerificationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)
