@@ -411,6 +411,20 @@ class Promotion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pins.trusted_release(LOCK | dict(index="sha256:" + "5" * 64))
 
+    def test_deploy_registry_error_is_sanitized(self):
+        from urllib.error import HTTPError
+
+        for code in (403, 404):
+            with (
+                patch.object(pins, "fetch_ghcr_bearer", return_value="fixture"),
+                patch.object(pins, "http_request_with_retry",
+                             side_effect=HTTPError("private-url", code, "private-message", {}, None)),
+                self.assertRaises(pins.VerificationError) as error,
+            ):
+                pins.verify_flux(LOCK, {}, "fixture")
+            self.assertEqual(str(error.exception),
+                             f"GHCR mulac/hestia-deploy manifest {LOCK['version']} read failed (HTTP {code})")
+
     def test_registry_slsa_v1(self):
         definition = {
             "buildType": "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md",
