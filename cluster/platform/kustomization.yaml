@@ -20,6 +20,7 @@ resources:
   - uptime-kuma.yaml
   - backrest.yaml
   - karen60.yaml
+  - property-predeploy.yaml
   - property.yaml
   - alpholio.yaml
   - umami.yaml

@@ -1,0 +1,280 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: property-predeploy-scripts
+  namespace: property
+data:
+  stage-state.py: |
+    #!/usr/bin/env python3
+    """Create consistent read-only SQLite backups of Hestia state before upgrade."""
+    from __future__ import annotations
+
+    import datetime
+    import hashlib
+    import json
+    import os
+    import pathlib
+    import shutil
+    import sqlite3
+    import sys
+    import tempfile
+    import time
+
+    DATA_DIR = pathlib.Path(os.environ.get("HESTIA_DATA_DIR", "/data"))
+    STAGE_DIR = pathlib.Path(os.environ.get("HESTIA_STAGE_DIR", "/scratch/stage"))
+    TARGET_DIGEST = os.environ.get("HESTIA_TARGET_DIGEST", "").strip()
+
+
+    def sha256_file(path: pathlib.Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+
+    def sidecar(path: pathlib.Path, suffix: str) -> pathlib.Path:
+        return path.with_name(path.name + suffix)
+
+
+    def needs_private_copy(src: pathlib.Path) -> bool:
+        """SQLite cannot open a WAL database on a read-only mount without its -shm file."""
+        with src.open("rb") as fh:
+            header = fh.read(20)
+        return header[18:20] == b"\x02\x02" and not sidecar(src, "-shm").exists()
+
+
+    def fingerprint(src: pathlib.Path) -> list:
+        out = []
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                st = sidecar(src, suffix).stat()
+            except FileNotFoundError:
+                out.append(None)
+                continue
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        return out
+
+
+    def copy_quiescent(src: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
+        """Copy an idle WAL database to writable scratch, proving nothing changed meanwhile."""
+        clone = work / src.name
+        for _ in range(5):
+            for f in work.iterdir():
+                f.unlink()
+            before = fingerprint(src)
+            if before[2] is not None:
+                break  # a connection opened it; the caller retries through SQLite locking
+            try:
+                pairs = [(src, clone)]
+                if before[1] is not None:
+                    pairs.append((sidecar(src, "-wal"), sidecar(clone, "-wal")))
+                for a, b in pairs:
+                    shutil.copyfile(a, b)
+                stable = all(sha256_file(a) == sha256_file(b) for a, b in pairs)
+            except FileNotFoundError:
+                stable = False
+            if stable and fingerprint(src) == before:
+                return clone
+            time.sleep(2)
+        raise RuntimeError(f"{src.name} kept changing while being copied")
+
+
+    def copy_db(src: pathlib.Path, dst: pathlib.Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst.parent.parent) as tmp:
+            if needs_private_copy(src):
+                src_conn = sqlite3.connect(str(copy_quiescent(src, pathlib.Path(tmp))))
+            else:
+                uri = src.resolve().as_uri() + "?mode=ro"
+                src_conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            dst_conn = sqlite3.connect(str(dst))
+            try:
+                src_conn.backup(dst_conn)
+                # Store a self-contained file so no -wal/-shm sidecars are staged.
+                dst_conn.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                dst_conn.close()
+                src_conn.close()
+
+
+    def backup_sqlite_ro(src: pathlib.Path, dst: pathlib.Path) -> dict:
+        copy_db(src, dst)
+
+        check_conn = sqlite3.connect(dst.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            row = check_conn.execute("PRAGMA integrity_check").fetchone()
+            if not row or row[0] != "ok":
+                raise RuntimeError(f"SQLite integrity_check failed for {dst.name}: {row}")
+            tables = [
+                r[0]
+                for r in check_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            counts = {}
+            for t in tables:
+                quoted = '"' + t.replace('"', '""') + '"'
+                counts[t] = int(check_conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0])
+        finally:
+            check_conn.close()
+
+        return {
+            "bytes": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+            "tables": counts,
+        }
+
+
+    def main() -> int:
+        if not TARGET_DIGEST.startswith("sha256:") or len(TARGET_DIGEST) != 71:
+            print("ERROR: HESTIA_TARGET_DIGEST must be a valid sha256:<64hex> digest", file=sys.stderr)
+            return 1
+
+        if STAGE_DIR.exists():
+            shutil.rmtree(STAGE_DIR)
+        STAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+        user_state = DATA_DIR / "state" / "user_state.sqlite"
+        if not user_state.is_file():
+            print(f"ERROR: required state DB missing: {user_state}", file=sys.stderr)
+            return 1
+
+        files: dict[str, dict] = {}
+        targets = [
+            ("user_state.sqlite", user_state, True),
+            ("live_listings.sqlite", DATA_DIR / "state" / "live_listings.sqlite", False),
+            ("comps.sqlite", DATA_DIR / "state" / "scraper" / "comps.sqlite", False),
+        ]
+
+        for name, src, required in targets:
+            if not src.is_file():
+                if required:
+                    print(f"ERROR: missing required file {src}", file=sys.stderr)
+                    return 1
+                print(f"[stage-state] optional file absent, skipping: {name}", flush=True)
+                continue
+            dst = STAGE_DIR / name
+            info = backup_sqlite_ro(src, dst)
+            files[name] = info
+            print(
+                f"[stage-state] staged {name}: {info['bytes']} bytes, "
+                f"{len(info['tables'])} tables, sha256={info['sha256'][:12]}...",
+                flush=True,
+            )
+
+        current_link = DATA_DIR / "snapshots" / "current"
+        snapshot_target = None
+        if current_link.is_symlink():
+            snapshot_target = os.readlink(current_link)
+        elif current_link.exists():
+            snapshot_target = str(current_link.resolve())
+
+        snap_manifest = current_link / "manifest.json"
+        if snap_manifest.is_file():
+            dst_snap = STAGE_DIR / "snapshot-manifest.json"
+            shutil.copyfile(snap_manifest, dst_snap)
+            files["snapshot-manifest.json"] = {
+                "bytes": dst_snap.stat().st_size,
+                "sha256": sha256_file(dst_snap),
+            }
+
+        manifest = {
+            "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "target_digest": TARGET_DIGEST,
+            "snapshot_current": snapshot_target,
+            "files": files,
+        }
+        manifest_path = STAGE_DIR / "manifest.json"
+        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+
+        sum_lines = []
+        for rel in sorted(p.name for p in STAGE_DIR.iterdir() if p.is_file() and p.name != "SHA256SUMS"):
+            digest = sha256_file(STAGE_DIR / rel)
+            sum_lines.append(f"{digest}  {rel}")
+        (STAGE_DIR / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+        print(f"[stage-state] ready: {len(sum_lines)} files staged for target {TARGET_DIGEST}", flush=True)
+        return 0
+
+
+    if __name__ == "__main__":
+        raise SystemExit(main())
+  backup-and-verify.sh: |
+    #!/bin/sh
+    set -eu
+
+    for f in restic-password restic-repository id_ed25519 ssh_config known_hosts; do
+      if [ ! -s "/secrets/$f" ]; then
+        echo "ERROR: missing or empty secret key /secrets/$f (create Secret property/property-restic)" >&2
+        exit 1
+      fi
+    done
+
+    if [ ! -s /scratch/stage/SHA256SUMS ] || [ ! -s /scratch/stage/manifest.json ]; then
+      echo "ERROR: staged backup missing in /scratch/stage" >&2
+      exit 1
+    fi
+
+    TARGET_DIGEST="${HESTIA_TARGET_DIGEST:-}"
+    TARGET_SHORT="$(printf '%s' "$TARGET_DIGEST" | sed -n 's/^sha256:\([0-9a-f]\{12\}\).*/\1/p')"
+    if [ -z "$TARGET_SHORT" ]; then
+      echo "ERROR: invalid HESTIA_TARGET_DIGEST" >&2
+      exit 1
+    fi
+
+    install -d -m 700 /tmp/ssh /tmp/restic-cache /scratch/verify
+    cp /secrets/id_ed25519 /tmp/ssh/id_ed25519
+    chmod 600 /tmp/ssh/id_ed25519
+
+    export RESTIC_REPOSITORY="$(tr -d '\r\n' < /secrets/restic-repository)"
+    export RESTIC_PASSWORD_FILE=/secrets/restic-password
+    export RESTIC_CACHE_DIR=/tmp/restic-cache
+    SFTP_OPT="sftp.args=-F/secrets/ssh_config"
+
+    echo "[predeploy] checking restic repo reachability (read-only, no auto-init, no prune)"
+    restic -o "$SFTP_OPT" snapshots --latest 1 >/dev/null
+
+    echo "[predeploy] backing up /scratch/stage for target $TARGET_DIGEST"
+    BACKUP_JSON="$(restic -o "$SFTP_OPT" backup \
+      --host flint-predeploy \
+      --tag hestia-predeploy \
+      --tag "target-${TARGET_SHORT}" \
+      --json \
+      /scratch/stage)"
+
+    SUMMARY_LINE="$(printf '%s\n' "$BACKUP_JSON" | grep '"message_type":"summary"' | tail -n 1 || true)"
+    SNAPSHOT_ID="$(printf '%s' "$SUMMARY_LINE" | sed -n 's/.*"snapshot_id":"\([^"]*\)".*/\1/p')"
+    if [ -z "$SNAPSHOT_ID" ]; then
+      echo "ERROR: restic backup did not return a snapshot_id" >&2
+      exit 1
+    fi
+    echo "[predeploy] snapshot created: $SNAPSHOT_ID"
+
+    echo "[predeploy] reading back snapshot $SNAPSHOT_ID for verification"
+    restic -o "$SFTP_OPT" restore "$SNAPSHOT_ID" --target /scratch/verify >/dev/null
+
+    RESTORED_DIR="/scratch/verify/scratch/stage"
+    if [ ! -d "$RESTORED_DIR" ]; then
+      echo "ERROR: restored path $RESTORED_DIR missing" >&2
+      exit 1
+    fi
+
+    (cd "$RESTORED_DIR" && sha256sum -c SHA256SUMS)
+    cmp -s /scratch/stage/manifest.json "$RESTORED_DIR/manifest.json"
+
+    TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "$TS_UTC Hestia pre-deploy backup verified. snapshot=$SNAPSHOT_ID target=$TARGET_DIGEST"
+  # Alpine (restic/restic) has no uid 1000. OpenSSH refuses to start without a
+  # passwd entry, and the rootfs is read-only, so mount these over /etc/passwd and /etc/group.
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    bin:x:1:1:bin:/bin:/sbin/nologin
+    daemon:x:2:2:daemon:/sbin:/sbin/nologin
+    nobody:x:65534:65534:nobody:/:/sbin/nologin
+    app:x:1000:1000:app:/tmp:/sbin/nologin
+  group: |
+    root:x:0:root
+    nogroup:x:65533:
+    nobody:x:65534:
+    app:x:1000:
