@@ -52,44 +52,10 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      # Static web release from Hestia 27e768c1443e47bb9583ba20c165b6509a0697ff.
-      # Only the compiled assets are staged in the private cluster. Remove
-      # the web-assets init, mount and both volumes at the next full upgrade.
-      initContainers:
-        - name: web-assets
-          image: ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
-          imagePullPolicy: IfNotPresent
-          command: ["python", "-I", "-B", "-c"]
-          args:
-            - |
-              import hashlib, tarfile
-              path = "/bundle/web.tar.gz"
-              with open(path, "rb") as source:
-                  if hashlib.file_digest(source, "sha256").hexdigest() != "53d7bcb37c546da4ba73e9173b8a2fb7468f90d6283b6d61af0ab6b4f232547d":
-                      raise SystemExit("Web bundle checksum mismatch")
-              with tarfile.open(path) as archive:
-                  archive.extractall("/web", filter="data")
-          volumeMounts:
-            - name: web-assets
-              mountPath: /web
-            - name: web-bundle
-              mountPath: /bundle
-              readOnly: true
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              memory: 64Mi
       containers:
         - name: property-api
           # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
-          image: ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
+          image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -110,9 +76,6 @@ spec:
             - name: TMPDIR
               value: /tmp
           volumeMounts:
-            - name: web-assets
-              mountPath: /app/frontend/dist
-              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -142,12 +105,6 @@ spec:
             limits:
               memory: 6Gi
       volumes:
-        - name: web-bundle
-          configMap:
-            name: hestia-web-27e768c-53d7bcb37c54
-        - name: web-assets
-          emptyDir:
-            sizeLimit: 64Mi
         - name: data
           persistentVolumeClaim:
             claimName: property-data
@@ -189,7 +146,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
+              image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
               imagePullPolicy: IfNotPresent
               command: ["python", "-c"]
               args:
@@ -298,7 +255,7 @@ spec:
                   readOnly: true
           containers:
             - name: sweep
-              image: ghcr.io/mulac/hestia:sha-36b5b86678b358c7fbb87c25b57c0fd343da6c28@sha256:c9a6a728614ef3a6fcdd6e995b0fdeaf4f67059da12f1f7ab173a750d919840e
+              image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
               imagePullPolicy: IfNotPresent
               command: ["python", "/mullvad/sweep_guard.py"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
