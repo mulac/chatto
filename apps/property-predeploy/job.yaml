@@ -10,8 +10,8 @@ metadata:
   name: property-predeploy
   namespace: property
   annotations:
-    hestia.mulac/release: property-predeploy-7a02f8ff0c0a-oidc
-    hestia.mulac/target-digest: sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
+    hestia.mulac/release: property-predeploy-ad07aaa78948
+    hestia.mulac/target-digest: sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57
     kustomize.toolkit.fluxcd.io/force: enabled
     lab.mulac/accepted: pinned to flint because the local-path property-data RWO PVC lives on flint
 spec:
@@ -45,7 +45,7 @@ spec:
             - name: HESTIA_STAGE_DIR
               value: /scratch/stage
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
+              value: "sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57"
             - name: HESTIA_EXPECT_LAYOUT
               value: any
             - name: HOME
@@ -81,7 +81,7 @@ spec:
           command: ["/bin/sh", "/scripts/backup-and-verify.sh"]
           env:
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
+              value: "sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57"
             - name: HOME
               value: /tmp
             - name: TMPDIR
@@ -128,7 +128,7 @@ spec:
             - name: HESTIA_STAGE_DIR
               value: /scratch/stage
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
+              value: "sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57"
             - name: HESTIA_EXPECT_LAYOUT
               value: any
             - name: HOME

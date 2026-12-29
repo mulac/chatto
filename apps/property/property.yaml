@@ -55,7 +55,7 @@ spec:
       initContainers:
         # Runs after the old pod has stopped (Recreate) and after the pre-deploy backup.
         - name: assign-legacy
-          image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
+          image: ghcr.io/mulac/hestia:sha-16fee9a42929b4e1beac350e5e193c5876287816@sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57
           imagePullPolicy: IfNotPresent
           command: ["python", "/oidc/assign-legacy.py"]
           env:
@@ -103,7 +103,7 @@ spec:
       containers:
         - name: property-api
           # Replace TAG_AND_DIGEST once first ghcr.io/mulac/hestia build is published
-          image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
+          image: ghcr.io/mulac/hestia:sha-16fee9a42929b4e1beac350e5e193c5876287816@sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -245,7 +245,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
+              image: ghcr.io/mulac/hestia:sha-16fee9a42929b4e1beac350e5e193c5876287816@sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57
               imagePullPolicy: IfNotPresent
               # Member-aware archive of all user state; restored and verified before it is kept.
               command: ["python", "-m", "app.recovery", "nightly"]
@@ -352,7 +352,7 @@ spec:
                   readOnly: true
           containers:
             - name: sweep
-              image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
+              image: ghcr.io/mulac/hestia:sha-16fee9a42929b4e1beac350e5e193c5876287816@sha256:ad07aaa7894840c950159dc2f80554a4b4f4c2ebdbee18fb7901c398ff251d57
               imagePullPolicy: IfNotPresent
               command: ["python", "/mullvad/sweep_guard.py"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
