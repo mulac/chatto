@@ -1,6 +1,6 @@
-# ARC private CI pilot
+# ARC private CI
 
-This is an intentionally staged GitOps deployment of official ARC 0.15.1. The controller watches only `arc-runners`; the Hestia scale set is **suspended**. No GitHub credential or workflow is provisioned by this change. Public repositories keep their free GitHub-hosted runners. This is not a cluster administration runner.
+ARC 0.15.1 watches only `arc-runners`. The active `lab-hestia` scale set runs frontend and manifest checks in ephemeral gVisor pods. Hestia's backend tests, image checks and publication use the separate `lab-hestia-build` VM worker. Keep public repositories on GitHub-hosted runners.
 
 ## Activation gate (operator, after review and merge)
 
@@ -18,11 +18,15 @@ This is an intentionally staged GitOps deployment of official ARC 0.15.1. The co
    Coordinate key rotation across all releases referencing this Secret. Never mount it in a workflow pod.
 4. Use SubjectAccessReview if a proxy overrides impersonation. Otherwise verify `kubectl auth can-i --as=system:serviceaccount:arc-runners:ci-runner get secrets -n arc-runners` and the same check against production namespaces and pods/exec are denied; use a disposable test pod with the runner template's policies to check the actual network. No service-account token may be mounted; no privileged containers, host mounts, host network, Docker socket or access to the API/private network. Validate outbound GitHub HTTPS and DNS. Only then change `suspend: true` to `false` in GitOps, verify Flux and ARC listener health, and verify GitHub shows the scale set `lab-hestia` registered **only** for Hestia.
 5. Run a minimal **manual** Hestia workflow on `runs-on: lab-hestia` with `permissions: {contents: read}`, no unrelated credentials, no checkout of unreviewed forks, no cluster writes. Verify a runner pod is created, its UID / runtime / resource quotas / token mount / network policy and identity are correct, and it is removed after the job (scale back to zero). Check that github token cannot authenticate to Kubernetes and no production services are reachable. Cancel immediately if any isolation check fails.
-6. Migrate Hestia's regular non-Docker `test`, `frontend`, and `manifests` jobs after the canary. The official runner image is not `ubuntu-latest`: explicitly set up Node.js 22 in every job that calls npm; verify Python, pinned tools, build/test timeouts and no loss of checks. Use `actions/checkout` with `persist-credentials: false` where possible, and retain least-privilege workflow permissions. Test exact reviewed draft head before switching main. Do not attach a runner to public Chatto.
+6. Before migrating jobs, check the tools available in the runner image, timeouts and test coverage. Keep workflow permissions minimal and disable checkout credential persistence where possible. Keep public Chatto off this runner.
 
 ## Build and release jobs
 
-The existing Hestia `image` and `publish` jobs require Docker Buildx, container end-to-end tests, and multi-architecture QEMU. They are **not** compatible with this unprivileged gVisor pilot as-is. Keep those on hosted runners unless/until an isolated build service or dedicated build-only environment has passed multiarch build, live container test, digest integrity and no-production-access verification. Never mount a host Docker socket or switch this shared production cluster pilot to privileged DinD. This pilot reduces hosted usage but does not eliminate it until the release/build path is migrated.
+The [two-node compatibility test](https://github.com/mulac/chatto/pull/169) used disposable gVisor pods with the runner isolation gate and no repository credentials. Both nodes passed the gate. Headless Chromium rendered the expected WebGL pixel with software rendering and Chromium's own sandbox disabled inside gVisor. The full backend suite still needs verification on ARC.
+
+Rootless Docker stopped during nftables detection. Rootless BuildKit failed to launch a RootlessKit child with `operation not permitted`. Neither pod had writable binfmt registration. Keep the restricted pod policy, default seccomp profile and gVisor settings. Never attach the host Docker socket or run privileged Docker here.
+
+Retire the VM worker only after ARC passes the full suite, live container tests, multi-architecture build, digest verification and release checks with isolation intact.
 
 ## Rollback
 
