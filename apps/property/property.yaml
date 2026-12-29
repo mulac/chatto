@@ -192,8 +192,8 @@ metadata:
   name: property-listing-sweep
   namespace: property
 spec:
-  schedule: "0 3 * * *"
-  timeZone: Etc/UTC
+  schedule: "30 1 * * *"
+  timeZone: Europe/London
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
