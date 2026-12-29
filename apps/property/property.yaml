@@ -220,11 +220,44 @@ spec:
             fsGroup: 1000
             seccompProfile:
               type: RuntimeDefault
+          initContainers:
+            - name: mullvad
+              image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+              imagePullPolicy: IfNotPresent
+              restartPolicy: Always # native sidecar: stops when the sweep exits
+              command: ["/bin/sh", "/mullvad/sidecar.sh"]
+              env:
+                - name: HOME
+                  value: /tailscale-private
+                - name: TMPDIR
+                  value: /tailscale-private
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  memory: 256Mi
+              volumeMounts:
+                - name: mullvad-scripts
+                  mountPath: /mullvad
+                  readOnly: true
+                - name: tailscale-control
+                  mountPath: /tailscale
+                - name: tailscale-private
+                  mountPath: /tailscale-private
+                - name: mullvad-oauth
+                  mountPath: /credentials
+                  readOnly: true
           containers:
             - name: sweep
               image: ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
               imagePullPolicy: IfNotPresent
-              command: ["python", "-m", "app.scraper.cron"]
+              command: ["python", "/mullvad/sweep_guard.py"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
               env:
                 - name: HESTIA_DATA_DIR
@@ -242,6 +275,15 @@ spec:
                   mountPath: /data
                 - name: tmp
                   mountPath: /tmp
+                - name: mullvad-scripts
+                  mountPath: /mullvad
+                  readOnly: true
+                - name: mullvad-python
+                  mountPath: /mullvad-python
+                  readOnly: true
+                - name: tailscale-control
+                  mountPath: /tailscale
+                  readOnly: true
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -259,6 +301,37 @@ spec:
                 claimName: property-data
             - name: tmp
               emptyDir: {}
+            - name: mullvad-scripts
+              configMap:
+                name: property-listing-sweep-mullvad
+                items:
+                  - key: sidecar.sh
+                    path: sidecar.sh
+                  - key: sweep_guard.py
+                    path: sweep_guard.py
+            - name: mullvad-python
+              configMap:
+                name: property-listing-sweep-mullvad
+                items:
+                  - key: sitecustomize.py
+                    path: sitecustomize.py
+            - name: tailscale-control
+              emptyDir:
+                medium: Memory
+                sizeLimit: 8Mi
+            - name: tailscale-private
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Mi
+            # Created by Calum out of band: key oauth-client-secret.
+            - name: mullvad-oauth
+              secret:
+                secretName: hestia-sweep-tailscale-oauth
+                defaultMode: 0440
+                items:
+                  - key: oauth-client-secret
+                    path: oauth-client-secret
+
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -330,3 +403,527 @@ spec:
   tls:
     - hosts:
         - property
+---
+# Used only by property-listing-sweep. Contains no credentials.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: property-listing-sweep-mullvad
+  namespace: property
+data:
+  sidecar.sh: |
+    #!/bin/sh
+    set -u
+    umask 077
+
+    SOCK=/tailscale/tailscaled.sock
+    CRED=/credentials/oauth-client-secret
+    ts() { /usr/local/bin/tailscale --socket="$SOCK" "$@"; }
+
+    if [ ! -s "$CRED" ]; then
+      echo "Mullvad sidecar: OAuth credential is missing; refusing to start." >&2
+      exit 1
+    fi
+
+    rm -f "$SOCK" /tailscale/ready
+    daemon=
+    login=
+    stopping=0
+
+    cleanup() {
+      stopping=1
+      trap - TERM INT
+      rm -f /tailscale/ready
+      if [ -n "$login" ]; then
+        kill "$login" 2>/dev/null || true
+      fi
+      if [ -n "$daemon" ]; then
+        timeout 8 /usr/local/bin/tailscale --socket="$SOCK" logout >/dev/null 2>&1 || true
+        kill -TERM "$daemon" 2>/dev/null || true
+        wait "$daemon" 2>/dev/null || true
+      fi
+      echo "Mullvad sidecar: stopped."
+      exit 0
+    }
+    trap cleanup TERM INT
+
+    # Raw daemon and CLI output is suppressed because it can contain login URLs.
+    /usr/local/bin/tailscaled \
+      --tun=userspace-networking \
+      --state=mem: \
+      --statedir=/tailscale-private \
+      --socket="$SOCK" \
+      --outbound-http-proxy-listen=127.0.0.1:1055 \
+      >/dev/null 2>&1 &
+    daemon=$!
+
+    i=0
+    while [ ! -S "$SOCK" ]; do
+      if ! kill -0 "$daemon" 2>/dev/null || [ "$i" -ge 30 ]; then
+        echo "Mullvad sidecar: tailscaled did not start." >&2
+        exit 1
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+
+    ts up \
+      --auth-key=file:"$CRED" \
+      --advertise-tags=tag:hestia-sweep \
+      --hostname=hestia-sweep \
+      --accept-dns=false \
+      --accept-routes=false \
+      --exit-node-allow-lan-access=false \
+      --shields-up \
+      --timeout=90s \
+      --auth-exchange-attempts=3 \
+      >/dev/null 2>&1 &
+    login=$!
+    wait "$login"
+    rc=$?
+    login=
+    if [ "$rc" -ne 0 ]; then
+      echo "Mullvad sidecar: registration failed; check the OAuth Secret and tailnet policy." >&2
+      kill -TERM "$daemon" 2>/dev/null || true
+      wait "$daemon" 2>/dev/null || true
+      exit 1
+    fi
+
+    touch /tailscale/ready
+    echo "Mullvad sidecar: registered ephemeral tag:hestia-sweep node."
+
+    while [ "$stopping" -eq 0 ]; do
+      if ! kill -0 "$daemon" 2>/dev/null; then
+        rm -f /tailscale/ready
+        echo "Mullvad sidecar: tailscaled exited." >&2
+        exit 1
+      fi
+      sleep 1 &
+      wait $!
+    done
+  sweep_guard.py: |
+    #!/usr/bin/env python3
+    """Run the Hestia sweep only through a verified UK Mullvad exit node."""
+    import http.client
+    import ipaddress
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import socketserver
+    import ssl
+    import subprocess
+    import sys
+    import threading
+    import time
+    import urllib.request
+
+    SOCK = "/tailscale/tailscaled.sock"
+    READY = "/tailscale/ready"
+    UPSTREAM = ("127.0.0.1", 1055)
+    GUARD = ("127.0.0.1", 1056)
+    PROXY = "http://127.0.0.1:1056"
+    TAG = "tag:hestia-sweep"
+    WAIT_SECONDS = 240
+
+
+    class Blocked(Exception):
+        pass
+
+
+    class UnixHTTP(http.client.HTTPConnection):
+        def __init__(self):
+            super().__init__("local-tailscaled.sock", timeout=5)
+
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(SOCK)
+
+
+    def api(path, method="GET", data=None):
+        c = UnixHTTP()
+        try:
+            body = None if data is None else json.dumps(data)
+            c.request(method, "/localapi/v0/" + path, body=body,
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read()
+            if r.status != 200:
+                raise Blocked(f"Tailscale local API returned HTTP {r.status}")
+            return json.loads(raw)
+        finally:
+            c.close()
+
+
+    def uk_mullvad(p):
+        dns = (p.get("DNSName") or "").rstrip(".").lower()
+        if not p.get("ExitNodeOption") or not dns.endswith(".mullvad.ts.net"):
+            return False
+        loc = p.get("Location") or {}
+        return loc.get("CountryCode", "").upper() == "GB" and p.get("Online") is not False
+
+
+    def identity(st):
+        me = st.get("Self") or {}
+        return (me.get("ID"), me.get("PublicKey"))
+
+
+    class State:
+        def __init__(self):
+            self.node = None
+            self.exit_id = None
+            self.armed = False
+            self.failed = threading.Event()
+            self.lock = threading.Lock()
+            self.connections = set()
+
+        def check(self):
+            try:
+                if self.failed.is_set():
+                    raise Blocked("tunnel previously lost")
+                if not os.path.exists(READY):
+                    raise Blocked("Tailscale sidecar is not ready")
+                st = api("status?peers=false")
+                ex = st.get("ExitNodeStatus") or {}
+                me = st.get("Self") or {}
+                if st.get("BackendState") != "Running":
+                    raise Blocked("Tailscale is not running")
+                if TAG not in (me.get("Tags") or []) or identity(st) != self.node:
+                    raise Blocked("Tailscale node changed or has the wrong tag")
+                if not self.exit_id or ex.get("ID") != self.exit_id or not ex.get("Online"):
+                    raise Blocked("selected Mullvad exit node is not active")
+                prefs = api("prefs")
+                if prefs.get("ExitNodeAllowLANAccess") or prefs.get("ExitNodeID") != self.exit_id:
+                    raise Blocked("exit node preferences do not match")
+            except Exception as e:
+                if self.armed:
+                    self.trip()
+                if isinstance(e, Blocked):
+                    raise
+                raise Blocked("cannot read Tailscale status") from None
+
+        def trip(self):
+            self.failed.set()
+            with self.lock:
+                conns = list(self.connections)
+            for c in conns:
+                close(c)
+
+
+    def close(s):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+    def read_header(s):
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            b = s.recv(1)
+            if not b:
+                raise Blocked("proxy connection closed")
+            data += b
+            if len(data) > 16384:
+                raise Blocked("proxy header too large")
+        return bytes(data)
+
+
+    def make_server(state):
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                client = self.request
+                upstream = None
+                try:
+                    client.settimeout(15)
+                    header = read_header(client)
+                    first = header.split(b"\r\n", 1)[0].decode("ascii").split()
+                    if len(first) != 3 or first[0] != "CONNECT":
+                        client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+                        return
+                    target = first[1]
+                    host, sep, port = target.rpartition(":")
+                    if not sep or port != "443" or not host or any(ch in target for ch in " /\\"):
+                        client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        return
+                    state.check()
+                    upstream = socket.create_connection(UPSTREAM, timeout=30)
+                    with state.lock:
+                        state.connections.update([client, upstream])
+                    state.check()
+                    upstream.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                    response = read_header(upstream)
+                    status = response.split(b"\r\n", 1)[0].split()
+                    if len(status) < 2 or status[1] != b"200":
+                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        return
+                    state.check()
+                    client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    client.settimeout(None)
+                    upstream.settimeout(None)
+                    while not state.failed.is_set():
+                        readable, _, _ = select.select([client, upstream], [], [], 1)
+                        for src in readable:
+                            chunk = src.recv(65536)
+                            if not chunk:
+                                return
+                            if src is client:
+                                state.check()
+                                upstream.sendall(chunk)
+                            else:
+                                client.sendall(chunk)
+                except Blocked:
+                    try:
+                        client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+                    except OSError:
+                        pass
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    with state.lock:
+                        state.connections.discard(client)
+                        if upstream is not None:
+                            state.connections.discard(upstream)
+                    if upstream is not None:
+                        close(upstream)
+
+        class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        server = Server(GUARD, Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+
+    def verify_egress(state):
+        state.check()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            NoRedirect(),
+        )
+        req = urllib.request.Request("https://am.i.mullvad.net/json",
+                                     headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+        with opener.open(req, timeout=15) as r:
+            data = json.loads(r.read(65536))
+        ipaddress.ip_address(data.get("ip", ""))
+        if data.get("mullvad_exit_ip") is not True:
+            raise Blocked("egress check did not confirm a Mullvad exit IP")
+        if data.get("country") not in ("United Kingdom", "UK", "GB"):
+            raise Blocked("egress check did not confirm a UK exit")
+        state.check()
+
+
+    def prepare(state):
+        deadline = time.monotonic() + WAIT_SECONDS
+        tried = set()
+        while time.monotonic() < deadline:
+            candidates = []
+            try:
+                if os.path.exists(READY):
+                    st = api("status")
+                    me = st.get("Self") or {}
+                    if st.get("BackendState") == "Running":
+                        if TAG not in (me.get("Tags") or []):
+                            raise Blocked("Tailscale node does not have tag:hestia-sweep")
+                        state.node = identity(st)
+                        candidates = [p for p in (st.get("Peer") or {}).values()
+                                      if uk_mullvad(p) and p.get("ID") not in tried]
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            candidates.sort(key=lambda p: (
+                0 if ((p.get("Location") or {}).get("CityCode", "").upper() == "LON") else 1,
+                p.get("DNSName") or "",
+            ))
+            if candidates:
+                p = candidates[0]
+                tried.add(p["ID"])
+                try:
+                    api("prefs", "PATCH", {
+                        "ExitNodeID": p["ID"], "ExitNodeIDSet": True,
+                        "ExitNodeAllowLANAccess": False, "ExitNodeAllowLANAccessSet": True,
+                    })
+                    state.exit_id = p["ID"]
+                    time.sleep(2)
+                    verify_egress(state)
+                    state.armed = True
+                    state.check()
+                    print("[mullvad] exit verified: " + (p.get("DNSName") or "").rstrip("."), flush=True)
+                    return
+                except Exception as e:
+                    state.exit_id = None
+                    print(f"[mullvad] exit candidate failed verification ({type(e).__name__})", flush=True)
+                    if len(tried) >= 3:
+                        break
+            time.sleep(2)
+        raise Blocked("no verified UK Mullvad exit node; sweep not started")
+
+
+    def stop_child(child):
+        if child is None or child.poll() is not None:
+            return
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+
+
+    def main():
+        state = State()
+        child = None
+        server = None
+
+        def terminated(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, terminated)
+        signal.signal(signal.SIGINT, terminated)
+        # Remove any inherited proxy bypass before making the preflight request.
+        for k in list(os.environ):
+            if k.lower().endswith("_proxy"):
+                del os.environ[k]
+        try:
+            server = make_server(state)
+            prepare(state)
+            env = dict(os.environ)
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                env[k] = PROXY
+                env[k.lower()] = PROXY
+            env["NO_PROXY"] = ""
+            env["no_proxy"] = ""
+            env["PYTHONPATH"] = "/mullvad-python"
+            env["HESTIA_MULLVAD_GUARD"] = "1"
+            child = subprocess.Popen(
+                [sys.executable, "-m", "app.scraper.cron", *sys.argv[1:]],
+                env=env, cwd="/app", start_new_session=True,
+            )
+            while child.poll() is None:
+                state.check()
+                time.sleep(1)
+            if state.failed.is_set():
+                raise Blocked("tunnel lost during sweep")
+            return child.returncode if child.returncode >= 0 else 128 - child.returncode
+        except Blocked as e:
+            state.trip()
+            print(f"[mullvad] blocked: {e}", file=sys.stderr, flush=True)
+            return 1
+        except Exception as e:
+            state.trip()
+            print(f"[mullvad] blocked: unexpected {type(e).__name__}", file=sys.stderr, flush=True)
+            return 1
+        finally:
+            stop_child(child)
+            state.trip()
+            if server is not None:
+                server.server_close()
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+  sitecustomize.py: |
+    # Loaded by the sweep process: prevent direct outbound connections.
+    import os
+    import sys
+
+    if os.environ.get("HESTIA_MULLVAD_GUARD") == "1":
+        import socket
+
+        PROXY = "http://127.0.0.1:1056"
+        LOOPBACK = {"127.0.0.1", "::1", "localhost", None, ""}
+
+        def _host(value):
+            if isinstance(value, bytes):
+                return value.decode("ascii", "replace")
+            return value
+
+        def _audit(event, args):
+            if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
+                sock = args[0]
+                if sock.family in (socket.AF_INET, socket.AF_INET6):
+                    address = args[1] if event == "socket.connect" else args[-1]
+                    if not isinstance(address, tuple) or address[:2] != ("127.0.0.1", 1056):
+                        raise PermissionError("direct network access is disabled for the Hestia sweep")
+            elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"):
+                if _host(args[0]) not in LOOPBACK:
+                    raise PermissionError("direct DNS lookup is disabled for the Hestia sweep")
+            elif event == "socket.gethostbyaddr":
+                if _host(args[0]) not in LOOPBACK:
+                    raise PermissionError("direct DNS lookup is disabled for the Hestia sweep")
+
+        sys.addaudithook(_audit)
+
+        from curl_cffi import Curl, CurlOpt
+
+        original_setopt = Curl.setopt
+        original_perform = Curl.perform
+
+        def enforce(curl):
+            original_setopt(curl, CurlOpt.PROXY, PROXY)
+            original_setopt(curl, CurlOpt.NOPROXY, "")
+            original_setopt(curl, CurlOpt.HTTPPROXYTUNNEL, 1)
+            original_setopt(curl, CurlOpt.PROXYPORT, 1056)
+            original_setopt(curl, CurlOpt.PRE_PROXY, "")
+
+        def setopt(self, option, value):
+            if option == CurlOpt.PROXY:
+                value = PROXY
+            elif option in (CurlOpt.NOPROXY, CurlOpt.PRE_PROXY):
+                value = ""
+            elif option == CurlOpt.PROXYPORT:
+                value = 1056
+            elif option == CurlOpt.HTTPPROXYTUNNEL:
+                value = 1
+            elif option in (getattr(CurlOpt, "CONNECT_TO", -1), getattr(CurlOpt, "UNIX_SOCKET_PATH", -1),
+                            getattr(CurlOpt, "ABSTRACT_UNIX_SOCKET", -1)):
+                raise PermissionError("connection override is disabled for the Hestia sweep")
+            return original_setopt(self, option, value)
+
+        def perform(self, *args, **kwargs):
+            enforce(self)
+            return original_perform(self, *args, **kwargs)
+
+        Curl.setopt = setopt
+        Curl.perform = perform
+
+        from curl_cffi.aio import AsyncCurl
+
+        original_add = AsyncCurl.add_handle
+
+        def add_handle(self, curl, *args, **kwargs):
+            enforce(curl)
+            return original_add(self, curl, *args, **kwargs)
+
+        AsyncCurl.add_handle = add_handle
+
+        def _process_audit(event, args):
+            if event in ("os.system", "os.exec", "os.posix_spawn", "os.spawn"):
+                raise PermissionError("external command is disabled for the Hestia sweep")
+            if event == "subprocess.Popen":
+                executable = args[0]
+                argv = args[1]
+                if executable is None and isinstance(argv, (list, tuple)) and argv:
+                    executable = argv[0]
+                if os.fsdecode(executable) not in ("python", "python3", sys.executable):
+                    raise PermissionError("external command is disabled for the Hestia sweep")
+
+        sys.addaudithook(_process_audit)
