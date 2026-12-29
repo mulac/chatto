@@ -180,6 +180,8 @@ def verify_backup_coverage(prop_text: str) -> None:
     api = re.sub(r"^      initContainers:\n.*?(?=^      containers:)", "", api, flags=re.M | re.S)
     if auth(api) != auth(backup):
         raise VerificationError("property-state-backup HESTIA_AUTH must match property-api")
+    if re.search(r'^\s*tailscale\.com/funnel:\s*["\']?true', prop_text, re.M) and auth(api) != "oidc":
+        raise VerificationError("Funnel on Hestia requires HESTIA_AUTH=oidc")
 
 
 def http_request_with_retry(
