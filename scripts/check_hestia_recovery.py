@@ -37,6 +37,7 @@ def fixture(tmp_path, monkeypatch):
             "tests/test_auth.py::test_explicit_household",
         ],
         cwd=repo,
+        env=dict(os.environ, HESTIA_DATA_DIR=str(tmp_path / "clean")),
         check=True,
     )
     (root,) = base.glob("test_explicit_household[0-9]/source")
@@ -53,6 +54,10 @@ def fixture(tmp_path, monkeypatch):
     )
     assert policy != approved(dict(issuer=issuer, client=client, subjects=[]))
     paths = [root / "state/members" / owner / "user_state.sqlite" for owner in people]
+    return setup_gate(root, paths, tmp_path, monkeypatch, policy)
+
+
+def setup_gate(root, paths, tmp_path, monkeypatch, policy):
     (root / "state/scraper").mkdir()
     with closing(sqlite3.connect(root / gate.EXTRA[0])) as db, db:
         ensure_schema(db)
@@ -105,6 +110,10 @@ def test_roundtrip(fixture, monkeypatch):
         db.commit()
         assert Path(str(paths[0]) + "-wal").stat().st_size > 0
         phase("stage")
+        history = json.loads((work / "stage/manifest.json").read_text())["inventory"][
+            "history"
+        ]
+        assert sum(row["evaluation"] for row in history.values()) == 1
         encrypted_readback(work)
         phase("verify")
         restored = work / "replayed" / paths[0].relative_to(root)
@@ -190,3 +199,102 @@ def test_v7_auth_off_and_closed_readonly_wal(fixture, monkeypatch):
             gate.run("verify", old, work, "off", TARGET, policy)
     finally:
         state.chmod(0o700)
+
+
+@pytest.fixture
+def zero_household(tmp_path, monkeypatch):
+    from app.assign_legacy import assign, frozen_inventory
+    from app.db import init_state_db, get_state_conn
+    from app.decisions.profiles import capture, latest
+
+    root = tmp_path / "fresh"
+    issuer, client = "https://id.example", "house"
+    owner = key(issuer, client)
+    monkeypatch.setenv("HESTIA_DATA_DIR", str(root))
+    monkeypatch.delenv("HESTIA_STATE_DB", raising=False)
+    monkeypatch.setenv("HESTIA_AUTH", "off")
+    monkeypatch.setenv("HESTIA_ISSUER", issuer)
+    monkeypatch.setenv("HESTIA_CLIENT_ID", client)
+    from tests.test_transition_release import bundle
+
+    (root / "snapshots").mkdir(parents=True)
+    bundle(root / "snapshots/snap")
+    (root / "snapshots/current").symlink_to("snap")
+    init_state_db()
+    # Create revisions only. Never insert or delete an evaluation.
+    with closing(get_state_conn()) as db, db:
+        for i in range(
+            db.execute("SELECT count(*) FROM profile_history").fetchone()[0], 18
+        ):
+            prior = latest(db, "coastal_mum")
+            capture(db, dict(prior, label=f"Fixture {i}"), prior, prior.get("cap_gbp"))
+    assign(
+        root,
+        dict(
+            issuer=issuer,
+            client=client,
+            scope="household",
+            group="Hestia-users",
+            shareHouseholdApproved=True,
+            sourceSha256=frozen_inventory(root),
+        ),
+    )
+    policy = {"inventorySha256": gate.roster(owner, [owner])}
+    return setup_gate(
+        root,
+        [root / "state/members" / owner / "user_state.sqlite"],
+        tmp_path,
+        monkeypatch,
+        policy,
+    )
+
+
+def test_zero_encrypted(zero_household):
+    root, paths, work, policy = zero_household
+    gate.run("stage", root, work, "oidc", TARGET, policy)
+    frozen = json.loads((work / "stage/manifest.json").read_text())["inventory"]
+    counts = dict(profile_history=18, evaluation=0, calibration_history=0)
+    assert frozen["history"] == {
+        gate.STATE: counts,
+        str(paths[0].relative_to(root)): counts,
+    }
+    encrypted_readback(work)
+    # Even matching stage and readback metadata must match the frozen database.
+    for field in ("evaluation", "calibration_history"):
+        manifests = [
+            work / "stage/manifest.json",
+            work / "verify/scratch/stage/manifest.json",
+        ]
+        original = manifests[0].read_bytes()
+        forged = json.loads(original)
+        forged["inventory"]["history"][gate.STATE][field] = 1
+        for path in manifests:
+            path.write_text(json.dumps(forged))
+        with pytest.raises(ValueError, match="gate mismatch"):
+            gate.run("verify", root, work, "oidc", TARGET, policy)
+        for path in manifests:
+            path.write_bytes(original)
+    gate.run("verify", root, work, "oidc", TARGET, policy)
+    assert (
+        gate._copied_inventory(work / "replayed", "oidc", policy["inventorySha256"])
+        == frozen
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DROP TABLE evaluation",
+        "DROP TABLE calibration_history",
+        "ALTER TABLE evaluation RENAME COLUMN body TO missing",
+        "DELETE FROM profile_history",
+        "UPDATE profile_history SET body=json_set(body,'$.label','tampered')",
+        "DELETE FROM profile_history WHERE rowid=(SELECT min(rowid) FROM profile_history WHERE track='coastal_mum')",
+    ],
+)
+def test_invalid_history(zero_household, sql):
+    root, _, work, policy = zero_household
+    with closing(sqlite3.connect(root / gate.STATE)) as db, db:
+        db.execute(sql)
+    with pytest.raises(ValueError):
+        gate.run("stage", root, work, "oidc", TARGET, policy)

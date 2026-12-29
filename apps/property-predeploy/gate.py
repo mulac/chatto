@@ -56,6 +56,34 @@ def inspect_db(path, household=False):
         return h.hexdigest(), None
 
 
+def history_counts(path):
+    # Validate the archived root as well as each workspace. Recovery's own
+    # member checks alone do not cover the root's revision fingerprints.
+    from app.decisions.profiles import prepare_profiles
+    from app.recovery import check_profiles
+
+    counts = {}
+    with closing(reader(path)) as db, closing(sqlite3.connect(":memory:")) as schema:
+        prepare_profiles(schema)
+        for name in ("profile_history", "evaluation", "calibration_history"):
+            require(
+                db.execute(
+                    "SELECT type FROM sqlite_master WHERE name=?", (name,)
+                ).fetchall()
+                == [("table",)]
+            )
+            for pragma in ("table_info", "foreign_key_list", "index_list"):
+                sql = f"PRAGMA {pragma}({name})"
+                require(sorted(db.execute(sql)) == sorted(schema.execute(sql)))
+            counts[name] = db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+        require(
+            counts["profile_history"] > 0
+            and db.execute("PRAGMA foreign_key_check").fetchone() is None
+        )
+        check_profiles(db)
+    return counts
+
+
 def _copied_inventory(root, mode, expected=None):
     state = root / "state"
     require(not state.is_symlink())
@@ -89,7 +117,14 @@ def _copied_inventory(root, mode, expected=None):
     for key in paths:
         require((root / key).resolve(strict=True) == root.resolve() / key)
         files[key] = inspect_db(root / key)[0]
-    return dict(files=files, owners=owners)
+    result = dict(files=files, owners=owners)
+    if mode == "oidc":
+        result["history"] = {
+            key: history_counts(root / key)
+            for key in files
+            if key == STATE or key.startswith("state/members/")
+        }
+    return result
 
 
 def roster(assigned, owners):
@@ -214,6 +249,7 @@ def run_copy(step, root, work, mode, target, expected, v7):
         require(os.environ["HESTIA_AUTH"] == mode)
     stage = work / "stage"
     frozen = _copied_inventory(root, mode, expected)
+    evaluations = sum(row["evaluation"] for row in frozen.get("history", {}).values())
     snap = snapshot(root, mode, v7)
     record = dict(target=target, mode=mode, inventory=frozen, snapshot=snap)
     if step == "stage":
@@ -236,6 +272,8 @@ def run_copy(step, root, work, mode, target, expected, v7):
             with (stage / "recovery.tar").open("xb") as stream:
                 result = recovery.export(root, stream, state_only=bool(v7))
             require(result["owners"] == frozen["owners"])
+            if mode == "oidc":
+                require(result["decisions"] == evaluations)
         record["checksums"] = {p.name: digest(p) for p in stage.iterdir()}
         (stage / "manifest.json").write_text(json.dumps(record, sort_keys=True))
         (stage / "SHA256SUMS").write_text(
@@ -270,7 +308,7 @@ def run_copy(step, root, work, mode, target, expected, v7):
                 result = recovery.restore(
                     stream,
                     dest,
-                    require_decision=mode == "oidc",
+                    require_decision=evaluations > 0,
                     minimum_members=len(frozen["owners"]),
                     state_only=bool(v7),
                 )
@@ -284,6 +322,8 @@ def run_copy(step, root, work, mode, target, expected, v7):
                 _copied_inventory(dest, mode, expected) == frozen
                 and result["owners"] == frozen["owners"]
             )
+            if mode == "oidc":
+                require(result["decisions"] == evaluations)
             if not v7:
                 require(
                     digest(dest / "snapshots/current/release.json") == snap["receipt"]

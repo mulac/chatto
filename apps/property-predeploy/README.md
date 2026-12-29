@@ -114,7 +114,7 @@ existing baseline as in #174.
    Review only the aggregate hash in Git. Add HESTIA_WORKSPACE=household to
    the #176 API patch and reference both API and nightly HESTIA_AUTH=oidc
    patches via patches[].path. Rerun the bump helper even on the same image.
-   Require the fresh oidc Job and successful decision replay. An incorrect
+   Require the fresh oidc Job and successful replay of every stored evaluation. An incorrect
    assignment, missing store or marker, or stale roster stops the gate.
    Never start a legacy writer after assignment. No activation is enabled here.
 3. Flux uses the same GitRepository and native dependsOn revision checks. Do not
@@ -144,6 +144,25 @@ existing baseline as in #174.
    candidate's python -m app.recovery restore recovery.tar NEW_PATH --minimum-members N.
    Follow Hestia docs/recovery.md and rehearse authenticated reads before reopening.
    Legacy state needs its separately retained dataset and original recovery procedure.
+
+## Empty evaluation history
+
+OIDC recovery independently inventories the frozen original and each assigned
+store, including the household. The private encrypted manifest records logical
+database hashes and per-store profile revision, evaluation and calibration
+history counts. Compare the separately approved roster, each count and all
+hashes against the source again and the actual restored databases. Never
+derive the approved roster from the volume or publish the private inventory.
+
+Profile history must be nonempty. The candidate verifies every fingerprint and
+predecessor, including the archived original. It replays all recorded calibration
+proposals and evaluations. Zero evaluation or calibration rows are valid only
+in intact tables matching the candidate schema and frozen counts. Export and
+restore must report exactly the independently counted number of evaluations.
+An empty evaluation table proves zero replays, even when many profile revisions
+were verified. Never create a test evaluation in production. During manual
+recovery use --allow-empty-history only if the approved frozen evaluation total
+is zero, and still compare all counts, bindings and logical hashes privately.
 
 ## Disposable regression
 
