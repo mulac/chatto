@@ -4,6 +4,7 @@ Every Hestia upgrade in `mulac/chatto` is gated by two automated checks:
 
 1. **CI (`hestia-pins` in `.github/workflows/validate.yaml`):**
    - Verifies all three Hestia image pins in `apps/property/property.yaml` (`property-api`, `property-state-backup`, `property-listing-sweep`) match each other and match `apps/property-predeploy/job.yaml`.
+   - The only exception is the exact layout live when the gate was installed: API, backup and the temporary `web-assets` init on `ad1a2fc`, sweep on `36b5b86`. Both images are checked in GHCR.
    - Verifies the pinned tag and digest exist in `ghcr.io/mulac/hestia`, both `linux/amd64` and `linux/arm64` platform manifests exist, and both carry SLSA provenance attestations matching the tag and platform digest.
 2. **Flux (`Kustomization/property-predeploy` -> `Kustomization/property`):**
    - `property-predeploy` runs a one-shot Job named `property-predeploy-<digest12>` on `flint` with `wait: true`.
@@ -17,8 +18,7 @@ Every Hestia upgrade in `mulac/chatto` is gated by two automated checks:
    Open `https://github.com/users/mulac/packages/container/hestia/settings` -> **Manage Actions access** -> Add repository `mulac/chatto` with role **Read**.
 2. **Create a dedicated restic repo and restricted SSH key on `slate`:**
    - Dedicated path: `/srv/restic/hestia` (separate from `thor`'s `/srv/restic/lab` host backup repo).
-   - Generate a dedicated `ed25519` keypair for `property-predeploy` and add its public key to the backup user's `authorized_keys` on `slate` with:
-     `restrict,command="internal-sftp -d /srv/restic/hestia" ssh-ed25519 ...`
+   - Dedicated SFTP-only, chrooted user `restic-hestia` on `slate`, defined in `mulac/homelab`. Connect over the LAN address; Tailscale SSH answers on port 22 over the tailnet.
    - Initialize the repo once with a fresh restic password (stored in Vaultwarden, never in Git).
 3. **Create `Secret/property-restic` in namespace `property`:**
    Required keys:
@@ -34,6 +34,7 @@ Every Hestia upgrade in `mulac/chatto` is gated by two automated checks:
    ```sh
    python3 scripts/bump_hestia.py sha-<40-char-commit> sha256:<64-char-index-digest>
    ```
+   This moves all three pins together. From the bootstrap layout it also removes the temporary `web-assets` override, so the new image serves its own frontend.
 2. Open a PR in `mulac/chatto`. Wait for both `check` and `hestia-pins` CI jobs to pass.
 3. Merge the PR.
 4. Watch Flux:

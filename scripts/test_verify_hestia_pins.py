@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+import bump_hestia
 import verify_hestia_pins as vhp
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -21,14 +22,66 @@ class TestVerifyHestiaPins(unittest.TestCase):
         _ref, _tag, digest = vhp.parse_property_pins(prop)
         vhp.verify_predeploy_alignment(REPO_ROOT, digest)
 
+    A = "ghcr.io/mulac/hestia:sha-" + "a" * 40 + "@sha256:" + "1" * 64
+    B = "ghcr.io/mulac/hestia:sha-" + "b" * 40 + "@sha256:" + "2" * 64
+
+    @staticmethod
+    def manifest(**pins: str) -> str:
+        return "".join(f"        - name: {n.replace('_', '-')}\n          # note\n          image: {r}\n" for n, r in pins.items())
+
+    def test_matching_pins_accepted(self) -> None:
+        text = self.manifest(property_api=self.A, backup=self.A, sweep=self.A)
+        self.assertEqual(vhp.parse_property_pins(text)[0], self.A)
+        self.assertEqual(vhp.parse_property_pins(bump_hestia.bump_manifest(text, self.B))[0], self.B)
+
     def test_mismatched_pins_rejected(self) -> None:
-        bad = """
-          image: ghcr.io/mulac/hestia:sha-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@sha256:1111111111111111111111111111111111111111111111111111111111111111
-          image: ghcr.io/mulac/hestia:sha-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@sha256:1111111111111111111111111111111111111111111111111111111111111111
-          image: ghcr.io/mulac/hestia:sha-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@sha256:2222222222222222222222222222222222222222222222222222222222222222
-        """
-        with self.assertRaises(vhp.VerificationError):
-            vhp.parse_property_pins(bad)
+        for text in (
+            self.manifest(property_api=self.A, backup=self.A, sweep=self.B),
+            self.manifest(property_api=self.A, backup=self.A),
+            self.manifest(property_api=self.A, backup=self.A, sweep=self.A, extra=self.A),
+            self.manifest(web_assets=self.A, property_api=self.A, backup=self.A, sweep=self.A),
+            self.manifest(web_assets=self.A, property_api=self.A, backup=self.A, sweep=vhp.BOOTSTRAP_SWEEP_REF),
+            self.manifest(property_api=self.A, backup=self.A, sweep="ghcr.io/mulac/hestia:latest"),
+        ):
+            with self.assertRaises(vhp.VerificationError):
+                vhp.parse_property_pins(text)
+
+    def test_bootstrap_layout_and_retirement(self) -> None:
+        old, sweep = vhp.BOOTSTRAP_REF, vhp.BOOTSTRAP_SWEEP_REF
+        text = (
+            "      # Static web release from Hestia 27e768c.\n"
+            "      # the web-assets init, mount and both volumes at the next full upgrade.\n"
+            "      initContainers:\n"
+            "        - name: web-assets\n"
+            f"          image: {old}\n"
+            "          volumeMounts:\n"
+            "            - name: web-assets\n"
+            "              mountPath: /web\n"
+            "      containers:\n"
+            "        - name: property-api\n"
+            f"          image: {old}\n"
+            "          volumeMounts:\n"
+            "            - name: web-assets\n"
+            "              mountPath: /app/frontend/dist\n"
+            "              readOnly: true\n"
+            "      volumes:\n"
+            "        - name: web-bundle\n"
+            "          configMap:\n"
+            "            name: hestia-web-27e768c\n"
+            "        - name: web-assets\n"
+            "          emptyDir:\n"
+            "            sizeLimit: 64Mi\n"
+        ) + self.manifest(backup=old, sweep=sweep)
+        self.assertEqual(vhp.parse_property_pins(text)[0], old)
+        self.assertEqual(bump_hestia.bump_manifest(text, old), text)
+        bumped = bump_hestia.bump_manifest(text, self.A)
+        self.assertNotIn("web-", bumped)
+        self.assertEqual(set(vhp.collect_pins(bumped).values()), {self.A})
+
+    def test_repo_manifest_can_be_bumped(self) -> None:
+        prop = (REPO_ROOT / "apps" / "property" / "property.yaml").read_text(encoding="utf-8")
+        bumped = bump_hestia.bump_manifest(prop, self.A)
+        self.assertEqual(vhp.collect_pins(bumped), dict.fromkeys(vhp.REQUIRED_CONTAINERS, self.A))
 
     def test_stale_predeploy_digest_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

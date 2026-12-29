@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Atomically bump all Hestia image pins and the Flux pre-deploy Job target digest.
 
+A bump also retires the temporary web-assets override and the separate sweep pin.
+
 Usage:
     python3 scripts/bump_hestia.py sha-<40hex> sha256:<64hex>
 """
@@ -10,9 +12,34 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from verify_hestia_pins import VerificationError, parse_property_pins  # noqa: E402
+
 TAG_RE = re.compile(r"^sha-[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 PROP_IMG_RE = re.compile(r"ghcr\.io/mulac/hestia:sha-[0-9a-f]{40}@sha256:[0-9a-f]{64}")
+
+WEB_ASSETS_BLOCKS = (
+    re.compile(r"      # Static web release from Hestia .*?\n      initContainers:\n        - name: web-assets\n.*?(?=      containers:\n)", re.S),
+    re.compile(r"            - name: web-assets\n              mountPath: /app/frontend/dist\n              readOnly: true\n"),
+    re.compile(r"        - name: web-bundle\n          configMap:\n            name: \S+\n        - name: web-assets\n          emptyDir:\n            sizeLimit: \S+\n"),
+)
+
+
+def bump_manifest(text: str, new_ref: str) -> str:
+    """Move every Hestia pin to new_ref and drop the temporary frontend override."""
+    current, _tag, _digest = parse_property_pins(text)
+    if current == new_ref:
+        return text
+    if "- name: web-assets" in text:
+        for block in WEB_ASSETS_BLOCKS:
+            text, n = block.subn("", text)
+            if n != 1:
+                raise VerificationError("Could not remove the temporary web-assets override")
+    text = PROP_IMG_RE.sub(new_ref, text)
+    if parse_property_pins(text)[0] != new_ref:
+        raise VerificationError("Bump did not apply")
+    return text
 
 
 def main(argv: list[str]) -> int:
@@ -26,9 +53,10 @@ def main(argv: list[str]) -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     prop_path = root / "apps" / "property" / "property.yaml"
     prop_text = prop_path.read_text(encoding="utf-8")
-    new_prop, n = PROP_IMG_RE.subn(new_ref, prop_text)
-    if n != 3:
-        print(f"ERROR: expected 3 Hestia image pins in {prop_path}, found {n}", file=sys.stderr)
+    try:
+        new_prop = bump_manifest(prop_text, new_ref)
+    except VerificationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     prop_path.write_text(new_prop, encoding="utf-8")
 

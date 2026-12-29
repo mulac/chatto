@@ -37,24 +37,75 @@ class VerificationError(RuntimeError):
     pass
 
 
-def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
-    """Return (full_ref, tag, digest) after asserting all 3 Hestia pins match."""
-    matches = []
+CONTAINER_RE = re.compile(r"^\s*-\s*name:\s*(\S+)\s*$")
+REQUIRED_CONTAINERS = ("property-api", "backup", "sweep")
+WEB_ASSETS = "web-assets"
+# The one mixed layout that was live when the gate was installed (chatto#179, #180).
+# It is tolerated only as this exact combination; any bump retires it.
+BOOTSTRAP_REF = (
+    "ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6"
+    "@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+)
+BOOTSTRAP_SWEEP_REF = (
+    "ghcr.io/mulac/hestia:sha-36b5b86678b358c7fbb87c25b57c0fd343da6c28"
+    "@sha256:c9a6a728614ef3a6fcdd6e995b0fdeaf4f67059da12f1f7ab173a750d919840e"
+)
+BOOTSTRAP_LAYOUT = {
+    WEB_ASSETS: BOOTSTRAP_REF,
+    "property-api": BOOTSTRAP_REF,
+    "backup": BOOTSTRAP_REF,
+    "sweep": BOOTSTRAP_SWEEP_REF,
+}
+
+
+def split_ref(ref: str) -> tuple[str, str, str]:
+    m = IMAGE_RE.match(f"image: {ref}")
+    if not m:
+        raise VerificationError(f"Invalid Hestia image reference: {ref}")
+    return m.group(1), m.group(2), m.group(4)
+
+
+def collect_pins(property_yaml: str) -> dict[str, str]:
+    """Map each Hestia container name to its digest-pinned image."""
+    pins: dict[str, str] = {}
+    container = None
     for line in property_yaml.splitlines():
+        c = CONTAINER_RE.match(line)
+        if c:
+            container = c.group(1)
+            continue
+        if not re.match(r"^\s*-?\s*image:.*ghcr\.io/mulac/hestia", line):
+            continue
         m = IMAGE_RE.match(line)
-        if m:
-            matches.append((m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)))
-    if len(matches) != 3:
+        if not m:
+            raise VerificationError(f"Hestia image is not pinned as sha-<commit>@sha256:<digest>: {line.strip()}")
+        if container not in (*REQUIRED_CONTAINERS, WEB_ASSETS) or container in pins:
+            raise VerificationError(f"Unexpected or duplicate Hestia image pin for container {container!r}")
+        pins[container] = m.group(1)
+    missing = [c for c in REQUIRED_CONTAINERS if c not in pins]
+    if missing:
         raise VerificationError(
-            f"Expected exactly 3 ghcr.io/mulac/hestia digest-pinned images in apps/property/property.yaml, found {len(matches)}"
+            f"Missing ghcr.io/mulac/hestia digest-pinned images in apps/property/property.yaml: {missing}"
         )
-    refs = {m[0] for m in matches}
+    return pins
+
+
+def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
+    """Return (full_ref, tag, digest) after asserting the Hestia pins match."""
+    pins = collect_pins(property_yaml)
+    if pins == BOOTSTRAP_LAYOUT:
+        return split_ref(BOOTSTRAP_REF)
+    if re.search(r"^\s*-\s*name:\s*web-(assets|bundle)\s*$", property_yaml, re.M):
+        raise VerificationError(
+            "The temporary web-assets override is only valid in the bootstrap layout. "
+            "Run scripts/bump_hestia.py to retire it."
+        )
+    refs = set(pins.values())
     if len(refs) != 1:
         raise VerificationError(
             f"Hestia image pins in apps/property/property.yaml do not all match: {sorted(refs)}"
         )
-    full_ref, tag, _commit, digest, _hex = matches[0]
-    return full_ref, tag, digest
+    return split_ref(pins["property-api"])
 
 
 def verify_predeploy_alignment(root: pathlib.Path, expected_digest: str) -> None:
@@ -284,7 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     prop_path = args.root / "apps" / "property" / "property.yaml"
-    full_ref, tag, digest = parse_property_pins(prop_path.read_text(encoding="utf-8"))
+    prop_text = prop_path.read_text(encoding="utf-8")
+    full_ref, tag, digest = parse_property_pins(prop_text)
     verify_predeploy_alignment(args.root, digest)
     print(f"[ok] manifest pins & pre-deploy gate aligned: {full_ref}")
 
@@ -292,11 +344,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GHCR_READ_TOKEN") or ""
-    result = verify_ghcr_image(tag, digest, token)
-    print(
-        f"[ok] GHCR verified: {result['repository']}:{result['tag']} -> {result['digest']} "
-        f"(platforms={','.join(result['platforms'])}, provenance={','.join(result['provenance'])})"
-    )
+    for ref in sorted(set(collect_pins(prop_text).values())):
+        _ref, tag, digest = split_ref(ref)
+        result = verify_ghcr_image(tag, digest, token)
+        print(
+            f"[ok] GHCR verified: {result['repository']}:{result['tag']} -> {result['digest']} "
+            f"(platforms={','.join(result['platforms'])}, provenance={','.join(result['provenance'])})"
+        )
     return 0
 
 
