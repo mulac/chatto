@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: property
+resources:
+  - configmap.yaml
+  - job.yaml
+  - networkpolicy.yaml
+replacements:
+  - source:
+      kind: Job
+      name: property-predeploy
+      fieldPath: metadata.annotations.hestia\.mulac/release
+    targets:
+      - select:
+          kind: Job
+          name: property-predeploy
+        fieldPaths:
+          - metadata.name
+        options:
+          delimiter: ""
