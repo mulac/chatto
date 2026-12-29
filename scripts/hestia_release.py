@@ -20,6 +20,17 @@ NIGHTLY = ["python", "-m", "app.recovery", "nightly"]
 API = "property-api"
 BACKUP = "property-state-backup"
 SWEEP = "property-listing-sweep"
+# Only the #180 sweep may use this image. Its run published no Flux artifact.
+INTERIM = dict(
+    sha="36b5b86678b358c7fbb87c25b57c0fd343da6c28",
+    index="sha256:c9a6a728614ef3a6fcdd6e995b0fdeaf4f67059da12f1f7ab173a750d919840e",
+    version="1.0.255",
+    builder=SOURCE+"/actions/runs/52445381381/attempts/1",
+)
+INTERIM_REF=f"ghcr.io/{REPO}:sha-{INTERIM['sha']}@{INTERIM['index']}"
+BASE_REF=f"ghcr.io/{REPO}:sha-{BASE_SHA}@{OLD}"
+BOOTSTRAP_FILE="c55af33c318a28a2463d057fd73f59479984b97ac26afde27576a424c2780f3f"
+BOOTSTRAP_SWEEP="89d8bf67d00264403b15fdddb72d0fb9ba91f8d2889b80846d439dae6e98b0f0"
 DIGEST = r"sha256:[0-9a-f]{64}"
 
 
@@ -89,7 +100,8 @@ def validate(lock):
     require(
         re.fullmatch("[0-9a-f]{40}", lock["sha"])
         and re.fullmatch(DIGEST, lock["index"])
-        and lock["index"] != OLD
+        and lock["index"] not in (OLD, INTERIM["index"])
+        and lock["sha"] != INTERIM["sha"]
         and re.fullmatch(DIGEST, lock["flux"])
         and re.fullmatch(r"1\.0\.[1-9][0-9]*", lock["version"])
         and int(lock["version"][4:]) > 238

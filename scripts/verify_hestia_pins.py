@@ -56,7 +56,13 @@ def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
     if len(matches) != expected:
         raise VerificationError(f"Expected {expected} matching Hestia pins, found {len(matches)}")
     refs = {m[0] for m in matches}
-    if len(refs) != 1:
+    if legacy:
+        if refs != {r.BASE_REF,r.INTERIM_REF} or sum(m[0]==r.INTERIM_REF for m in matches)!=1:
+            raise VerificationError("Expected exact #180 bootstrap pins")
+        (sweep,) = [d for d in yaml.safe_load_all(property_yaml)
+                    if d and d["kind"]=="CronJob" and d["metadata"]["name"]==r.SWEEP]
+        r.require(hashlib.sha256(json.dumps(sweep,sort_keys=True).encode()).hexdigest()==r.BOOTSTRAP_SWEEP)
+    elif len(refs) != 1 or r.INTERIM_REF in refs:
         raise VerificationError(
             f"Hestia image pins in apps/property/property.yaml do not all match: {sorted(refs)}"
         )
@@ -104,7 +110,7 @@ def check_job(prop, job_text, lock):
     apps = r.containers(prop)
     r.require(
         set(apps) == {r.API, r.BACKUP, r.SWEEP}
-        and all(c["image"] == ref for c in apps.values())
+        and all(c["image"] == (r.INTERIM_REF if digest==r.OLD and name==r.SWEEP else ref) for name,c in apps.items())
     )
     backup = apps[r.BACKUP]
     mode = r.auth(apps[r.API])
@@ -181,6 +187,8 @@ def verify_predeploy_alignment(root, expected_digest):
     job = path.read_text()
     if "hestia.mulac/target-digest: " + expected_digest not in job:
         raise VerificationError("Wrong target digest")
+    if expected_digest == r.OLD:
+        r.require(hashlib.sha256((root/"apps/property/property.yaml").read_bytes()).hexdigest()==r.BOOTSTRAP_FILE)
     lock_file = root / "scripts/hestia-release.json"
     lock = json.loads(lock_file.read_text()) if lock_file.exists() else None
     backup = check_job(
@@ -584,6 +592,10 @@ def main(argv: list[str] | None = None) -> int:
     result = verify_ghcr_image(tag, digest, token, lock=lock)
     if lock:
         verify_flux(lock, backup, token)
+    else:
+        r.require(digest==r.OLD)
+        verify_ghcr_image("sha-"+r.INTERIM["sha"],r.INTERIM["index"],token,lock=r.INTERIM)
+        print("[ok] #180 sweep image verified for bootstrap only")
     print(
         f"[ok] GHCR verified: {result['repository']}:{result['tag']} -> {result['digest']} "
         f"(platforms={','.join(result['platforms'])}, provenance={','.join(result['provenance'])})"

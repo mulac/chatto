@@ -124,6 +124,40 @@ class Promotion(unittest.TestCase):
             pins.parse_property_pins(bump.remove_web_override(text))
         self.assertEqual(self.prop.read_text(), text)
 
+    def test_interim_sweep_only(self):
+        text=self.prop.read_text()
+        if pins.parse_property_pins(text)[2]!=release.OLD:
+            self.skipTest("Temporary sweep already retired")
+        self.assertEqual(release.containers(text)[release.SWEEP]["image"],release.INTERIM_REF)
+        self.assertEqual(text.count(release.BASE_REF),3)
+        for changed in (
+            text.replace(release.INTERIM_REF,release.BASE_REF),
+            text.replace(release.INTERIM["sha"],LOCK["sha"]),
+            text.replace(release.INTERIM["index"],LOCK["index"]),
+            text.replace(release.BASE_REF,release.INTERIM_REF,1),
+            text.replace("--include-residential","--unexpected"),
+            text.replace(release.INTERIM_REF,"SWAP").replace(release.BASE_REF,release.INTERIM_REF,1).replace("SWAP",release.BASE_REF),
+        ):
+            with self.assertRaises((ValueError,pins.VerificationError)):
+                pins.parse_property_pins(changed)
+        self.promote()
+        self.assertNotIn(release.INTERIM_REF,self.prop.read_text())
+
+    def test_no_interim_promotion(self):
+        for field in ("index","sha"):
+            with self.assertRaises(ValueError):
+                bump.prepare(self.root,LOCK|{field:release.INTERIM[field]})
+
+    def test_bootstrap_verifies_both_images(self):
+        if pins.parse_property_pins(self.prop.read_text())[2]!=release.OLD:
+            self.skipTest("Temporary sweep already retired")
+        with patch.object(pins,"verify_ghcr_image",side_effect=[{},ValueError("invalid sweep provenance")]) as verify:
+            with self.assertRaisesRegex(ValueError,"invalid sweep provenance"):
+                pins.main(["--root",str(self.root),"--registry-only"])
+            self.assertEqual(verify.call_args_list[0].args[:2],("sha-"+release.BASE_SHA,release.OLD))
+            self.assertEqual(verify.call_args.args[:2],("sha-"+release.INTERIM["sha"],release.INTERIM["index"]))
+            self.assertEqual(verify.call_args.kwargs["lock"],release.INTERIM)
+
     def test_full_image_owns_frontend(self):
         self.promote()
         text = self.prop.read_text()

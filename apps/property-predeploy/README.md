@@ -43,7 +43,16 @@ Do not change the existing ingress. Never write to the source PVC from a recover
    - `ssh_config` — OpenSSH config for `Host slate-hestia` with `StrictHostKeyChecking yes`, `UserKnownHostsFile /secrets/known_hosts`, `IdentityFile /tmp/ssh/id_ed25519`
    - `known_hosts` — pinned `slate` SSH host key
 
-## Temporary frontend on 1.0.219
+## Temporary sweep and frontend during bootstrap
+
+Only the exact #180 manifest at 8dfe334 may use mixed images. The API,
+web init and backup stay at 1.0.219. Only property-listing-sweep uses the
+36b5b86 image. Verify both indexes in registry CI. The sweep image has
+its own pinned platform, provenance and build checks. Hestia run 52445381381
+published the image but failed to publish the Flux artifact. Never use that
+commit or digest for a full release. The next successful combined release must
+replace all three workloads together. Keep the sweep fenced during backup.
+
 
 The first gate rollout keeps the exact #179 API Deployment, including the fourth
 image reference in the web-assets init container. Retain the private immutable
@@ -51,7 +60,7 @@ ConfigMap hestia-web-27e768c-53d7bcb37c54 through the rollback window. The gate
 does not create, read or delete it. Verify its presence and the serving frontend
 separately. The first full image bump removes the init, distribution mount and
 both web volumes together with the three workload pin changes, nightly command,
-Job and release lock. It expects the exact f9a6294 property.yaml and checks the
+Job and release lock. It expects the exact 8dfe334 property.yaml and checks the
 stripped bytes against the previous file. Review any baseline drift explicitly.
 Do not merge a standalone removal or deploy the older bundled frontend.
 
@@ -84,8 +93,7 @@ CI checks the lock against both image architectures, config labels in Env,
 attestation subjects, builder and the exact Flux artifact under both tags.
 It validates the four-file payload, predeploy command, release ID and nightly
 container. No registry evidence is inferred from local test data. A denied read
-or omitted field blocks the candidate. The legacy CI path only verifies the
-existing baseline as in #174.
+or omitted field blocks the candidate. Bootstrap CI verifies both historical image pins.
 
 ## Order and operator evidence
 

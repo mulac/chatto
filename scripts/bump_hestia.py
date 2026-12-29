@@ -13,7 +13,10 @@ import verify_hestia_pins as pins
 
 def remove_web_override(text):
     # Preserve unrelated YAML and comments byte-for-byte. Fail closed if the
-    # reviewed #179 source or its exact pre-override result has drifted.
+    # reviewed #180 source or either intermediate result has drifted.
+    r.require(hashlib.sha256(text.encode()).hexdigest() == r.BOOTSTRAP_FILE)
+    # Normalize in memory only. The only output is the full candidate.
+    text = text.replace(r.INTERIM_REF, r.BASE_REF)
     r.require(hashlib.sha256(text.encode()).hexdigest()
               == "29849775e200d605c3959c1819c3a2c8d633e927f4c78d947cbf044b6f3156a6")
     for start, end in (
