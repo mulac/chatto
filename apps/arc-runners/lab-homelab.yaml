@@ -1,0 +1,146 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lab-homelab-nix-cache
+  namespace: arc-runners
+  annotations:
+    lab.mulac/accepted: Runner is pinned to slate because this local-path PVC holds its Nix cache
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 30Gi
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: lab-homelab
+  namespace: arc-runners
+spec:
+  interval: 30m
+  releaseName: lab-homelab
+  # Repository-scoped pilot. Scale to zero while idle.
+  suspend: false
+  dependsOn:
+    - name: arc-controller
+      namespace: arc-system
+  chartRef:
+    kind: OCIRepository
+    name: arc-runner-set
+  values:
+    githubConfigUrl: https://github.com/mulac/homelab
+    githubConfigSecret: mulac-arc-github-auth
+    runnerScaleSetName: lab-homelab
+    minRunners: 0
+    maxRunners: 1
+    controllerServiceAccount:
+      namespace: arc-system
+      name: arc-controller
+    listenerTemplate:
+      spec:
+        containers:
+          - name: listener
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+    template:
+      metadata:
+        labels:
+          lab.mulac/ci-runner: 'true'
+      spec:
+        runtimeClassName: gvisor
+        nodeSelector:
+          kubernetes.io/arch: amd64
+          kubernetes.io/os: linux
+          kubernetes.io/hostname: slate
+        serviceAccountName: ci-runner
+        automountServiceAccountToken: false
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1001
+          runAsGroup: 1001
+          fsGroup: 1001
+          fsGroupChangePolicy: OnRootMismatch
+          seccompProfile:
+            type: RuntimeDefault
+        # kube-router may apply egress policy after pod creation. Keep the
+        # runner process stopped until the sandbox passes repeated checks.
+        initContainers:
+          - name: verify-isolation
+            image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+            imagePullPolicy: IfNotPresent
+            env:
+              - name: NODE_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+            command:
+              - /bin/bash
+              - -ec
+              - |
+                set -uo pipefail
+                test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+                test ! -e /var/run/docker.sock
+                uname -r | grep -qi gvisor
+                blocked() {
+                  local rc=0 msg
+                  msg=$(LC_ALL=C timeout 3 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "$1" "$2" 2>&1) || rc=$?
+                  if [[ $rc == 124 || ( $rc == 1 && "$msg" == *"Connection refused"* ) ]]; then
+                    return 0
+                  fi
+                  echo "Private endpoint reachable or isolation check failed" >&2
+                  exit 1
+                }
+                test -n "$NODE_IP" && test -n "$KUBERNETES_SERVICE_HOST" || exit 1
+                sleep 5
+                for attempt in 1 2 3; do
+                  curl --noproxy '*' -fsS --max-time 5 -o /dev/null https://github.com/
+                  blocked "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT_HTTPS"
+                  blocked "$NODE_IP" 10250
+                  blocked "$NODE_IP" 9100
+                  sleep 1
+                done
+                echo "Runner isolation checks passed"
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+            resources:
+              requests:
+                cpu: 25m
+                memory: 32Mi
+              limits:
+                cpu: 250m
+                memory: 128Mi
+        containers:
+          - name: runner
+            image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+            imagePullPolicy: IfNotPresent
+            command: [/home/runner/run.sh]
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+            resources:
+              requests:
+                cpu: '1'
+                memory: 2Gi
+                ephemeral-storage: 1Gi
+              limits:
+                cpu: '4'
+                memory: 6Gi
+                ephemeral-storage: 4Gi
+            volumeMounts:
+              - name: nix-cache
+                mountPath: /nix
+        volumes:
+          - name: nix-cache
+            persistentVolumeClaim:
+              claimName: lab-homelab-nix-cache
