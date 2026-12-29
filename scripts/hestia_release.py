@@ -123,9 +123,11 @@ def provenance(stmt, lock):
     else:
         builder = pred["builder"]["id"]
         kind = pred["buildType"]
-    require(
-        builder == lock["builder"] and kind == "https://mobyproject.org/buildkit@v1"
-    )
+    if builder != lock["builder"] or kind != "https://mobyproject.org/buildkit@v1":
+        print("BuildKit evidence: expected builder", builder == lock["builder"],
+              "empty builder", builder == "", "expected type", kind == "https://mobyproject.org/buildkit@v1",
+              "v1 predicate", "buildDefinition" in pred)
+        require(False)
 
     vcs = set()
 

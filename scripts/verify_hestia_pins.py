@@ -610,7 +610,7 @@ if __name__ == "__main__":
         # Report local checks only. Registry errors can include signed URLs.
         import traceback
         checks = [
-            f"{Path(frame.filename).name}:{frame.lineno}"
+            f"{pathlib.Path(frame.filename).name}:{frame.lineno}"
             for frame in traceback.extract_tb(exc.__traceback__)
             if frame.filename in (__file__, r.__file__)
         ]
