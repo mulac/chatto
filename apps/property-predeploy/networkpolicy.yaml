@@ -1,0 +1,10 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: property-predeploy-deny-ingress
+  namespace: property
+spec:
+  podSelector:
+    matchLabels:
+      app: property-predeploy
+  policyTypes: ["Ingress"]

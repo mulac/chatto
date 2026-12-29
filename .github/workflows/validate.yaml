@@ -65,3 +65,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 -m pip install -r requirements.txt pytest
       - run: python3 -m pytest -q
+
+  hestia-pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install manifest parser
+        run: python3 -m pip install PyYAML==6.0.3
+
+      - name: Unit test Hestia pin verifier
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Verify Hestia image pins, pre-deploy gate, and GHCR provenance
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/verify_hestia_pins.py --registry-only

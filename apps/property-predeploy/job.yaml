@@ -1,0 +1,202 @@
+# Pre-deploy backup and readback gate for Hestia upgrades.
+# Flux reconciles this Kustomization (wait: true) before apps/property.
+# The Job name is rewritten from hestia.mulac/release so each digest bump creates
+# a new Job. No ttlSecondsAfterFinished: a TTL delete would make Flux rerun the Job.
+# Secret property/property-restic is created out-of-band by Calum (see README.md).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: property-predeploy
+  namespace: property
+  annotations:
+    hestia.mulac/release: property-predeploy-596a245f704a
+    hestia.mulac/target-digest: sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
+    kustomize.toolkit.fluxcd.io/force: enabled
+    lab.mulac/accepted: pinned to flint because the local-path property-data RWO PVC lives on flint
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels:
+        app: property-predeploy
+    spec:
+      restartPolicy: Never
+      imagePullSecrets: [{name: ghcr-pull}]
+      nodeSelector:
+        kubernetes.io/hostname: flint
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: stage-state
+          image: python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/recovery/gate.py", "stage"]
+          env:
+            - name: HESTIA_DATA_DIR
+              value: /data
+            - name: PYTHONPATH
+              value: /app
+            - name: GATE_MODE
+              value: legacy
+            - name: HESTIA_AUTH
+              value: "off"
+            - name: EXPECTED_COMMIT
+              value: ad1a2fc184f22ebd0e6ae0fda6d322e787137be6
+            - name: EXPECTED_RELEASE
+              value: "1.0.219"
+            - name: HESTIA_TARGET_DIGEST
+              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+            - name: HOME
+              value: /scratch
+            - name: TMPDIR
+              value: /scratch
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: recovery-code
+              mountPath: /recovery
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+        - name: backup-and-verify
+          image: restic/restic:0.18.1@sha256:39d9072fb5651c80d75c7a811612eb60b4c06b32ffe87c2e9f3c7222e1797e76
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/backup-and-verify.sh"]
+          env:
+            - name: HESTIA_TARGET_DIGEST
+              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: etc-passwd
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: etc-group
+              mountPath: /etc/group
+              subPath: group
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      containers:
+        - name: verify-recovery
+          image: python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/recovery/gate.py", "verify"]
+          env:
+            - name: HESTIA_DATA_DIR
+              value: /data
+            - name: PYTHONPATH
+              value: /app
+            - name: GATE_MODE
+              value: legacy
+            - name: HESTIA_AUTH
+              value: "off"
+            - name: EXPECTED_COMMIT
+              value: ad1a2fc184f22ebd0e6ae0fda6d322e787137be6
+            - name: EXPECTED_RELEASE
+              value: "1.0.219"
+            - name: HESTIA_TARGET_DIGEST
+              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+            - name: HOME
+              value: /scratch
+            - name: TMPDIR
+              value: /scratch
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: recovery-code
+              mountPath: /recovery
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: recovery-code
+          configMap:
+            name: property-recovery-code
+        - name: data
+          persistentVolumeClaim:
+            claimName: property-data
+            readOnly: true
+        - name: scratch
+          emptyDir:
+            sizeLimit: 24Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: scripts
+          configMap:
+            name: property-predeploy-scripts
+            defaultMode: 0555
+        - name: etc-passwd
+          configMap:
+            name: property-predeploy-scripts
+            items:
+              - key: passwd
+                path: passwd
+        - name: etc-group
+          configMap:
+            name: property-predeploy-scripts
+            items:
+              - key: group
+                path: group
+        - name: secrets
+          secret:
+            secretName: property-restic
+            defaultMode: 0400

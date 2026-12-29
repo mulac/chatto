@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: property-predeploy-scripts
+  namespace: property
+data:
+  backup-and-verify.sh: |
+    #!/bin/sh
+    set -eu
+    umask 077
+
+    for f in restic-password restic-repository id_ed25519 ssh_config known_hosts; do
+      if [ ! -s "/secrets/$f" ]; then
+        echo "ERROR: missing or empty secret key /secrets/$f (create Secret property/property-restic)" >&2
+        exit 1
+      fi
+    done
+
+    if [ ! -s /scratch/stage/SHA256SUMS ] || [ ! -s /scratch/stage/manifest.json ]; then
+      echo "ERROR: staged backup missing in /scratch/stage" >&2
+      exit 1
+    fi
+
+    TARGET_DIGEST="${HESTIA_TARGET_DIGEST:-}"
+    TARGET_SHORT="$(printf '%s' "$TARGET_DIGEST" | sed -n 's/^sha256:\([0-9a-f]\{12\}\).*/\1/p')"
+    if [ -z "$TARGET_SHORT" ]; then
+      echo "ERROR: invalid HESTIA_TARGET_DIGEST" >&2
+      exit 1
+    fi
+
+    mkdir -m 700 /tmp/ssh /tmp/restic-cache /scratch/verify
+    cp /secrets/id_ed25519 /tmp/ssh/id_ed25519
+    chmod 600 /tmp/ssh/id_ed25519
+
+    export RESTIC_REPOSITORY="$(tr -d '\r\n' < /secrets/restic-repository)"
+    export RESTIC_PASSWORD_FILE=/secrets/restic-password
+    export RESTIC_CACHE_DIR=/tmp/restic-cache
+    SFTP_OPT="sftp.args=-F/secrets/ssh_config"
+
+    echo "[predeploy] checking restic repo reachability (read-only, no auto-init, no prune)"
+    restic -o "$SFTP_OPT" snapshots --latest 1 >/dev/null
+
+    echo "[predeploy] backing up /scratch/stage for target $TARGET_DIGEST"
+    BACKUP_JSON="$(restic -o "$SFTP_OPT" backup \
+      --host flint-predeploy \
+      --tag hestia-predeploy \
+      --tag "target-${TARGET_SHORT}" \
+      --json \
+      /scratch/stage)"
+
+    SUMMARY_LINE="$(printf '%s\n' "$BACKUP_JSON" | grep '"message_type":"summary"' | tail -n 1 || true)"
+    SNAPSHOT_ID="$(printf '%s' "$SUMMARY_LINE" | sed -n 's/.*"snapshot_id":"\([^"]*\)".*/\1/p')"
+    if ! printf "%s\n" "$SNAPSHOT_ID" | grep -Eq "^[a-f0-9]{64}$"; then
+      echo "ERROR: restic backup did not return a snapshot_id" >&2
+      exit 1
+    fi
+    echo "[predeploy] snapshot created: $SNAPSHOT_ID"
+
+    echo "[predeploy] reading back snapshot $SNAPSHOT_ID for verification"
+    restic -o "$SFTP_OPT" restore "$SNAPSHOT_ID" --target /scratch/verify >/dev/null
+
+    RESTORED_DIR="/scratch/verify/scratch/stage"
+    if [ ! -d "$RESTORED_DIR" ]; then
+      echo "ERROR: restored path $RESTORED_DIR missing" >&2
+      exit 1
+    fi
+
+    (cd "$RESTORED_DIR" && sha256sum -c SHA256SUMS)
+    cmp -s /scratch/stage/manifest.json "$RESTORED_DIR/manifest.json"
+
+    TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "$TS_UTC Encrypted readback complete, application verification pending. snapshot=$SNAPSHOT_ID target=$TARGET_DIGEST"
+  # Alpine (restic/restic) has no uid 1000. OpenSSH refuses to start without a
+  # passwd entry, and the rootfs is read-only, so mount these over /etc/passwd and /etc/group.
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    bin:x:1:1:bin:/bin:/sbin/nologin
+    daemon:x:2:2:daemon:/sbin:/sbin/nologin
+    nobody:x:65534:65534:nobody:/:/sbin/nologin
+    app:x:1000:1000:app:/tmp:/sbin/nologin
+  group: |
+    root:x:0:root
+    nogroup:x:65533:
+    nobody:x:65534:
+    app:x:1000:
