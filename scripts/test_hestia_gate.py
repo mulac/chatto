@@ -338,10 +338,13 @@ class Promotion(unittest.TestCase):
             "predicateType": "https://slsa.dev/provenance/v1",
             "predicate": {
                 "buildDefinition": definition,
-                "runDetails": {"builder": builder, "metadata": {"vcs": vcs}},
+                "runDetails": {"builder": builder, "metadata": {"vcs": vcs, "completeness": {"materials": False}}},
             },
         }
         release.provenance(statement, LOCK)
+        for key in ("materials", "resolvedDependencies"):
+            with patch.dict(definition, {key: False}), self.assertRaises(ValueError):
+                release.provenance(statement, LOCK)
         for obj, key, bad in (
             (statement, "predicateType", "https://slsa.dev/provenance/v0.2"),
             (definition, "buildType", "https://mobyproject.org/buildkit@v1"),

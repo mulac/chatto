@@ -130,7 +130,7 @@ def provenance(stmt, lock):
 
     vcs = set()
 
-    def walk(obj):
+    def walk(obj, parent=None):
         if isinstance(obj, dict):
             for key, value in obj.items():
                 if key == "configSource" and value and value != {"path": "Dockerfile"}:
@@ -143,7 +143,12 @@ def provenance(stmt, lock):
                         and value["digest"] == {"sha1": lock["sha"]}
                     )
                     vcs.update(("source", "revision"))
+                # BuildKit metadata.completeness.materials is a boolean,
+                # distinct from the predicate's dependency list.
+                if parent == "completeness" and key == "materials" and isinstance(value, bool):
+                    continue
                 if key in ("resolvedDependencies", "materials"):
+                    require(isinstance(value, list))
                     for dep in value:
                         uri = dep["uri"]
                         if uri.startswith("pkg:docker/"):
@@ -177,7 +182,7 @@ def provenance(stmt, lock):
                     vcs.update(("source", "revision"))
                 if key == "build-arg:HESTIA_VERSION":
                     require(value == lock["version"])
-                walk(value)
+                walk(value, key)
         elif isinstance(obj, list):
             for value in obj:
                 walk(value)
