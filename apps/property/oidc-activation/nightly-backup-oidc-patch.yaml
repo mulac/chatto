@@ -1,0 +1,21 @@
+# Strategic merge patch for CronJob property-state-backup, container backup.
+# NOT referenced by apps/property/kustomization.yaml.
+# In OIDC mode the member-aware backup must fail on an empty or incomplete
+# member inventory. Only valid together with the member-aware backup code
+# (python -m app.recovery nightly) in the target image; the legacy inline
+# backup command ignores this variable.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: property-state-backup
+  namespace: property
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: backup
+              env:
+                - name: HESTIA_AUTH
+                  value: oidc
