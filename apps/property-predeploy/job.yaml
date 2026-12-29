@@ -9,8 +9,8 @@ metadata:
   name: property-predeploy
   namespace: property
   annotations:
-    hestia.mulac/release: property-predeploy-596a245f704a
-    hestia.mulac/target-digest: sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
+    hestia.mulac/release: property-predeploy-7a02f8ff0c0a-off-16b08c559163-d148c46cc5001
+    hestia.mulac/target-digest: sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
     kustomize.toolkit.fluxcd.io/force: enabled
     lab.mulac/accepted: pinned to flint because the local-path property-data RWO PVC lives on flint
 spec:
@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: stage-state
-          image: python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
           imagePullPolicy: IfNotPresent
           command: ["python3", "/recovery/gate.py", "stage"]
           env:
@@ -45,15 +45,15 @@ spec:
             - name: PYTHONPATH
               value: /app
             - name: GATE_MODE
-              value: legacy
+              value: "off"
             - name: HESTIA_AUTH
               value: "off"
             - name: EXPECTED_COMMIT
-              value: ad1a2fc184f22ebd0e6ae0fda6d322e787137be6
+              value: "5319f4658919b4fcb021ba4603fc3bafd4dc9ea6"
             - name: EXPECTED_RELEASE
-              value: "1.0.219"
+              value: "1.0.257"
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
             - name: HOME
               value: /scratch
             - name: TMPDIR
@@ -85,7 +85,7 @@ spec:
           command: ["/bin/sh", "/scripts/backup-and-verify.sh"]
           env:
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
             - name: HOME
               value: /tmp
             - name: TMPDIR
@@ -123,7 +123,7 @@ spec:
               memory: 1Gi
       containers:
         - name: verify-recovery
-          image: python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          image: ghcr.io/mulac/hestia:sha-5319f4658919b4fcb021ba4603fc3bafd4dc9ea6@sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
           imagePullPolicy: IfNotPresent
           command: ["python3", "/recovery/gate.py", "verify"]
           env:
@@ -132,15 +132,15 @@ spec:
             - name: PYTHONPATH
               value: /app
             - name: GATE_MODE
-              value: legacy
+              value: "off"
             - name: HESTIA_AUTH
               value: "off"
             - name: EXPECTED_COMMIT
-              value: ad1a2fc184f22ebd0e6ae0fda6d322e787137be6
+              value: "5319f4658919b4fcb021ba4603fc3bafd4dc9ea6"
             - name: EXPECTED_RELEASE
-              value: "1.0.219"
+              value: "1.0.257"
             - name: HESTIA_TARGET_DIGEST
-              value: "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
             - name: HOME
               value: /scratch
             - name: TMPDIR

@@ -326,13 +326,18 @@ def verify_flux(lock, backup, token):
     bearer = fetch_ghcr_bearer(token, repository=repo)
 
     def get(path, digest):
-        _, _, body = http_request_with_retry(
-            "https://ghcr.io/v2/" + repo + "/" + path,
-            headers={
-                "Authorization": "Bearer " + bearer,
-                "Accept": ACCEPT_MANIFEST if path.startswith("manifests") else "*/*",
-            },
-        )
+        try:
+            _, _, body = http_request_with_retry(
+                "https://ghcr.io/v2/" + repo + "/" + path,
+                headers={
+                    "Authorization": "Bearer " + bearer,
+                    "Accept": ACCEPT_MANIFEST if path.startswith("manifests") else "*/*",
+                },
+            )
+        except urllib.error.HTTPError as exc:
+            # Never log the signed blob redirect, response or request headers.
+            target = "manifest " + path.split("/", 1)[1] if path.startswith("manifests/") else "layer"
+            raise VerificationError(f"GHCR {repo} {target} read failed (HTTP {exc.code})") from None
         return checked(body, digest)
 
     for tag in (lock["version"], "sha-" + lock["sha"]):

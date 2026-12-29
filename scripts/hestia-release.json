@@ -1,0 +1,7 @@
+{
+  "builder": "https://github.com/mulac/hestia/actions/runs/52448919585/attempts/1",
+  "flux": "sha256:6b2fea1edeec634a275f866277b7668a3296a47ccccb0ed659c0070c8a81d254",
+  "index": "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61",
+  "sha": "5319f4658919b4fcb021ba4603fc3bafd4dc9ea6",
+  "version": "1.0.257"
+}
