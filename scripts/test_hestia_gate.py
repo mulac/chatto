@@ -338,7 +338,7 @@ class Promotion(unittest.TestCase):
             "predicateType": "https://slsa.dev/provenance/v1",
             "predicate": {
                 "buildDefinition": definition,
-                "runDetails": {"builder": builder, "metadata": {"vcs": vcs, "completeness": {"materials": False}}},
+                "runDetails": {"builder": builder, "metadata": {"vcs": vcs, "buildkit_completeness": {"resolvedDependencies": False}}},
             },
         }
         release.provenance(statement, LOCK)

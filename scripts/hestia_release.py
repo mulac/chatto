@@ -143,9 +143,12 @@ def provenance(stmt, lock):
                         and value["digest"] == {"sha1": lock["sha"]}
                     )
                     vcs.update(("source", "revision"))
-                # BuildKit metadata.completeness.materials is a boolean,
-                # distinct from the predicate's dependency list.
-                if parent == "completeness" and key == "materials" and isinstance(value, bool):
+                # BuildKit uses a boolean in the v0.2/v1 completeness
+                # metadata, distinct from the actual dependency lists.
+                if isinstance(value, bool) and (parent, key) in (
+                    ("completeness", "materials"),
+                    ("buildkit_completeness", "resolvedDependencies"),
+                ):
                     continue
                 if key in ("resolvedDependencies", "materials"):
                     require(isinstance(value, list))
