@@ -116,25 +116,24 @@ def provenance(stmt, lock):
     # BuildKit minimal registry predicates can omit build arguments. Image config
     # and the independent SHA/tag/digest pair must therefore match too.
     pred = stmt["predicate"]
-    require(stmt["predicateType"].startswith("https://slsa.dev/provenance/"))
+    # BuildKit emits distinct build types for SLSA v1 registry attestations
+    # and v0.2 build metadata. Bind each type to its own schema.
     if "buildDefinition" in pred:
-        builder = pred["runDetails"]["builder"]["id"]
-        kind = pred["buildDefinition"]["buildType"]
+        require(stmt["predicateType"] == "https://slsa.dev/provenance/v1")
+        require(pred["runDetails"]["builder"]["id"] == lock["builder"])
+        require(pred["buildDefinition"]["buildType"] ==
+                "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md")
     else:
-        builder = pred["builder"]["id"]
-        kind = pred["buildType"]
-    if builder != lock["builder"] or kind != "https://mobyproject.org/buildkit@v1":
-        print("BuildKit evidence: expected builder", builder == lock["builder"],
-              "empty builder", builder == "", "expected type", kind == "https://mobyproject.org/buildkit@v1",
-              "v1 predicate", "buildDefinition" in pred)
-        require(False)
+        require(stmt["predicateType"] == "https://slsa.dev/provenance/v0.2")
+        require(pred["builder"]["id"] == lock["builder"])
+        require(pred["buildType"] == "https://mobyproject.org/buildkit@v1")
 
     vcs = set()
 
     def walk(obj):
         if isinstance(obj, dict):
             for key, value in obj.items():
-                if key == "configSource" and value:
+                if key == "configSource" and value and value != {"path": "Dockerfile"}:
                     require(
                         value["uri"]
                         .removeprefix("git+")

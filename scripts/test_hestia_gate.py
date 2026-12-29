@@ -327,6 +327,34 @@ class Promotion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pins.trusted_release(LOCK | dict(index="sha256:" + "5" * 64))
 
+    def test_registry_slsa_v1(self):
+        definition = {
+            "buildType": "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md",
+            "externalParameters": {"configSource": {"path": "Dockerfile"}},
+        }
+        builder = {"id": LOCK["builder"]}
+        vcs = {"source": release.SOURCE, "revision": LOCK["sha"]}
+        statement = {
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": definition,
+                "runDetails": {"builder": builder, "metadata": {"vcs": vcs}},
+            },
+        }
+        release.provenance(statement, LOCK)
+        for obj, key, bad in (
+            (statement, "predicateType", "https://slsa.dev/provenance/v0.2"),
+            (definition, "buildType", "https://mobyproject.org/buildkit@v1"),
+            (builder, "id", "untrusted"),
+            (vcs, "revision", "0" * 40),
+            (vcs, "source", "https://github.com/other/repo"),
+        ):
+            with patch.dict(obj, {key: bad}), self.assertRaises(ValueError):
+                release.provenance(statement, LOCK)
+        del statement["predicate"]["runDetails"]["metadata"]
+        with self.assertRaises(ValueError):
+            release.provenance(statement, LOCK)
+
     def test_trust(self):
         statement = {
             "predicateType": "https://slsa.dev/provenance/v0.2",
