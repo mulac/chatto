@@ -298,7 +298,7 @@ spec:
                   readOnly: true
           containers:
             - name: sweep
-              image: ghcr.io/mulac/hestia:sha-ad1a2fc184f22ebd0e6ae0fda6d322e787137be6@sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def
+              image: ghcr.io/mulac/hestia:sha-36b5b86678b358c7fbb87c25b57c0fd343da6c28@sha256:c9a6a728614ef3a6fcdd6e995b0fdeaf4f67059da12f1f7ab173a750d919840e
               imagePullPolicy: IfNotPresent
               command: ["python", "/mullvad/sweep_guard.py"]
               args: ["--region", "all", "--pages", "2", "--include-residential"]
