@@ -42,7 +42,14 @@ def test_scoped_patches():
     api, backup = patches(*fixture(), IMAGE, "1.0.9999")
     assert [x["metadata"]["name"] for x in (api, backup)] == [API, BACKUP]
     assert "JOIN_" not in json.dumps(api) and "image" not in json.dumps([api, backup])
-    assert "hestia-invite-client" in json.dumps(api)
+    assert "hestia-invite" not in json.dumps(api)
+    assert "HESTIA_WORKSPACE" not in json.dumps(backup)
+    assert {"name": "HESTIA_WORKSPACE", "value": "household"} in api["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+    full, nightly = patches(*fixture(), IMAGE, "1.0.9999", invitations=True)
+    assert backup == nightly and "hestia-invite-client" in json.dumps(full)
+    assert "JOIN_" not in json.dumps(full)
     assert "HESTIA_AUTH" in json.dumps(backup) and "secret" not in json.dumps(backup)
 
 

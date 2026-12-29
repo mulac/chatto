@@ -6,16 +6,15 @@ tenant permissions or provider defaults. No activation until the gates below pas
 
 ## Operator checks
 
-The owner must privately confirm sole ownership of all legacy household records.
-Device import is a separate opt-in on the owner's browser. Keep the mapping local. Never
-send a passkey, subject, client secret, invite URL or database in a message or CI log.
-If ownership cannot be verified, leave the volume untouched.
+The approved household shares server profiles, edits and history across Hestia-users.
+Keep device data, Saved/Hidden, sessions and administration personal. No personal
+attribution or browser import. Never send credentials, subjects, links or records.
 
 The lab operator should return UTC time, release identifiers, counts and pass/fail for each item.
 Use existing authorized access only. Report missing resources without provisioning them.
 
 1. Confirm Flux applied revision, actual workload pins and serving image ID, readiness,
-   retained sealed snapshot and continued availability of the already verified R5 backup.
+   retained original snapshot and continued availability of the already verified R5 backup.
    Do not repeat R5. Confirm the approved lab browser can reach both exact origins on
    the tailnet and the API pod can reach issuer HTTPS. Property stays tailnet-only.
 2. Verify stock Pocket ID v2.19.3, confidential Hestia client, exact redirect
@@ -23,9 +22,8 @@ Use existing authorized access only. Report missing resources without provisioni
    code + S256 PKCE, client_secret_basic, RS256, scopes `openid groups`, strict group
    restriction and requiresReauthentication=true. No wildcard redirects, open signup
    or global config changes. Verify non-admin Hestia-users UUID and ownership of every
-   group mutation by one writer. Verify the owner's stable subject against the issuer
-   and this client with independent admin and owner confirmation. Never infer by name,
-   email, first login or administrator status. Keep the client ID stable across rotations.
+   group mutation by one writer. Keep the client ID stable
+   across rotations. Verify explicit admin subjects separately for invitations.
 3. Confirm these proposed namespace-local Secret references exist and are readable only
    by their intended workloads. Check key presence locally without printing values.
 
@@ -60,6 +58,76 @@ redaction, rate limits and restrictive network policies. Retain stock /api/, /au
 and all other issuer traffic. No additional Funnel route or exposure here. If the path
 cannot be safely provided under existing authorization, stop. Even returning login
 needs this route. No ingress, gateway, worker image or Secret is provisioned here.
+
+## One lab handoff for v7
+
+Work privately from the exact reviewed Hestia checkout and its locked environment.
+Do not upload any data to CI or chat. Use the retained authoritative frozen unsealed
+directory for V7 and the independently retained #178 catalogue for CATALOGUE
+(`{"v7":{"manifest":"<sha256>","files":{"<basename>":"<sha256>"}}}` with nine
+data entries). Never create the expected hashes from the target PVC. Set ACT to
+this Chatto activation directory. These are read-only checks from Hestia root.
+
+    PYTHONPATH="$PWD" python "$ACT/check_snapshot.py" "$V7" "$CATALOGUE"
+    python -m app.releases "$V7" --inventory
+
+Require the same release ID, nine recognized data files plus manifest, no extras,
+no symlinks and exact manifest hashes. The helper invokes the app validator for
+SQLite integrity, tiles, geography, policy and UK pair. For enriched UK v7 also
+run the matching ETL semantic check against the trusted lookup before publishing.
+
+    python -m etl.validate_uk_snapshot --snapshot-dir "$V7" \
+      --uk-postcode-lookup "$LOOKUP" --min-uk-rows 1700000
+
+On incompatibility stop. Use Hestia docs/uk-rebuild.md for a separately reviewed
+new build from authoritative inputs, with new inventory, semantic results and a
+file-by-file diff. Never edit a manifest to make it pass. Rehearse the publisher
+verification only with `PYTHONPATH="$PWD" python "$ACT/drill_snapshot.py"` on
+synthetic fixtures. This does not exercise Kubernetes or validate actual v7.
+
+**Capacity and retention.** Record current symlink, serving release ID, image
+digests and overlay. Require encrypted off-host retention of the original dataset
+including metadata, matching overlay and frozen state. Keep those and all existing
+bundles on disk through acceptance and the rollback window. The helper reports
+payload and new receipt bytes. Reserve at least their sum rounded up per file to
+filesystem blocks plus directory overhead, space for a second overlay, publication
+scratch, assignment copy and pre-assignment archive, nightly retention and normal
+growth. Compare measured rehearsal peaks against free blocks and inodes on each
+mount including the 5 GiB PVC, and independently confirm #178's 24 GiB emptyDir
+limit and node headroom. Stop on insufficient capacity. No pruning in cutover.
+
+**Separate authorized operation only.** Keep auth off, access closed and all
+writers/schedules fenced. Confirm one healthy property-api pod, correct context,
+property namespace and matching app.releases support on that image. The existing
+publisher requires a running pod. Keep the source immutable during transfer.
+From the matching checkout the existing command is
+
+    bash deploy/publish-snapshot.sh "$V7"
+
+It copies allowlisted bytes to a new snap-* directory, verifies the aggregate,
+creates a new receipt exclusively there, atomically switches current, restarts
+the API and checks X-Hestia-Release. No data or manifest is recomputed. Never
+seal the original. The ID changes from metadata-based to content-based. Under
+the same fence republish only the overlay with the matching scraper image and
+an approved private work directory on a sufficiently sized mount.
+
+    python -m app.scraper.publish_live --comps /data/state/scraper/comps.sqlite \
+      --snapshot /data/snapshots/current/hestia_snapshot.sqlite \
+      --dest /data/state/live_listings.sqlite --work-dir "$PRIVATE_WORK"
+
+Confirm the new overlay release, /api/v1/meta flags, /api/v1/coverage, UK,
+London and coastal data, tile range, saved assessment and stale-version 409.
+On a post-switch failure before assignment, keep access closed, atomically
+repoint current to the recorded original, restore the matching overlay, restart
+and verify the original header and coverage. After assignment recover the whole
+coherent volume offline instead. Do not downgrade a writer.
+
+Use the sealed full #178 path (no v7 exception) with the combined main run,
+synchronized nightly and fresh auth-off Job. Confirm encrypted restore, decision
+replay and matching Flux revisions before assignment. Repeat the bump for the
+same-image auth change with the independently frozen household roster hash.
+Do not send private data to GitHub. CI verifies the release and configuration,
+the lab verifies the dataset and actual encrypted restore.
 
 ## Release and recovery
 
@@ -98,6 +166,12 @@ VERSION is the actual release version. The following only produces local review 
     python services/onboarding/activation/plan.py "$WORK/property.yaml" \
       "$VERIFIED_ARTIFACT" "$IMAGE" "$VERSION" > "$WORK/plan.json"
 
+The default propertyPatches match #176 with HESTIA_WORKSPACE=household
+added to the API environment only. Use that one pair of patches, never both
+copies. No invitation mTLS mounts by default. The issuer join route must already
+work for login. JOIN_ENABLED=0 serves no UI. Require approved protected worker
+configuration before exposing the route. Only after the private bridge is ready,
+--with-invitations produces the replacement API patch with mTLS and admin refs.
 The plan checks consistency only. Review joinEnv as container env arrays on the two
 isolated worker templates. Review propertyPatches as Kustomize strategic merge patches
 for the existing API and nightly CronJob. Only the API gets identity credentials.
@@ -111,10 +185,19 @@ schedules, verify a fresh frozen encrypted restore, and run the approved one-tim
 assignment offline with HESTIA_AUTH=off, HESTIA_DATA_DIR=/data, HESTIA_ISSUER and
 HESTIA_CLIENT_ID set for this client. Follow Hestia docs/pocket-id.md exactly.
 
+    HESTIA_DATA_DIR="$VERIFIED_RESTORE" python -m app.assign_legacy --inventory
+
+Use the exact digest from the separate verified pre-assignment restore after
+reconciling the approved private inventory. Do not calculate it on the target.
+With HESTIA_DATA_DIR restored to /data run once under the same fence.
+
     python -m app.assign_legacy < "$PROTECTED_MAPPING"
 
-Mapping keys are issuer, client, subject (verified UUID), soleOwnerApproved=true and
-allowBrowserImport=false unless separately approved. Verify the member binding,
+Use exactly this shape with the independently verified issuer and client ID.
+
+    {"issuer":"https://id.tail1bf2c0.ts.net","client":"hestia","scope":"household","group":"Hestia-users","shareHouseholdApproved":true,"sourceSha256":"<approved independent digest>"}
+
+Reject mixed or unknown state. Confirm the group workspace binding, frozen
 inventory and revisions, then back up assigned state. Do not restart auth-off after
 assignment. On failure keep access closed, reconcile markers and restore to a fresh
 volume under the recovery procedure. Never delete a marker or downgrade the writer.
@@ -123,11 +206,11 @@ Only after approval and cutover, use a lab-controlled admin to create one dispos
 invitation via /auth/invitations. Use a fresh isolated tailnet browser, never the owner
 session. Preview the original link, cancel and resume enrollment, confirm denial before
 enrollment, complete stock reauthentication with the test passkey, verify exact callback
-and empty isolated workspace. Test /, returning login, logout, wrong group, replay,
-ordinary-user admin denial and no owner records. A stock cancellation may land in
+and shared profiles with a clean personal device store. Test /, returning login, logout, wrong group, replay,
+ordinary-user admin denial and no other private records. A stock cancellation may land in
 settings. Reopen the original link in the same system browser. Revoke unused invites
 and retire test access under the agreed procedure. Return only redacted outcomes and
-prompt counts. The owner verifies their own records privately. Off-tailnet use remains out of scope.
+prompt counts. Verify shared edits and private device isolation. Off-tailnet use remains out of scope.
 
 ## Regression for the predeploy gate
 

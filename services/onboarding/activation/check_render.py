@@ -14,7 +14,7 @@ def build(root):
     return subprocess.check_output(["kustomize", "build", root])
 
 
-def check(repo, dest):
+def check(repo, dest, invitations):
     sha = subprocess.check_output(
         ["git", "-C", repo, "rev-parse", "HEAD"], text=True
     ).strip()
@@ -47,6 +47,7 @@ def check(repo, dest):
                 dest,
                 image,
                 version,
+                *(["--with-invitations"] if invitations else []),
             ]
         )
     )
@@ -60,19 +61,22 @@ def check(repo, dest):
     rendered = build(dest)
     subprocess.run(["kubeconform", "-strict", "-summary"], input=rendered, check=True)
     result = list(yaml.safe_load_all(rendered))
-    final = containers_before_auth(result)
+    final = containers_before_auth(result, invitations)
     assert final == docs
 
 
-def containers_before_auth(docs):
+def containers_before_auth(docs, invitations):
     for obj in docs:
         if obj["kind"] == "Deployment" and obj["metadata"]["name"] == API:
             spec = obj["spec"]["template"]["spec"]
-            assert spec["volumes"].pop(0)["name"] == "invite-client"
+            if invitations:
+                assert spec["volumes"].pop(0)["name"] == "invite-client"
             app = spec["containers"][0]
-            assert app["volumeMounts"].pop(0)["name"] == "invite-client"
+            if invitations:
+                assert app["volumeMounts"].pop(0)["name"] == "invite-client"
             assert app["env"][0] == {"name": "HESTIA_AUTH", "value": "oidc"}
-            del app["env"][:10]
+            assert {"name": "HESTIA_WORKSPACE", "value": "household"} in app["env"]
+            del app["env"][: 11 if invitations else 6]
         elif obj["kind"] == "CronJob" and obj["metadata"]["name"] == BACKUP:
             backup = obj["spec"]["jobTemplate"]["spec"]["template"]["spec"][
                 "containers"
@@ -82,5 +86,6 @@ def containers_before_auth(docs):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as tmp:
-        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    for invitations in (False, True):
+        with TemporaryDirectory() as tmp:
+            check(Path(sys.argv[1]).resolve(), Path(tmp), invitations)

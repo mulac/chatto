@@ -83,6 +83,7 @@ def containers(docs):
             e["name"].startswith(
                 (
                     "HESTIA_AUTH",
+                    "HESTIA_WORKSPACE",
                     "HESTIA_CLIENT_",
                     "HESTIA_INVITE_",
                     "HESTIA_ORIGIN",
@@ -97,7 +98,7 @@ def containers(docs):
     return result
 
 
-def patches(live, release, jobs, image, version):
+def patches(live, release, jobs, image, version, *, invitations=False):
     # Compare to independent outputs of trusted release CI. This cannot certify provenance.
     if not re.fullmatch(
         r"ghcr.io/mulac/hestia:sha-[a-f0-9]{40}@sha256:[a-f0-9]{64}", image
@@ -143,27 +144,29 @@ def patches(live, release, jobs, image, version):
         HESTIA_AUTH="oidc",
         HESTIA_ORIGIN=ORIGIN,
         HESTIA_ISSUER=ISSUER,
-        HESTIA_INVITE_BROKER="https://hestia-invite.auth.svc.cluster.local",
-        HESTIA_INVITE_CA=mount + "/ca.crt",
-        HESTIA_INVITE_CERT=mount + "/tls.crt",
-        HESTIA_INVITE_KEY=mount + "/tls.key",
+        HESTIA_WORKSPACE="household",
     ) + [
         secret("HESTIA_CLIENT_ID", "hestia-oidc", "client-id"),
         secret("HESTIA_CLIENT_SECRET", "hestia-oidc", "client-secret"),
-        secret("HESTIA_INVITE_ADMINS", "hestia-invite-admins", "subjects"),
     ]
-    volume = "invite-client"
-    api = {
-        "containers": [
-            {
-                "name": API,
-                "env": settings,
-                "volumeMounts": [
-                    {"name": volume, "mountPath": mount, "readOnly": True}
-                ],
-            }
-        ],
-        "volumes": [
+    api = {"containers": [{"name": API, "env": settings}]}
+    if invitations:
+        settings.extend(
+            env(
+                HESTIA_INVITE_BROKER="https://hestia-invite.auth.svc.cluster.local",
+                HESTIA_INVITE_CA=mount + "/ca.crt",
+                HESTIA_INVITE_CERT=mount + "/tls.crt",
+                HESTIA_INVITE_KEY=mount + "/tls.key",
+            )
+        )
+        settings.append(
+            secret("HESTIA_INVITE_ADMINS", "hestia-invite-admins", "subjects")
+        )
+        volume = "invite-client"
+        api["containers"][0]["volumeMounts"] = [
+            {"name": volume, "mountPath": mount, "readOnly": True}
+        ]
+        api["volumes"] = [
             {
                 "name": volume,
                 "secret": {
@@ -175,8 +178,7 @@ def patches(live, release, jobs, image, version):
                     ],
                 },
             }
-        ],
-    }
+        ]
     # In OIDC mode an empty member inventory must also fail the nightly job.
     backup = {"containers": [{"name": "backup", "env": env(HESTIA_AUTH="oidc")}]}
     return [
@@ -207,6 +209,7 @@ if __name__ == "__main__":
     cli.add_argument("verified_artifact", type=Path)
     cli.add_argument("image")
     cli.add_argument("version")
+    cli.add_argument("--with-invitations", action="store_true")
     args = cli.parse_args()
     changes = patches(
         read(args.rendered_property),
@@ -214,6 +217,7 @@ if __name__ == "__main__":
         read(args.verified_artifact / "predeploy/all.yaml"),
         args.image,
         args.version,
+        invitations=args.with_invitations,
     )
     print(
         json.dumps(
