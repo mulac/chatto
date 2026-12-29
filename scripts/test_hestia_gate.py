@@ -1,0 +1,167 @@
+"""No provider or registry access. The real encrypted drill is check_hestia_recovery.py."""
+
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import bump_hestia as bump
+import hestia_release as release
+import verify_hestia_pins as pins
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "apps/property-predeploy"))
+import gate
+
+LOCK = dict(
+    sha="a" * 40,
+    index="sha256:" + "1" * 64,
+    flux="sha256:" + "2" * 64,
+    builder=release.SOURCE + "/actions/runs/55/attempts/1",
+    version="1.0.9999",
+)
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.snap = self.root / "snapshots/current"
+        self.snap.mkdir(parents=True)
+        (self.snap / "manifest.json").write_text("{}")
+        self.db = sqlite3.connect(self.root / gate.STATE)
+        self.addCleanup(self.db.close)
+        self.db.executescript(
+            "pragma journal_mode=wal;create table sentinel(x);insert into sentinel values(42);"
+        )
+
+    def stage(self):
+        gate.run("stage", self.root, self.root, "legacy", gate.LEGACY)
+
+    def test_wal_and_concurrent_change(self):
+        self.stage()
+        stage = self.root / "stage"
+        shutil.copytree(stage, self.root / "verify/scratch/stage")
+        self.assertEqual(
+            gate.inspect_db(stage / "user_state.sqlite"),
+            gate.inspect_db(self.root / gate.STATE),
+        )
+        gate.run("verify", self.root, self.root, "legacy", gate.LEGACY)
+        self.db.executescript("insert into sentinel values(43);")
+        with self.assertRaises(ValueError):
+            gate.run("verify", self.root, self.root, "legacy", gate.LEGACY)
+
+    def test_assignment_and_index(self):
+        for name in ("members", "member-index"):
+            p = self.state / name
+            p.mkdir()
+            with self.assertRaises(ValueError):
+                self.stage()
+            p.rmdir()
+        self.db.executescript(
+            "create table owner_assignment(owner);insert into owner_assignment values('x');"
+        )
+        with self.assertRaises(ValueError):
+            self.stage()
+
+    def test_missing_snapshot(self):
+        (self.snap / "manifest.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.stage()
+
+
+class Promotion(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for d in ("apps/property", "apps/property-predeploy", "cluster/platform"):
+            shutil.copytree(ROOT / d, self.root / d)
+        (self.root / "scripts").mkdir()
+        self.prop = self.root / "apps/property/property.yaml"
+        self.job = self.root / "apps/property-predeploy/job.yaml"
+
+    def promote(self):
+        for path, text in bump.prepare(self.root, LOCK).items():
+            path.write_text(text)
+        pins.verify_predeploy_alignment(self.root, LOCK["index"])
+        return yaml.safe_load(self.job.read_text())["metadata"]["annotations"][
+            "hestia.mulac/release"
+        ]
+
+    def test_cutover(self):
+        # Isolate the pre-cutover baseline even when #176 is enabled upstream.
+        config = self.prop.with_name("kustomization.yaml")
+        plain = yaml.safe_load(config.read_text())
+        plain.pop("patches", None)
+        config.write_text(yaml.safe_dump(plain))
+        before = self.promote()
+        self.assertIn("-off-", before)
+        prop = self.prop.read_text()
+        for name, indent in (("property-api", 10), ("backup", 14)):
+            lines = prop.splitlines(True)
+            loc = lines.index(" " * (indent - 2) + "- name: " + name + "\n")
+            i = next(
+                i
+                for i in range(loc, len(lines))
+                if lines[i].strip() in ("env:", "volumeMounts:")
+            )
+            if lines[i].strip() == "volumeMounts:":
+                lines.insert(i, " " * indent + "env:\n")
+            lines.insert(
+                i + 1,
+                " " * (indent + 2)
+                + "- name: HESTIA_AUTH\n"
+                + " " * (indent + 4)
+                + "value: oidc\n",
+            )
+            prop = "".join(lines)
+        self.prop.write_text(prop)
+        with self.assertRaises(ValueError):
+            pins.verify_predeploy_alignment(self.root, LOCK["index"])
+        after = self.promote()
+        self.assertIn("-oidc-", after)
+        self.assertNotEqual(after, self.promote())
+
+    def test_mixed_image_and_wrong_revision_source(self):
+        self.promote()
+        old = self.job.read_text()
+        self.job.write_text(old.replace(LOCK["index"], "sha256:" + "3" * 64, 2))
+        with self.assertRaises((ValueError, pins.VerificationError)):
+            pins.verify_predeploy_alignment(self.root, LOCK["index"])
+        self.job.write_text(old)
+        path = self.root / "cluster/platform/property-predeploy.yaml"
+        path.write_text(
+            path.read_text().replace("name: flux-system", "name: unrelated")
+        )
+        with self.assertRaises(ValueError):
+            pins.verify_predeploy_alignment(self.root, LOCK["index"])
+
+    def test_trust(self):
+        statement = {
+            "predicateType": "https://slsa.dev/provenance/v0.2",
+            "predicate": {
+                "builder": {"id": LOCK["builder"]},
+                "buildType": "https://mobyproject.org/buildkit@v1",
+                "metadata": {"vcs:revision": LOCK["sha"]},
+            },
+        }
+        release.provenance(statement, LOCK)
+        for changed in ({"builder": "untrusted"}, {"sha": "3" * 40}):
+            with self.assertRaises(ValueError):
+                release.provenance(statement, LOCK | changed)
+        with (
+            patch.object(pins, "fetch_ghcr_bearer", return_value="fixture"),
+            patch.object(
+                pins, "http_request_with_retry", return_value=(200, {}, b"tampered")
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                pins.verify_flux(LOCK, {}, "fixture")

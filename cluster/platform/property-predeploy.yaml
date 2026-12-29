@@ -8,7 +8,7 @@ spec:
   prune: true
   interval: 10m
   wait: true
-  timeout: 15m
+  timeout: 45m
   sourceRef:
     kind: GitRepository
     name: flux-system

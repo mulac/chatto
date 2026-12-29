@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Verify Hestia image pins, Flux pre-deploy gate alignment, and GHCR digests/provenance.
 
-Uses Python 3 standard library only (zero external downloads in CI).
+Requires PyYAML for structural checks.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -18,6 +19,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+import hestia_release as r
+import yaml
+
 IMAGE_RE = re.compile(
     r"^\s*image:\s*(ghcr\.io/mulac/hestia:(sha-([0-9a-f]{40}))@(sha256:([0-9a-f]{64})))\s*$"
 )
@@ -30,7 +34,9 @@ ACCEPT_MANIFEST = ", ".join(
     ]
 )
 REQUIRED_PLATFORMS = {("linux", "amd64"), ("linux", "arm64")}
-PACKAGE_SETTINGS_URL = "https://github.com/users/mulac/packages/container/hestia/settings"
+PACKAGE_SETTINGS_URL = (
+    "https://github.com/users/mulac/packages/container/hestia/settings"
+)
 
 
 class VerificationError(RuntimeError):
@@ -57,50 +63,143 @@ def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
     return full_ref, tag, digest
 
 
-def verify_predeploy_alignment(root: pathlib.Path, expected_digest: str) -> None:
-    short = expected_digest.split(":", 1)[1][:12]
-    expected_release = f"property-predeploy-{short}"
-
-    job_path = root / "apps" / "property-predeploy" / "job.yaml"
-    if not job_path.is_file():
-        raise VerificationError(f"Missing {job_path}")
-    job_text = job_path.read_text(encoding="utf-8")
-
-    rel_match = re.search(r"^\s*hestia\.mulac/release:\s*(\S+)\s*$", job_text, re.M)
-    if not rel_match or rel_match.group(1) != expected_release:
-        got = rel_match.group(1) if rel_match else "<missing>"
-        raise VerificationError(
-            f"apps/property-predeploy/job.yaml hestia.mulac/release is {got!r}, expected {expected_release!r}. "
-            "Run scripts/bump_hestia.py to update property.yaml and property-predeploy/job.yaml together."
-        )
-
-    td_match = re.search(r"^\s*hestia\.mulac/target-digest:\s*(\S+)\s*$", job_text, re.M)
-    if not td_match or td_match.group(1) != expected_digest:
-        got = td_match.group(1) if td_match else "<missing>"
-        raise VerificationError(
-            f"apps/property-predeploy/job.yaml hestia.mulac/target-digest is {got!r}, expected {expected_digest!r}."
-        )
-
-    env_values = re.findall(
-        r"name:\s*HESTIA_TARGET_DIGEST\s*\n\s*value:\s*[\"']?(sha256:[0-9a-f]{64})[\"']?",
-        job_text,
+def check_job(prop, job_text, lock):
+    ref, tag, digest = parse_property_pins(prop)
+    apps = r.containers(prop)
+    r.require(
+        set(apps) == {r.API, r.BACKUP, r.SWEEP}
+        and all(c["image"] == ref for c in apps.values())
     )
-    if len(env_values) < 2 or any(v != expected_digest for v in env_values):
-        raise VerificationError(
-            f"apps/property-predeploy/job.yaml HESTIA_TARGET_DIGEST env values {env_values!r} must all equal {expected_digest!r}."
+    backup = apps[r.BACKUP]
+    mode = r.auth(apps[r.API])
+    r.require(r.auth(backup) == mode and r.auth(apps[r.SWEEP]) == "off")
+    job = yaml.safe_load(job_text)
+    notes = job["metadata"]["annotations"]
+    name = "property-predeploy-" + digest[7:19]
+    if digest == r.OLD:
+        r.require(lock is None and mode == "off" and tag == "sha-" + r.BASE_SHA)
+        expected = "legacy"
+        version = "1.0.219"
+        r.require(notes["hestia.mulac/release"] == name)
+    else:
+        r.validate(lock)
+        r.require(tag == "sha-" + lock["sha"] and digest == lock["index"])
+        expected = mode
+        version = lock["version"]
+        r.require(
+            re.fullmatch(
+                name + "-" + mode + "-[0-9a-f]{12}", notes["hestia.mulac/release"]
+            )
         )
+        r.require(backup["command"] == r.NIGHTLY and not backup.get("args"))
+    r.require(notes["hestia.mulac/target-digest"] == digest)
+    pod = job["spec"]["template"]["spec"]
+    stage, restic = pod["initContainers"]
+    (verify,) = pod["containers"]
+    for c in (stage, restic, verify):
+        env = {e["name"]: e.get("value") for e in c["env"]}
+        r.require(len(env) == len(c["env"]) and env["HESTIA_TARGET_DIGEST"] == digest)
+        if c is restic:
+            r.require(
+                c["name"] == "backup-and-verify"
+                and c["command"] == ["/bin/sh", "/scripts/backup-and-verify.sh"]
+            )
+            continue
+        r.require(
+            c["command"]
+            == ["python3", "/recovery/gate.py", "stage" if c is stage else "verify"]
+        )
+        r.require(
+            c["image"]
+            == (
+                "python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419"
+                if digest == r.OLD
+                else ref
+            )
+        )
+        r.require(
+            env["GATE_MODE"] == expected
+            and env["HESTIA_AUTH"] == mode
+            and env["EXPECTED_COMMIT"] == tag[4:]
+            and env["EXPECTED_RELEASE"] == version
+        )
+        r.require(
+            not c.get("envFrom")
+            and {m["name"] for m in c["volumeMounts"]}
+            == {"data", "scratch", "recovery-code"}
+            and [m.get("readOnly") for m in c["volumeMounts"] if m["name"] == "data"]
+            == [True]
+        )
+    return backup
 
-    ks_prop = (root / "cluster" / "platform" / "property.yaml").read_text(encoding="utf-8")
-    if not re.search(r"^\s*-\s*name:\s*property-predeploy\s*$", ks_prop, re.M):
-        raise VerificationError(
-            "cluster/platform/property.yaml must list property-predeploy in spec.dependsOn"
-        )
 
-    ks_pre = (root / "cluster" / "platform" / "property-predeploy.yaml").read_text(encoding="utf-8")
-    if not re.search(r"^\s*wait:\s*true\s*$", ks_pre, re.M):
-        raise VerificationError(
-            "cluster/platform/property-predeploy.yaml must set spec.wait: true"
+def verify_predeploy_alignment(root, expected_digest):
+    path = root / "apps/property-predeploy/job.yaml"
+    job = path.read_text()
+    if "hestia.mulac/target-digest: " + expected_digest not in job:
+        raise VerificationError("Wrong target digest")
+    lock_file = root / "scripts/hestia-release.json"
+    lock = json.loads(lock_file.read_text()) if lock_file.exists() else None
+    backup = check_job(
+        r.property_render(root, (root / "apps/property/property.yaml").read_text()),
+        job,
+        lock,
+    )
+
+    def spec(name):
+        return yaml.safe_load((root / f"cluster/platform/{name}.yaml").read_text())[
+            "spec"
+        ]
+
+    app, pre = spec("property"), spec("property-predeploy")
+    # Preserve Flux native same-source revision check. A readyExpr replaces it.
+    r.require(
+        {"name": "property-predeploy"} in app["dependsOn"]
+        and app["wait"] is True
+        and pre["wait"] is True
+        and app["sourceRef"]
+        == pre["sourceRef"]
+        == {"kind": "GitRepository", "name": "flux-system"}
+        and pre["path"] == "./apps/property-predeploy"
+        and app["path"] == "./apps/property"
+        and not any(k.get("suspend") for k in (app, pre))
+    )
+    return lock, backup
+
+
+def checked(body, digest):
+    r.require("sha256:" + hashlib.sha256(body).hexdigest() == digest)
+    return body
+
+
+def verify_flux(lock, backup, token):
+    repo = "mulac/hestia-deploy"
+    bearer = fetch_ghcr_bearer(token, repository=repo)
+
+    def get(path, digest):
+        _, _, body = http_request_with_retry(
+            "https://ghcr.io/v2/" + repo + "/" + path,
+            headers={
+                "Authorization": "Bearer " + bearer,
+                "Accept": ACCEPT_MANIFEST if path.startswith("manifests") else "*/*",
+            },
         )
+        return checked(body, digest)
+
+    for tag in (lock["version"], "sha-" + lock["sha"]):
+        manifest = json.loads(get("manifests/" + tag, lock["flux"]))
+    ann = manifest["annotations"]
+    r.require(
+        ann["org.opencontainers.image.source"] == r.SOURCE
+        and ann["org.opencontainers.image.revision"] == "main@sha1:" + lock["sha"]
+    )
+    (layer,) = manifest["layers"]
+    r.require(
+        layer["mediaType"] == "application/vnd.cncf.flux.content.v1.tar+gzip"
+        and re.fullmatch(r.DIGEST, layer["digest"])
+        and layer["size"] <= 8 * 1024 * 1024
+    )
+    r.payload(get("blobs/" + layer["digest"], layer["digest"]), lock, backup)
 
 
 def http_request_with_retry(
@@ -113,7 +212,10 @@ def http_request_with_retry(
 ) -> tuple[int, dict[str, str], bytes]:
     last_err: Exception | None = None
     for attempt in range(1, attempts + 1):
-        req = urllib.request.Request(url, method=method, headers=headers or {})
+        req = urllib.request.Request(url, method=method)
+        for name, value in (headers or {}).items():
+            # Never forward an Authorization header to redirected blob storage.
+            req.add_unredirected_header(name, value)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -127,7 +229,9 @@ def http_request_with_retry(
             last_err = exc
         if attempt < attempts:
             time.sleep(min(2 ** (attempt - 1), 10))
-    raise VerificationError(f"HTTP {method} {url} failed after {attempts} attempts: {last_err}")
+    raise VerificationError(
+        f"HTTP {method} {url} failed after {attempts} attempts: {last_err}"
+    )
 
 
 def fetch_ghcr_bearer(token: str, repository: str = "mulac/hestia") -> str:
@@ -152,7 +256,12 @@ def fetch_ghcr_bearer(token: str, repository: str = "mulac/hestia") -> str:
 
 
 def verify_ghcr_image(
-    tag: str, expected_digest: str, token: str, repository: str = "mulac/hestia"
+    tag: str,
+    expected_digest: str,
+    token: str,
+    repository: str = "mulac/hestia",
+    *,
+    lock=None,
 ) -> dict[str, Any]:
     if not token:
         raise VerificationError(
@@ -176,7 +285,9 @@ def verify_ghcr_image(
                 f"Grant mulac/chatto Read access at {PACKAGE_SETTINGS_URL}"
             ) from exc
         if exc.code == 404:
-            raise VerificationError(f"GHCR tag {repository}:{tag} not found (404)") from exc
+            raise VerificationError(
+                f"GHCR tag {repository}:{tag} not found (404)"
+            ) from exc
         raise
 
     header_digest = hdrs.get("docker-content-digest", "")
@@ -189,6 +300,8 @@ def verify_ghcr_image(
 
     index = json.loads(body.decode("utf-8"))
     manifests = index.get("manifests")
+    if lock:
+        r.require(len(manifests) == 4)
     if not isinstance(manifests, list) or not manifests:
         raise VerificationError(f"{repository}:{tag} is not a multi-arch OCI index")
 
@@ -197,6 +310,7 @@ def verify_ghcr_image(
 
     for entry in manifests:
         digest = entry.get("digest", "")
+        r.require(re.fullmatch(r.DIGEST, digest))
         anns = entry.get("annotations") or {}
         if anns.get("vnd.docker.reference.type") == "attestation-manifest":
             ref_digest = anns.get("vnd.docker.reference.digest", "")
@@ -206,6 +320,7 @@ def verify_ghcr_image(
         plat = entry.get("platform") or {}
         key = (plat.get("os", ""), plat.get("architecture", ""))
         if key in REQUIRED_PLATFORMS:
+            r.require(key not in platform_digests)
             platform_digests[key] = digest
 
     missing_platforms = REQUIRED_PLATFORMS - set(platform_digests.keys())
@@ -217,9 +332,9 @@ def verify_ghcr_image(
     for plat_key, child_digest in sorted(platform_digests.items()):
         child_url = f"https://ghcr.io/v2/{repository}/manifests/{child_digest}"
         try:
-            http_request_with_retry(
+            _, _, child = http_request_with_retry(
                 child_url,
-                method="HEAD",
+                method="GET" if lock else "HEAD",
                 headers={**auth_headers, "Accept": ACCEPT_MANIFEST},
             )
         except urllib.error.HTTPError as exc:
@@ -227,6 +342,20 @@ def verify_ghcr_image(
                 f"Platform manifest {plat_key} ({child_digest}) failed HEAD ({exc.code})"
             ) from exc
 
+        if lock:
+            config = json.loads(checked(child, child_digest))["config"]["digest"]
+            r.require(re.fullmatch(r.DIGEST, config))
+            _, _, body = http_request_with_retry(
+                f"https://ghcr.io/v2/{repository}/blobs/{config}", headers=auth_headers
+            )
+            spec = json.loads(checked(body, config))
+            values = spec["config"]["Env"]
+            r.require((spec["os"], spec["architecture"]) == plat_key)
+            for k, v in (
+                ("HESTIA_VERSION", lock["version"]),
+                ("HESTIA_GIT_SHA", lock["sha"]),
+            ):
+                r.require([e for e in values if e.startswith(k + "=")] == [k + "=" + v])
     provenance_verified: list[str] = []
     for plat_key, child_digest in sorted(platform_digests.items()):
         att_digest = attestations.get(child_digest)
@@ -241,7 +370,9 @@ def verify_ghcr_image(
         att_manifest = json.loads(att_body.decode("utf-8"))
         prov_layer = None
         for layer in att_manifest.get("layers") or []:
-            pred_type = (layer.get("annotations") or {}).get("in-toto.io/predicate-type", "")
+            pred_type = (layer.get("annotations") or {}).get(
+                "in-toto.io/predicate-type", ""
+            )
             if pred_type.startswith("https://slsa.dev/provenance/"):
                 prov_layer = layer
                 break
@@ -249,16 +380,29 @@ def verify_ghcr_image(
             raise VerificationError(
                 f"Attestation {att_digest} for {plat_key} has no SLSA provenance layer"
             )
+        r.require(re.fullmatch(r.DIGEST, prov_layer["digest"]))
         _st, _bh, blob_body = http_request_with_retry(
             f"https://ghcr.io/v2/{repository}/blobs/{prov_layer['digest']}",
             headers={**auth_headers, "Accept": "*/*"},
         )
         stmt = json.loads(blob_body.decode("utf-8"))
+        if lock:
+            checked(att_body, att_digest)
+            checked(blob_body, prov_layer["digest"])
+            r.provenance(stmt, lock)
         expected_hex = child_digest.split(":", 1)[1]
         matched_subject = False
         for subj in stmt.get("subject") or []:
             s_digest = (subj.get("digest") or {}).get("sha256", "")
             s_name = subj.get("name", "")
+            if lock:
+                from urllib.parse import unquote
+
+                if (
+                    unquote(s_name).split("?")[0]
+                    != f"pkg:docker/ghcr.io/{repository}@{tag}"
+                ):
+                    continue
             if s_digest == expected_hex and repository in s_name and tag in s_name:
                 matched_subject = True
                 break
@@ -280,19 +424,23 @@ def verify_ghcr_image(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path("."))
-    parser.add_argument("--offline", action="store_true", help="Skip GHCR network checks")
+    parser.add_argument(
+        "--offline", action="store_true", help="Skip GHCR network checks"
+    )
     args = parser.parse_args(argv)
 
     prop_path = args.root / "apps" / "property" / "property.yaml"
     full_ref, tag, digest = parse_property_pins(prop_path.read_text(encoding="utf-8"))
-    verify_predeploy_alignment(args.root, digest)
+    lock, backup = verify_predeploy_alignment(args.root, digest)
     print(f"[ok] manifest pins & pre-deploy gate aligned: {full_ref}")
 
     if args.offline:
         return 0
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GHCR_READ_TOKEN") or ""
-    result = verify_ghcr_image(tag, digest, token)
+    result = verify_ghcr_image(tag, digest, token, lock=lock)
+    if lock:
+        verify_flux(lock, backup, token)
     print(
         f"[ok] GHCR verified: {result['repository']}:{result['tag']} -> {result['digest']} "
         f"(platforms={','.join(result['platforms'])}, provenance={','.join(result['provenance'])})"
@@ -303,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except (ValueError, KeyError, urllib.error.URLError):
+        sys.exit("Hestia gate failed: invalid evidence or registry read failed")
     except VerificationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

@@ -18,3 +18,7 @@ replacements:
           - metadata.name
         options:
           delimiter: ""
+
+configMapGenerator:
+  - name: property-recovery-code
+    files: [gate.py]

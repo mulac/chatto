@@ -1,0 +1,246 @@
+"""Release evidence from an authorized operator's existing read-only gh session."""
+
+import io
+import json
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+import yaml
+
+REPO = "mulac/hestia"
+SOURCE = "https://github.com/" + REPO
+OLD = "sha256:596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def"
+BASE_SHA = "ad1a2fc184f22ebd0e6ae0fda6d322e787137be6"
+NIGHTLY = ["python", "-m", "app.recovery", "nightly"]
+API = "property-api"
+BACKUP = "property-state-backup"
+SWEEP = "property-listing-sweep"
+DIGEST = r"sha256:[0-9a-f]{64}"
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("Hestia release evidence mismatch")
+
+
+def proof(number):
+    def api(path):
+        return subprocess.check_output(
+            ["gh", "api", f"repos/{REPO}/{path}"], stderr=subprocess.DEVNULL
+        )
+
+    require(re.fullmatch("[1-9][0-9]*", number))
+    run = json.loads(api("actions/runs/" + number))
+    require(
+        run["head_repository"]["full_name"] == REPO
+        and run["event"] == "push"
+        and run["head_branch"] == "main"
+        and run["path"] == ".github/workflows/ci.yml"
+        and run["conclusion"] == "success"
+        and str(run["id"]) == number
+    )
+    latest = json.loads(api("commits/main"))["sha"]
+    baseline = json.loads(api("pulls/76"))
+    require(baseline["merged"] is True and latest == run["head_sha"])
+    floor = baseline["merge_commit_sha"]
+    require(
+        json.loads(api(f"compare/{floor}...{latest}"))["status"]
+        in ("identical", "ahead")
+    )
+    jobs = json.loads(api(f"actions/runs/{number}/jobs"))["jobs"]
+    require(
+        {j["name"] for j in jobs}
+        == {"test", "frontend", "manifests", "image", "publish"}
+        and all(
+            j["conclusion"] == "success" and j["head_sha"] == run["head_sha"]
+            for j in jobs
+        )
+    )
+    (job,) = [j for j in jobs if j["name"] == "publish"]
+    log = api(f"actions/jobs/{job['id']}/logs").decode()
+    (index,) = set(re.findall(r'"containerimage.digest": "(' + DIGEST + r')"', log))
+    (flux,) = set(
+        re.findall(
+            r"artifact successfully pushed to ghcr.io/mulac/hestia-deploy@("
+            + DIGEST
+            + r")",
+            log,
+        )
+    )
+    result = dict(
+        sha=run["head_sha"],
+        version=f"1.0.{run['run_number']}",
+        index=index,
+        flux=flux,
+        builder=f"{SOURCE}/actions/runs/{number}/attempts/{run['run_attempt']}",
+    )
+    validate(result)
+    require(result["builder"] in log and f"sha-{result['sha']}" in log)
+    return result
+
+
+def validate(lock):
+    require(
+        re.fullmatch("[0-9a-f]{40}", lock["sha"])
+        and re.fullmatch(DIGEST, lock["index"])
+        and lock["index"] != OLD
+        and re.fullmatch(DIGEST, lock["flux"])
+        and re.fullmatch(r"1\.0\.[1-9][0-9]*", lock["version"])
+        and int(lock["version"][4:]) > 238
+        and re.fullmatch(
+            re.escape(SOURCE) + r"/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*",
+            lock["builder"],
+        )
+    )
+
+
+def provenance(stmt, lock):
+    # BuildKit minimal registry predicates can omit build arguments. Image config
+    # and the independent SHA/tag/digest pair must therefore match too.
+    pred = stmt["predicate"]
+    require(stmt["predicateType"].startswith("https://slsa.dev/provenance/"))
+    if "buildDefinition" in pred:
+        builder = pred["runDetails"]["builder"]["id"]
+        kind = pred["buildDefinition"]["buildType"]
+    else:
+        builder = pred["builder"]["id"]
+        kind = pred["buildType"]
+    require(
+        builder == lock["builder"] and kind == "https://mobyproject.org/buildkit@v1"
+    )
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if key in ("vcs:revision", "build-arg:HESTIA_GIT_SHA"):
+                    require(value == lock["sha"])
+                if key == "vcs:source":
+                    require(value == SOURCE)
+                if key == "build-arg:HESTIA_VERSION":
+                    require(value == lock["version"])
+                walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value)
+
+    walk(pred)
+
+
+def containers(text):
+    result = {}
+    for doc in yaml.safe_load_all(text):
+        if not doc or doc["kind"] not in ("Job", "Deployment", "CronJob"):
+            continue
+        name = doc["metadata"]["name"]
+        require(name not in result and doc["metadata"]["namespace"] == "property")
+        spec = doc["spec"]
+        if doc["kind"] == "CronJob":
+            spec = spec["jobTemplate"]["spec"]
+        (result[name],) = spec["template"]["spec"]["containers"]
+    return result
+
+
+def auth(container):
+    require(not container.get("envFrom"))
+    values = [
+        v.get("value") for v in container.get("env", []) if v["name"] == "HESTIA_AUTH"
+    ]
+    require(values in ([], ["off"], ["oidc"]))
+    return values[0] if values else "off"
+
+
+def payload(content, lock, backup):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r|gz") as bundle:
+        for entry in bundle:
+            name = entry.name.removeprefix("./")
+            if entry.isdir() and name.rstrip("/") in ("", ".", "app", "predeploy"):
+                continue
+            require(
+                entry.isfile()
+                and entry.size <= 1048576
+                and name not in files
+                and name
+                in {
+                    f"{part}/{file}"
+                    for part in ("app", "predeploy")
+                    for file in ("all.yaml", "kustomization.yaml")
+                }
+            )
+            files[name] = bundle.extractfile(entry).read()
+    for part in ("app", "predeploy"):
+        require(
+            yaml.safe_load(files[f"{part}/kustomization.yaml"])
+            == dict(
+                apiVersion="kustomize.config.k8s.io/v1beta1",
+                kind="Kustomization",
+                resources=["all.yaml"],
+            )
+        )
+    apps = containers(files["app/all.yaml"])
+    jobs = containers(files["predeploy/all.yaml"])
+    name = "property-predeploy-" + lock["version"].replace(".", "-")
+    require(set(apps) == {API, BACKUP, SWEEP} and set(jobs) == {name})
+    job = jobs[name]
+    image = f"ghcr.io/{REPO}:sha-{lock['sha']}@{lock['index']}"
+    require(
+        all(c["image"] == image and auth(c) == "off" for c in [*apps.values(), job])
+        and job["command"] == ["python", "/app/deploy/prerelease.py"]
+        and not job.get("args")
+        and [v.get("value") for v in job["env"] if v["name"] == "HESTIA_RELEASE_ID"]
+        == [lock["version"]]
+    )
+    expected = dict(apps[BACKUP])
+    if auth(backup) == "oidc":
+        require("env" not in expected)
+        expected["env"] = [{"name": "HESTIA_AUTH", "value": "oidc"}]
+    require(
+        expected == backup
+        and expected["command"] == NIGHTLY
+        and not expected.get("args")
+    )
+
+
+def property_render(root, text):
+    """Render only local property inputs, including separately reviewed OIDC patches."""
+    folder = root / "apps/property"
+    config = yaml.safe_load((folder / "kustomization.yaml").read_text())
+    require(
+        set(config) <= {"apiVersion", "kind", "resources", "patches"}
+        and config["resources"] == ["property.yaml"]
+    )
+    paths = [item["path"] for item in config.get("patches", [])]
+    require(
+        not paths
+        or (
+            len(paths) == 2
+            and set(paths)
+            == {
+                "oidc-activation/api-oidc-patch.yaml",
+                "oidc-activation/nightly-backup-oidc-patch.yaml",
+            }
+        )
+    )
+    if not paths:
+        return text
+    require(all(set(item) == {"path"} for item in config["patches"]))
+    with tempfile.TemporaryDirectory() as work:
+        d = Path(work)
+        (d / "property.yaml").write_text(text)
+        (d / "kustomization.yaml").write_text(yaml.safe_dump(config))
+        (d / "oidc-activation").mkdir()
+        for path in paths:
+            shutil.copyfile(folder / path, d / path)
+        tool = (
+            ["kustomize", "build"]
+            if shutil.which("kustomize")
+            else ["kubectl", "kustomize"]
+        )
+        result = subprocess.check_output(tool + [d], text=True)
+    apps = containers(result)
+    require(auth(apps[API]) == auth(apps[BACKUP]) == "oidc")
+    return result
