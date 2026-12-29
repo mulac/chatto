@@ -176,7 +176,7 @@ spec:
             readOnly: true
         - name: scratch
           emptyDir:
-            sizeLimit: 18Gi
+            sizeLimit: 24Gi
         - name: tmp
           emptyDir:
             sizeLimit: 512Mi

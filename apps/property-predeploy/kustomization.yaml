@@ -21,4 +21,4 @@ replacements:
 
 configMapGenerator:
   - name: property-recovery-code
-    files: [gate.py]
+    files: [gate.py, policy.json]

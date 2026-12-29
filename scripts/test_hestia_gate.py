@@ -82,7 +82,12 @@ class Promotion(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for d in ("apps/property", "apps/property-predeploy", "cluster/platform"):
+        for d in (
+            "apps/property",
+            "apps/property-predeploy",
+            "cluster/platform",
+            "sources",
+        ):
             shutil.copytree(ROOT / d, self.root / d)
         (self.root / "scripts").mkdir()
         self.prop = self.root / "apps/property/property.yaml"
@@ -123,7 +128,16 @@ class Promotion(unittest.TestCase):
                 + "value: oidc\n",
             )
             prop = "".join(lines)
-        self.prop.write_text(prop)
+        self.prop.write_text(
+            prop.replace(
+                "name: HESTIA_AUTH",
+                "name: HESTIA_WORKSPACE\n              value: household\n            - name: HESTIA_AUTH",
+                1,
+            )
+        )
+        (self.job.parent / "policy.json").write_text(
+            '{"inventorySha256":"' + "1" * 64 + '"}'
+        )
         with self.assertRaises(ValueError):
             pins.verify_predeploy_alignment(self.root, LOCK["index"])
         after = self.promote()
@@ -144,6 +158,31 @@ class Promotion(unittest.TestCase):
         with self.assertRaises(ValueError):
             pins.verify_predeploy_alignment(self.root, LOCK["index"])
 
+    def test_missing_flux_registration_and_name(self):
+        path = self.root / "cluster/platform/kustomization.yaml"
+        prior = path.read_text()
+        path.write_text(prior.replace("  - property-predeploy.yaml\n", ""))
+        with self.assertRaises(ValueError):
+            self.promote()
+        path.write_text(prior)
+        path = self.job.parent / "kustomization.yaml"
+        data = yaml.safe_load(path.read_text())
+        data.pop("replacements")
+        path.write_text(yaml.safe_dump(data))
+        with self.assertRaises(ValueError):
+            self.promote()
+
+    def test_extra_service(self):
+        doc = {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"namespace": "property", "name": "property-api"},
+        }
+        expected = {("Service", "property-api")}
+        release.resources(yaml.safe_dump(doc), expected)
+        with self.assertRaises(ValueError):
+            release.resources(yaml.safe_dump_all([doc, doc]), expected)
+
     def test_trust(self):
         statement = {
             "predicateType": "https://slsa.dev/provenance/v0.2",
@@ -154,6 +193,13 @@ class Promotion(unittest.TestCase):
             },
         }
         release.provenance(statement, LOCK)
+        for source in ("https://github.com/other/repo", release.SOURCE):
+            statement["predicate"]["resolvedDependencies"] = [
+                {"uri": source, "digest": {"sha1": "0" * 40}}
+            ]
+            with self.assertRaises(ValueError):
+                release.provenance(statement, LOCK)
+        del statement["predicate"]["resolvedDependencies"]
         for changed in ({"builder": "untrusted"}, {"sha": "3" * 40}):
             with self.assertRaises(ValueError):
                 release.provenance(statement, LOCK | changed)

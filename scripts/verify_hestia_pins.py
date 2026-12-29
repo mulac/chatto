@@ -73,6 +73,12 @@ def check_job(prop, job_text, lock):
     backup = apps[r.BACKUP]
     mode = r.auth(apps[r.API])
     r.require(r.auth(backup) == mode and r.auth(apps[r.SWEEP]) == "off")
+    workspace = [
+        v.get("value")
+        for v in apps[r.API].get("env", [])
+        if v["name"] == "HESTIA_WORKSPACE"
+    ]
+    r.require(workspace == (["household"] if mode == "oidc" else []))
     job = yaml.safe_load(job_text)
     notes = job["metadata"]["annotations"]
     name = "property-predeploy-" + digest[7:19]
@@ -164,6 +170,60 @@ def verify_predeploy_alignment(root, expected_digest):
         and app["path"] == "./apps/property"
         and not any(k.get("suspend") for k in (app, pre))
     )
+    # Verify what the controller actually sees, not just detached YAML files.
+    rendered = list(yaml.safe_load_all(r.render(root / "cluster/platform")))
+    for name in ("property", "property-predeploy"):
+        (registered,) = [
+            d
+            for d in rendered
+            if d["kind"] == "Kustomization" and d["metadata"]["name"] == name
+        ]
+        r.require(
+            registered["metadata"]["namespace"] == "flux-system"
+            and registered["spec"] == spec(name)
+        )
+    gate = root / "apps/property-predeploy"
+    parts = list(yaml.safe_load_all(r.render(gate)))
+    (actual,) = [d for d in parts if d["kind"] == "Job"]
+    expected = yaml.safe_load(job)
+    release = expected["metadata"]["annotations"]["hestia.mulac/release"]
+    r.require(
+        actual["metadata"]["name"] == release
+        and actual["metadata"]["namespace"] == "property"
+    )
+    (code,) = [
+        v["configMap"]["name"]
+        for v in actual["spec"]["template"]["spec"]["volumes"]
+        if v["name"] == "recovery-code"
+    ]
+    (mounted,) = [
+        d["data"]
+        for d in parts
+        if d["kind"] == "ConfigMap" and d["metadata"]["name"] == code
+    ]
+    r.require(mounted["gate.py"] == (gate / "gate.py").read_text())
+    policy = json.loads(mounted["policy.json"])
+    mode = r.auth(backup)
+    r.require(set(policy) <= {"inventorySha256", "v7"})
+    if mode == "oidc":
+        r.require(
+            set(policy) == {"inventorySha256"}
+            and re.fullmatch("[a-f0-9]{64}", policy["inventorySha256"])
+        )
+    else:
+        r.require("inventorySha256" not in policy)
+        if "v7" in policy:
+            v7 = policy["v7"]
+            r.require(
+                lock
+                and set(v7) == {"files", "manifest"}
+                and len(v7["files"]) == 9
+                and all(
+                    re.fullmatch("[a-f0-9]{64}", d)
+                    for d in [v7["manifest"], *v7["files"].values()]
+                )
+            )
+    check_job(r.render(root / "apps/property"), yaml.safe_dump(actual), lock)
     return lock, backup
 
 

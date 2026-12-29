@@ -44,13 +44,14 @@ def proof(number):
         and str(run["id"]) == number
     )
     latest = json.loads(api("commits/main"))["sha"]
-    baseline = json.loads(api("pulls/76"))
-    require(baseline["merged"] is True and latest == run["head_sha"])
-    floor = baseline["merge_commit_sha"]
-    require(
-        json.loads(api(f"compare/{floor}...{latest}"))["status"]
-        in ("identical", "ahead")
-    )
+    for number_required in (76, 77):
+        baseline = json.loads(api(f"pulls/{number_required}"))
+        require(baseline["merged"] is True and latest == run["head_sha"])
+        floor = baseline["merge_commit_sha"]
+        require(
+            json.loads(api(f"compare/{floor}...{latest}"))["status"]
+            in ("identical", "ahead")
+        )
     jobs = json.loads(api(f"actions/runs/{number}/jobs"))["jobs"]
     require(
         {j["name"] for j in jobs}
@@ -116,6 +117,24 @@ def provenance(stmt, lock):
     def walk(obj):
         if isinstance(obj, dict):
             for key, value in obj.items():
+                if key in ("resolvedDependencies", "materials"):
+                    for dep in value:
+                        uri = dep["uri"]
+                        if uri.startswith("pkg:docker/"):
+                            require(
+                                re.fullmatch(r"[0-9a-f]{64}", dep["digest"]["sha256"])
+                            )
+                        else:
+                            source = uri.removeprefix("git+").split("#")[0]
+                            require(
+                                source.removesuffix(".git") == SOURCE
+                                and dep.get("digest") == {"sha1": lock["sha"]}
+                            )
+                            if "#" in uri:
+                                require(
+                                    uri.split("#", 1)[1]
+                                    in ("refs/heads/main", "main", lock["sha"])
+                                )
                 if key in ("vcs:revision", "build-arg:HESTIA_GIT_SHA"):
                     require(value == lock["sha"])
                 if key == "vcs:source":
@@ -153,6 +172,34 @@ def auth(container):
     return values[0] if values else "off"
 
 
+def resources(text, required):
+    docs = list(yaml.safe_load_all(text))
+    actual = {(doc["kind"], doc["metadata"]["name"]) for doc in docs}
+    require(
+        len(docs) == len(required)
+        and actual == required
+        and all(
+            d["metadata"]["namespace"] == "property"
+            and d["apiVersion"]
+            == {
+                "Deployment": "apps/v1",
+                "NetworkPolicy": "networking.k8s.io/v1",
+                "Service": "v1",
+                "Ingress": "networking.k8s.io/v1",
+                "CronJob": "batch/v1",
+                "Job": "batch/v1",
+            }[d["kind"]]
+            for d in docs
+        )
+    )
+    for d in docs:
+        if d["kind"] in ("Deployment", "CronJob", "Job"):
+            spec = d["spec"]
+            if d["kind"] == "CronJob":
+                spec = spec["jobTemplate"]["spec"]
+            require(not spec["template"]["spec"].get("initContainers"))
+
+
 def payload(content, lock, backup):
     files = {}
     with tarfile.open(fileobj=io.BytesIO(content), mode="r|gz") as bundle:
@@ -184,6 +231,23 @@ def payload(content, lock, backup):
     apps = containers(files["app/all.yaml"])
     jobs = containers(files["predeploy/all.yaml"])
     name = "property-predeploy-" + lock["version"].replace(".", "-")
+    resources(
+        files["app/all.yaml"],
+        {
+            ("Service", API),
+            ("Deployment", API),
+            ("Ingress", API),
+            ("CronJob", BACKUP),
+            ("CronJob", SWEEP),
+            ("NetworkPolicy", "property-api-from-tailscale"),
+            ("NetworkPolicy", "property-backup-deny-ingress"),
+            ("NetworkPolicy", "property-listing-sweep-deny-ingress"),
+        },
+    )
+    resources(
+        files["predeploy/all.yaml"],
+        {("Job", name), ("NetworkPolicy", "property-predeploy-deny-ingress")},
+    )
     require(set(apps) == {API, BACKUP, SWEEP} and set(jobs) == {name})
     job = jobs[name]
     image = f"ghcr.io/{REPO}:sha-{lock['sha']}@{lock['index']}"
@@ -203,6 +267,15 @@ def payload(content, lock, backup):
         and expected["command"] == NIGHTLY
         and not expected.get("args")
     )
+
+
+def render(folder):
+    tool = (
+        ["kustomize", "build"]
+        if shutil.which("kustomize")
+        else ["kubectl", "kustomize"]
+    )
+    return subprocess.check_output(tool + [folder], text=True)
 
 
 def property_render(root, text):

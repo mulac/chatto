@@ -1,5 +1,8 @@
 """Offline comparison of live, staged and independently restored Hestia inventories."""
 
+import fcntl
+import shutil
+import tempfile
 import hashlib
 import json
 import os
@@ -53,7 +56,7 @@ def inspect_db(path, household=False):
         return h.hexdigest(), None
 
 
-def inventory(root, mode):
+def _copied_inventory(root, mode, expected=None):
     state = root / "state"
     require(not state.is_symlink())
     household, assigned = inspect_db(root / STATE, True)
@@ -63,7 +66,12 @@ def inventory(root, mode):
         from app.members import members
 
         owners = members(state)
-        require(owners and assigned in owners)
+        require(owners and assigned in owners and expected)
+        require(expected == roster(assigned, owners))
+        from app import household as shared
+
+        require(shared.assignment(state) == assigned)
+        shared.verify(state, assigned)
         paths += [f"state/members/{owner}/user_state.sqlite" for owner in owners]
     else:
         require(
@@ -84,7 +92,15 @@ def inventory(root, mode):
     return dict(files=files, owners=owners)
 
 
-def snapshot(root, mode):
+def roster(assigned, owners):
+    # This comparison input MUST come from a separately retained, reconciled
+    # inventory. Never bootstrap it by scanning the volume being checked.
+    return hashlib.sha256(
+        json.dumps([assigned, sorted(owners)], separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def snapshot(root, mode, v7):
     path = (root / "snapshots/current").resolve(strict=True)
     require(path.is_relative_to((root / "snapshots").resolve()) and path.is_dir())
     manifest = path / "manifest.json"
@@ -96,8 +112,30 @@ def snapshot(root, mode):
     sealed = os.path.lexists(receipt)
     require(not receipt.is_symlink())
     if not sealed:
-        # Only the explicitly reviewed old unassigned household can use this path.
-        require(mode == "legacy")
+        if mode != "legacy":
+            require(
+                mode == "off"
+                and v7
+                and len(v7["files"]) == 9
+                and digest(manifest) == v7["manifest"]
+                and "release.json" not in v7["files"]
+            )
+            # The independent catalogue pins every file including the separately
+            # hashed manifest. No release.json is synthesized.
+            files = {
+                f.name: digest(f)
+                for f in path.iterdir()
+                if f.is_file() and not f.is_symlink() and f.name != "manifest.json"
+            }
+            require(
+                len(list(path.iterdir())) == len(files) + 1 and files == v7["files"]
+            )
+            from app.releases import validate, verify_receipt
+
+            verify_receipt(path)
+            validate(path)
+    else:
+        require(not v7)
     return dict(
         target=str(path),
         manifest=digest(manifest),
@@ -105,7 +143,64 @@ def snapshot(root, mode):
     )
 
 
-def run(step, root, work, mode, target):
+def source_files(root):
+    # Open SQLite only after copying the frozen DB, WAL and journals into
+    # private writable scratch. Never use immutable=1 on a possibly live WAL.
+    paths = {}
+    for key in (STATE, *EXTRA, "state/members", "state/member-index"):
+        source = root / key
+        if key in ("state/members", "state/member-index"):
+            candidates = [source, *source.rglob("*")]
+        else:
+            candidates = [
+                Path(str(source) + suffix) for suffix in ("", "-wal", "-journal")
+            ]
+        for item in candidates:
+            if not os.path.lexists(item):
+                continue
+            require(
+                item.resolve(strict=True) == item.absolute() and not item.is_symlink()
+            )
+            name = str(item.relative_to(root))
+            if item.is_dir():
+                paths[name] = None
+            else:
+                require(item.is_file() and item.stat().st_nlink == 1)
+                if not name.endswith(".sqlite-shm"):
+                    paths[name] = digest(item)
+    return paths
+
+
+def run(step, root, work, mode, target, policy=None):
+    policy = policy or {}
+    require(set(policy) <= {"inventorySha256", "v7"})
+    expected = policy.get("inventorySha256")
+    require(bool(expected) == (mode == "oidc"))
+    if mode != "oidc":
+        require(not os.path.lexists(root / "backups/before-assignment.tar"))
+    fd = os.open(root / "state", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            clone = Path(folder)
+            paths = source_files(root)
+            for name, checksum in paths.items():
+                dest = clone / name
+                if checksum is None:
+                    dest.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(root / name, dest)
+                    require(digest(dest) == checksum)
+            (clone / "snapshots").symlink_to((root / "snapshots").resolve(strict=True))
+            require(source_files(root) == paths)
+            run_copy(step, clone, work, mode, target, expected, policy.get("v7"))
+            require(source_files(root) == paths)
+    finally:
+        os.close(fd)
+
+
+def run_copy(step, root, work, mode, target, expected, v7):
     require(
         mode in ("legacy", "off", "oidc")
         and re.fullmatch("sha256:[a-f0-9]{64}", target)
@@ -118,13 +213,15 @@ def run(step, root, work, mode, target):
         require(os.environ["HESTIA_VERSION"] == os.environ["EXPECTED_RELEASE"])
         require(os.environ["HESTIA_AUTH"] == mode)
     stage = work / "stage"
-    frozen = inventory(root, mode)
-    snap = snapshot(root, mode)
+    frozen = _copied_inventory(root, mode, expected)
+    snap = snapshot(root, mode, v7)
     record = dict(target=target, mode=mode, inventory=frozen, snapshot=snap)
     if step == "stage":
         stage.mkdir()
-        if mode == "legacy":
+        if mode == "legacy" or v7:
             for key in frozen["files"]:
+                if v7 and key == STATE:
+                    continue
                 dst = stage / Path(key).name
                 with (
                     closing(reader(root / key)) as db,
@@ -135,9 +232,9 @@ def run(step, root, work, mode, target):
             (stage / "snapshot-manifest.json").write_bytes(
                 (root / "snapshots/current/manifest.json").read_bytes()
             )
-        else:
+        if mode != "legacy":
             with (stage / "recovery.tar").open("xb") as stream:
-                result = recovery.export(root, stream)
+                result = recovery.export(root, stream, state_only=bool(v7))
             require(result["owners"] == frozen["owners"])
         record["checksums"] = {p.name: digest(p) for p in stage.iterdir()}
         (stage / "manifest.json").write_text(json.dumps(record, sort_keys=True))
@@ -161,11 +258,13 @@ def run(step, root, work, mode, target):
             require(
                 not (restored / name).is_symlink() and digest(restored / name) == value
             )
-        if mode == "legacy":
+        if mode == "legacy" or v7:
             for key, value in frozen["files"].items():
+                if v7 and key == STATE:
+                    continue
                 require(inspect_db(restored / Path(key).name)[0] == value)
             require(digest(restored / "snapshot-manifest.json") == snap["manifest"])
-        else:
+        if mode != "legacy":
             dest = work / "replayed"
             with (restored / "recovery.tar").open("rb") as stream:
                 result = recovery.restore(
@@ -173,11 +272,22 @@ def run(step, root, work, mode, target):
                     dest,
                     require_decision=mode == "oidc",
                     minimum_members=len(frozen["owners"]),
+                    state_only=bool(v7),
                 )
+            if v7:
+                for key in frozen["files"]:
+                    if key == STATE:
+                        continue
+                    (dest / key).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(restored / Path(key).name, dest / key)
             require(
-                inventory(dest, mode) == frozen and result["owners"] == frozen["owners"]
+                _copied_inventory(dest, mode, expected) == frozen
+                and result["owners"] == frozen["owners"]
             )
-            require(digest(dest / "snapshots/current/release.json") == snap["receipt"])
+            if not v7:
+                require(
+                    digest(dest / "snapshots/current/release.json") == snap["receipt"]
+                )
             print(
                 "Replay verified",
                 len(result["owners"]),
@@ -187,7 +297,10 @@ def run(step, root, work, mode, target):
             )
     else:
         raise ValueError("Unknown phase")
-    require(inventory(root, mode) == frozen and snapshot(root, mode) == snap)
+    require(
+        _copied_inventory(root, mode, expected) == frozen
+        and snapshot(root, mode, v7) == snap
+    )
     print(step, mode, target, "verified")
 
 
@@ -200,6 +313,7 @@ if __name__ == "__main__":
             Path("/scratch"),
             os.environ["GATE_MODE"],
             os.environ["HESTIA_TARGET_DIGEST"],
+            json.loads(Path("/recovery/policy.json").read_text()),
         )
     except Exception:
         sys.exit("Recovery gate failed. Keep writers closed and inspect privately.")
