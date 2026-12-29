@@ -2,7 +2,9 @@
 
 These offline tools sit outside Flux and the service image. They never deploy.
 Chatto #164 pins 1.0.219. Neither that image nor 1.0.201 supports the nightly
-subcommand. Keep their existing backup until the complete candidate passes.
+subcommand. The reviewed source now includes the Frosted and B12 changes.
+The earlier 1.0.232 source and image index are excluded even though they
+support member backups. Keep the existing backup until the candidate passes.
 Never roll a household writer back onto upgraded or assigned state.
 
 ## Gates in order

@@ -12,10 +12,11 @@ import yaml
 
 PATH = "apps/property/property.yaml"
 BASE = "db4edb24aeb7f7d16450264d4042244ad911519ebc02d9947c7d5256c296d444"
-SOURCE = "ad19dbf5bdfe04d9f8b94e0885b185a32243843e1efca687804ccfd4fdf3a6be"
+SOURCE = "2c9d48fec865a9a6217f1677fa9bd8c7df1b7df2ec205edd65fe47b6facabc85"
 OLD = {
     "5fd23a1653f60a40a5a4f4e9cb2a0dc727dcc18eb9c85ce8217387d90b726261",
     "596a245f704a7a3de4b817e1c434a4adeb5c2e8caf85922db169e0077a2c1def",
+    "44c4689510acc1a397184b4d1c1580c1179f8d3d84027f6de376be5adcb22146",
 }
 NIGHTLY = ["python", "-m", "app.recovery", "nightly"]
 
