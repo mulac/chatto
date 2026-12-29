@@ -103,6 +103,44 @@ class Promotion(unittest.TestCase):
             "hestia.mulac/release"
         ]
 
+    def test_temporary_frontend(self):
+        text = self.prop.read_text()
+        if pins.parse_property_pins(text)[2] != release.OLD:
+            self.skipTest("Temporary frontend already retired")
+        pins.verify_predeploy_alignment(self.root, release.OLD)
+        for old, new in (
+            ("53d7bcb37c546da4", "0" * 16),
+            ("hestia-web-27e768c", "other-bundle"),
+            ("mountPath: /web", "mountPath: /data"),
+            ("mountPath: /app/frontend/dist", "mountPath: /other"),
+            ("filter=\"data\"", "filter=\"other\""),
+            (release.OLD, LOCK["index"]),
+        ):
+            changed = text.replace(old, new, 1)
+            self.assertNotEqual(text, changed)
+            with self.assertRaises((ValueError, pins.VerificationError)):
+                pins.parse_property_pins(changed)
+        with self.assertRaises(pins.VerificationError):
+            pins.parse_property_pins(bump.remove_web_override(text))
+        self.assertEqual(self.prop.read_text(), text)
+
+    def test_full_image_owns_frontend(self):
+        self.promote()
+        text = self.prop.read_text()
+        self.assertEqual(text.count(LOCK["index"]), 3)
+        for marker in ("web-assets", "web-bundle", "hestia-web-", "/app/frontend/dist"):
+            self.assertNotIn(marker, text)
+        self.assertEqual(release.containers(text)[release.BACKUP]["command"], release.NIGHTLY)
+        for old, new in (
+            ("mountPath: /data", "mountPath: /app/frontend/dist"),
+            ("- name: data", "- name: web-assets"),
+            ("      volumes:", "      volumes:\n        - name: web-bundle\n          emptyDir: {}"),
+        ):
+            changed = text.replace(old, new, 1)
+            self.assertNotEqual(text, changed)
+            with self.assertRaises(ValueError):
+                pins.parse_property_pins(changed)
+
     def test_cutover(self):
         # Isolate the pre-cutover baseline even when #176 is enabled upstream.
         config = self.prop.with_name("kustomization.yaml")

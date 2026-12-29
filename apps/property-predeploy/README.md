@@ -43,6 +43,18 @@ Do not change the existing ingress. Never write to the source PVC from a recover
    - `ssh_config` — OpenSSH config for `Host slate-hestia` with `StrictHostKeyChecking yes`, `UserKnownHostsFile /secrets/known_hosts`, `IdentityFile /tmp/ssh/id_ed25519`
    - `known_hosts` — pinned `slate` SSH host key
 
+## Temporary frontend on 1.0.219
+
+The first gate rollout keeps the exact #179 API Deployment, including the fourth
+image reference in the web-assets init container. Retain the private immutable
+ConfigMap hestia-web-27e768c-53d7bcb37c54 through the rollback window. The gate
+does not create, read or delete it. Verify its presence and the serving frontend
+separately. The first full image bump removes the init, distribution mount and
+both web volumes together with the three workload pin changes, nightly command,
+Job and release lock. It expects the exact f9a6294 property.yaml and checks the
+stripped bytes against the previous file. Review any baseline drift explicitly.
+Do not merge a standalone removal or deploy the older bundled frontend.
+
 ## Prepare a release PR
 
 Use a trusted checkout, Python 3.12, PyYAML, gh and kustomize or kubectl. In the

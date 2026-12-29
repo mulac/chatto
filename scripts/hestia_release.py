@@ -1,5 +1,6 @@
 """Release evidence from an authorized operator's existing read-only gh session."""
 
+import hashlib
 import io
 import json
 import re
@@ -195,6 +196,30 @@ def auth(container):
     return values[0] if values else "off"
 
 
+# Temporary #179 compatibility. Pin the whole API Deployment, including the
+# archive digest, ConfigMap, command, image, mounts and security contexts.
+# SHA256 of json.dumps(deployment, sort_keys=True) from Chatto f9a6294.
+WEB_DEPLOYMENT = "e1b2e0fb924fa8912fe6e7b51016e967e0b95de14c5cdd4853a64c5d8c2fa329"
+
+
+def check_frontend(deployment, legacy):
+    if legacy:
+        canonical = json.dumps(deployment, sort_keys=True).encode()
+        require(hashlib.sha256(canonical).hexdigest() == WEB_DEPLOYMENT)
+        return
+    pod = deployment["spec"]["template"]["spec"]
+    require(not pod.get("initContainers"))
+    require(not any(v["name"] in {"web-assets", "web-bundle"} or
+                    v.get("configMap", {}).get("name", "").startswith("hestia-web-")
+                    for v in pod.get("volumes", [])))
+    for container in pod["containers"]:
+        for mount in container.get("volumeMounts", []):
+            path = mount["mountPath"].rstrip("/")
+            require(mount["name"] not in {"web-assets", "web-bundle"}
+                    and not ("/app/frontend/dist/").startswith(path + "/")
+                    and not path.startswith("/app/frontend/dist/"))
+
+
 def resources(text, required, *, local=False):
     docs = list(yaml.safe_load_all(text))
     actual = {(doc["kind"], doc["metadata"]["name"]) for doc in docs}
@@ -225,7 +250,9 @@ def resources(text, required, *, local=False):
             if d["kind"] == "CronJob":
                 spec = spec["jobTemplate"]["spec"]
             initial = spec["template"]["spec"].get("initContainers", [])
-            if (
+            if d["kind"] == "Deployment" and d["metadata"]["name"] == API:
+                check_frontend(d, local and bool(initial))
+            elif (
                 initial
                 and local
                 and d["kind"] == "CronJob"

@@ -45,22 +45,27 @@ class VerificationError(RuntimeError):
 
 
 def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
-    """Return (full_ref, tag, digest) after asserting all 3 Hestia pins match."""
+    """Check all three application pins plus the exact legacy-only web init."""
     matches = []
     for line in property_yaml.splitlines():
         m = IMAGE_RE.match(line)
         if m:
             matches.append((m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)))
-    if len(matches) != 3:
-        raise VerificationError(
-            f"Expected exactly 3 ghcr.io/mulac/hestia digest-pinned images in apps/property/property.yaml, found {len(matches)}"
-        )
+    legacy = bool(matches) and matches[0][3] == r.OLD
+    expected = 4 if legacy else 3
+    if len(matches) != expected:
+        raise VerificationError(f"Expected {expected} matching Hestia pins, found {len(matches)}")
     refs = {m[0] for m in matches}
     if len(refs) != 1:
         raise VerificationError(
             f"Hestia image pins in apps/property/property.yaml do not all match: {sorted(refs)}"
         )
     full_ref, tag, _commit, digest, _hex = matches[0]
+    (deployment,) = [
+        d for d in yaml.safe_load_all(property_yaml)
+        if d and d["kind"] == "Deployment" and d["metadata"]["name"] == r.API
+    ]
+    r.check_frontend(deployment, legacy)
     return full_ref, tag, digest
 
 

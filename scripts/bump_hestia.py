@@ -1,5 +1,6 @@
 """Prepare one reviewed Git diff from a successful Hestia main run. Never deploy."""
 
+import hashlib
 import json
 import pathlib
 import re
@@ -10,12 +11,31 @@ import hestia_release as r
 import verify_hestia_pins as pins
 
 
+def remove_web_override(text):
+    # Preserve unrelated YAML and comments byte-for-byte. Fail closed if the
+    # reviewed #179 source or its exact pre-override result has drifted.
+    r.require(hashlib.sha256(text.encode()).hexdigest()
+              == "29849775e200d605c3959c1819c3a2c8d633e927f4c78d947cbf044b6f3156a6")
+    for start, end in (
+        ("      # Static web release from Hestia ", "      containers:"),
+        ("            - name: web-assets", "            - name: data"),
+        ("        - name: web-bundle", "        - name: data"),
+    ):
+        i = text.index(start)
+        text = text[:i] + text[text.index(end, i):]
+    r.require(hashlib.sha256(text.encode()).hexdigest()
+              == "db6a78258e894cb29044e2f5f7d1cb0c5938d9184937514a6a1364930bb883c3")
+    return text
+
+
 def prepare(root, lock):
     r.validate(lock)
     prop = root / "apps/property/property.yaml"
     job = root / "apps/property-predeploy/job.yaml"
     old = prop.read_text()
-    ref, _, _ = pins.parse_property_pins(old)
+    ref, _, digest = pins.parse_property_pins(old)
+    if digest == r.OLD:
+        old = remove_web_override(old)
     image = f"ghcr.io/{r.REPO}:sha-{lock['sha']}@{lock['index']}"
     text = old.replace(ref, image)
     backup = r.containers(text)[r.BACKUP]
