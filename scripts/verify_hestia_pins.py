@@ -39,6 +39,7 @@ class VerificationError(RuntimeError):
 
 CONTAINER_RE = re.compile(r"^\s*-\s*name:\s*(\S+)\s*$")
 REQUIRED_CONTAINERS = ("property-api", "backup", "sweep")
+OPTIONAL_CONTAINERS = ("assign-legacy",)
 WEB_ASSETS = "web-assets"
 # The one mixed layout that was live when the gate was installed (chatto#179, #180).
 # It is tolerated only as this exact combination; any bump retires it.
@@ -79,7 +80,7 @@ def collect_pins(property_yaml: str) -> dict[str, str]:
         m = IMAGE_RE.match(line)
         if not m:
             raise VerificationError(f"Hestia image is not pinned as sha-<commit>@sha256:<digest>: {line.strip()}")
-        if container not in (*REQUIRED_CONTAINERS, WEB_ASSETS) or container in pins:
+        if container not in (*REQUIRED_CONTAINERS, *OPTIONAL_CONTAINERS, WEB_ASSETS) or container in pins:
             raise VerificationError(f"Unexpected or duplicate Hestia image pin for container {container!r}")
         pins[container] = m.group(1)
     missing = [c for c in REQUIRED_CONTAINERS if c not in pins]
@@ -118,7 +119,7 @@ def verify_predeploy_alignment(root: pathlib.Path, expected_digest: str) -> None
     job_text = job_path.read_text(encoding="utf-8")
 
     rel_match = re.search(r"^\s*hestia\.mulac/release:\s*(\S+)\s*$", job_text, re.M)
-    if not rel_match or rel_match.group(1) != expected_release:
+    if not rel_match or not re.fullmatch(re.escape(expected_release) + r"(-[a-z0-9]{1,16})?", rel_match.group(1)):
         got = rel_match.group(1) if rel_match else "<missing>"
         raise VerificationError(
             f"apps/property-predeploy/job.yaml hestia.mulac/release is {got!r}, expected {expected_release!r}. "
@@ -152,6 +153,33 @@ def verify_predeploy_alignment(root: pathlib.Path, expected_digest: str) -> None
         raise VerificationError(
             "cluster/platform/property-predeploy.yaml must set spec.wait: true"
         )
+
+
+def verify_backup_coverage(prop_text: str) -> None:
+    """The nightly backup must use Hestia's member-aware recovery, in the same auth mode as the API."""
+    if collect_pins(prop_text) == BOOTSTRAP_LAYOUT:
+        return
+    docs = re.split(r"^---\s*$", prop_text, flags=re.M)
+
+    def doc(kind: str, name: str) -> str:
+        for d in docs:
+            if re.search(rf"^kind:\s*{kind}\s*$", d, re.M) and re.search(rf"^  name:\s*{name}\s*$", d, re.M):
+                return d
+        raise VerificationError(f"Missing {kind}/{name} in apps/property/property.yaml")
+
+    def auth(d: str) -> str:
+        modes = re.findall(r"name:\s*HESTIA_AUTH\s*\n\s*value:\s*[\"']?(\w+)", d)
+        if len(modes) > 1 or (modes and modes[0] not in ("off", "oidc")):
+            raise VerificationError(f"Invalid HESTIA_AUTH setting: {modes!r}")
+        return modes[0] if modes else "off"
+
+    api, backup = doc("Deployment", "property-api"), doc("CronJob", "property-state-backup")
+    if not re.search(r'^\s*command:\s*\["python", "-m", "app\.recovery", "nightly"\]\s*$', backup, re.M):
+        raise VerificationError("property-state-backup must run the member-aware 'python -m app.recovery nightly'")
+    # The one-time assignment init container runs offline, before the API starts.
+    api = re.sub(r"^      initContainers:\n.*?(?=^      containers:)", "", api, flags=re.M | re.S)
+    if auth(api) != auth(backup):
+        raise VerificationError("property-state-backup HESTIA_AUTH must match property-api")
 
 
 def http_request_with_retry(
@@ -338,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     prop_text = prop_path.read_text(encoding="utf-8")
     full_ref, tag, digest = parse_property_pins(prop_text)
     verify_predeploy_alignment(args.root, digest)
+    verify_backup_coverage(prop_text)
     print(f"[ok] manifest pins & pre-deploy gate aligned: {full_ref}")
 
     if args.offline:

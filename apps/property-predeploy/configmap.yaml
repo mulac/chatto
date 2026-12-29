@@ -6,23 +6,56 @@ metadata:
 data:
   stage-state.py: |
     #!/usr/bin/env python3
-    """Create consistent read-only SQLite backups of Hestia state before upgrade."""
+    """Create consistent read-only SQLite backups of Hestia state before upgrade.
+
+    Covers both the auth-off layout and the per-member layout used with OIDC
+    (state/members/<owner>/user_state.sqlite plus state/member-index/<owner>).
+    Any layout this script does not recognise fails the gate instead of being skipped.
+    """
     from __future__ import annotations
 
+    import contextlib
     import datetime
+    import fcntl
     import hashlib
     import json
     import os
     import pathlib
+    import re
     import shutil
     import sqlite3
+    import stat
     import sys
+    import tarfile
     import tempfile
     import time
 
     DATA_DIR = pathlib.Path(os.environ.get("HESTIA_DATA_DIR", "/data"))
     STAGE_DIR = pathlib.Path(os.environ.get("HESTIA_STAGE_DIR", "/scratch/stage"))
     TARGET_DIGEST = os.environ.get("HESTIA_TARGET_DIGEST", "").strip()
+    # any: accept either valid layout. legacy: refuse member state. members: require it.
+    EXPECT_LAYOUT = os.environ.get("HESTIA_EXPECT_LAYOUT", "any").strip()
+    FENCE_WAIT = float(os.environ.get("HESTIA_FENCE_WAIT", "120"))
+
+    OWNER_RE = re.compile(r"[0-9a-f]{64}")
+    DB = "user_state.sqlite"
+    SIDECARS = ("-wal", "-shm", "-journal")
+    TOP_LEVEL = {"state", "backups", "snapshots", "arrivegrid", "lost+found"}
+    STATE_DBS = (DB, "live_listings.sqlite", "decisions.sqlite")
+    # Rebuildable scraper/cache output. Recognised, deliberately not backed up.
+    STATE_DISPOSABLE = {"detail_cache.sqlite", "live_listings.attempt.json", "live_listings.attempt.tmp",
+                        "live_listings.sqlite.tmp", "live_listings.sqlite.tmp-journal"}
+    STATE_DIRS = {"scraper", "members", "member-index"}
+    ARCHIVE = "before-assignment.tar"
+
+
+    class LayoutError(RuntimeError):
+        pass
+
+
+    def require(ok, message):
+        if not ok:
+            raise LayoutError(message)
 
 
     def sha256_file(path: pathlib.Path) -> str:
@@ -82,7 +115,7 @@ data:
 
     def copy_db(src: pathlib.Path, dst: pathlib.Path) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dst.parent.parent) as tmp:
+        with tempfile.TemporaryDirectory(dir=STAGE_DIR.parent) as tmp:
             if needs_private_copy(src):
                 src_conn = sqlite3.connect(str(copy_quiescent(src, pathlib.Path(tmp))))
             else:
@@ -126,42 +159,205 @@ data:
         }
 
 
+    def with_sidecars(names):
+        return {n + s for n in names for s in ("", *SIDECARS)}
+
+
+    def present(path: pathlib.Path) -> bool:
+        return os.path.lexists(path)
+
+
+    def regular(path: pathlib.Path) -> os.stat_result:
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode), f"not a regular file: {path.name}")
+        return st
+
+
+    def directory(path: pathlib.Path) -> None:
+        require(stat.S_ISDIR(path.lstat().st_mode), f"not a directory: {path.name}")
+
+
+    def check_layout(data: pathlib.Path) -> list[str]:
+        """Validate the volume layout and return the sorted member owners."""
+        for entry in data.iterdir():
+            require(entry.name in TOP_LEVEL, f"unexpected entry in data volume: {entry.name}")
+            directory(entry)
+        state = data / "state"
+        require(present(state), "state directory missing")
+        known = with_sidecars((*STATE_DBS, "detail_cache.sqlite")) | STATE_DISPOSABLE
+        for entry in state.iterdir():
+            if entry.name in STATE_DIRS:
+                directory(entry)
+            elif entry.name in known:
+                regular(entry)
+            else:
+                raise LayoutError(f"unexpected entry in state: {entry.name}")
+        require(present(state / DB), f"required state DB missing: {DB}")
+        for name in STATE_DBS:
+            if not present(state / name):
+                require(not any(present(state / (name + s)) for s in SIDECARS), f"orphaned sidecar for {name}")
+        require(regular(state / DB).st_nlink == 1, "hard-linked state DB")
+        comps = state / "scraper" / "comps.sqlite"
+        for s in ("", *SIDECARS):
+            if present(sidecar(comps, s)):
+                regular(sidecar(comps, s))
+                require(present(comps), "orphaned sidecar for comps.sqlite")
+
+        folder, index = state / "members", state / "member-index"
+        owners = {e.name for e in folder.iterdir()} if present(folder) else set()
+        marked = {e.name for e in index.iterdir()} if present(index) else set()
+        require(owners == marked, "members and member-index disagree")
+        require(owners or not (present(folder) or present(index)), "empty member layout")
+        for owner in owners:
+            require(OWNER_RE.fullmatch(owner), "invalid member directory name")
+            directory(folder / owner)
+            regular(index / owner)
+            for f in (folder / owner).iterdir():
+                require(f.name in with_sidecars([DB]), f"unexpected entry in member state: {f.name}")
+                regular(f)
+            db = folder / owner / DB
+            require(present(db), "member DB missing")
+            st = regular(db)
+            require(st.st_size > 0 and st.st_nlink == 1, "invalid member DB")
+        return sorted(owners)
+
+
+    @contextlib.contextmanager
+    def ro(path: pathlib.Path):
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+
+    def table_names(conn) -> set[str]:
+        return {r[0].lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+    def check_bindings(root: pathlib.Path, owners: list[str]) -> dict:
+        """Check assignment and binding records in a staged or restored copy."""
+        with ro(root / DB) as conn:
+            names = table_names(conn)
+            require(not names & {"member_binding", "household_binding", "scoped_backup"},
+                    "root state DB is a member or scoped copy")
+            assigned, scope = None, None
+            if "owner_assignment" in names:
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(owner_assignment)")]
+                rows = conn.execute("SELECT * FROM owner_assignment").fetchall()
+                require(len(rows) == 1, "invalid owner_assignment")
+                if cols == ["owner"]:
+                    (assigned,), scope = rows[0], "private"
+                elif cols == ["owner", "scope"] and rows[0][1] == "household":
+                    assigned, scope = rows[0]
+                else:
+                    raise LayoutError("unknown owner_assignment format")
+                require(assigned in owners, "assigned owner has no member DB")
+        for owner in owners:
+            with ro(root / "members" / owner / DB) as conn:
+                names = table_names(conn)
+                require("member_binding" in names and "owner_assignment" not in names, "unbound member DB")
+                require(conn.execute("SELECT owner FROM member_binding").fetchall() == [(owner,)],
+                        "member binding mismatch")
+                shared = scope == "household" and owner == assigned
+                require(("household_binding" in names) == shared, "household binding mismatch")
+                if shared:
+                    require(conn.execute("SELECT workspace FROM household_binding").fetchall() == [(owner,)],
+                            "household binding mismatch")
+        return {"scope": scope, "owner": assigned}
+
+
+    def check_expected(owners: list[str], has_archive: bool) -> str:
+        require(EXPECT_LAYOUT in ("any", "legacy", "members"), "invalid HESTIA_EXPECT_LAYOUT")
+        layout = "members" if owners else "legacy"
+        require(owners or not has_archive, "assignment archive without member state (interrupted assignment?)")
+        require(EXPECT_LAYOUT in ("any", layout), f"expected {EXPECT_LAYOUT} layout, found {layout}")
+        return layout
+
+
+    @contextlib.contextmanager
+    def fence(state: pathlib.Path):
+        """Same directory lock Hestia's OIDC mode takes, so member state is copied as one set."""
+        fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            deadline = time.monotonic() + FENCE_WAIT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    require(time.monotonic() < deadline, "state stayed busy; could not take the backup lock")
+                    time.sleep(1)
+            yield
+        finally:
+            os.close(fd)
+
+
+    def staged_files(root: pathlib.Path) -> list[str]:
+        out = []
+        for base, dirs, names in os.walk(root):
+            for n in dirs:
+                directory(pathlib.Path(base) / n)
+            for n in names:
+                p = pathlib.Path(base) / n
+                regular(p)
+                out.append(p.relative_to(root).as_posix())
+        return sorted(out)
+
+
+    def stage_file(src: pathlib.Path, rel: str) -> dict:
+        dst = STAGE_DIR / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        return {"bytes": dst.stat().st_size, "sha256": sha256_file(dst)}
+
+
     def main() -> int:
-        if not TARGET_DIGEST.startswith("sha256:") or len(TARGET_DIGEST) != 71:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", TARGET_DIGEST):
             print("ERROR: HESTIA_TARGET_DIGEST must be a valid sha256:<64hex> digest", file=sys.stderr)
             return 1
-
         if STAGE_DIR.exists():
             shutil.rmtree(STAGE_DIR)
-        STAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-        user_state = DATA_DIR / "state" / "user_state.sqlite"
-        if not user_state.is_file():
-            print(f"ERROR: required state DB missing: {user_state}", file=sys.stderr)
+        STAGE_DIR.mkdir(parents=True)
+        state = DATA_DIR / "state"
+        if not present(state):
+            print(f"ERROR: required state directory missing: {state}", file=sys.stderr)
             return 1
+        directory(state)
 
         files: dict[str, dict] = {}
-        targets = [
-            ("user_state.sqlite", user_state, True),
-            ("live_listings.sqlite", DATA_DIR / "state" / "live_listings.sqlite", False),
-            ("comps.sqlite", DATA_DIR / "state" / "scraper" / "comps.sqlite", False),
-        ]
+        archive = DATA_DIR / "backups" / ARCHIVE
+        with fence(state):
+            owners = check_layout(DATA_DIR)
+            has_archive = present(archive)
+            layout = check_expected(owners, has_archive)
+            targets = [(DB, state / DB)]
+            targets += [(f"members/{o}/{DB}", state / "members" / o / DB) for o in owners]
+            for rel, src in targets:
+                files[rel] = backup_sqlite_ro(src, STAGE_DIR / rel)
+            for o in owners:
+                files[f"member-index/{o}"] = stage_file(state / "member-index" / o, f"member-index/{o}")
+            if present(state / "decisions.sqlite"):
+                files["decisions.sqlite"] = backup_sqlite_ro(state / "decisions.sqlite", STAGE_DIR / "decisions.sqlite")
+            if has_archive:
+                regular(archive)
+                files[ARCHIVE] = stage_file(archive, ARCHIVE)
+                with tarfile.open(STAGE_DIR / ARCHIVE) as tar:
+                    require("inventory.json" in tar.getnames(), "invalid assignment archive")
+            require(check_layout(DATA_DIR) == owners, "member inventory changed during backup")
+        assignment = check_bindings(STAGE_DIR, owners)
+        print(f"[stage-state] layout={layout} members={len(owners)} assignment={assignment['scope'] or 'none'}", flush=True)
 
-        for name, src, required in targets:
+        for name, src in (("live_listings.sqlite", state / "live_listings.sqlite"),
+                          ("comps.sqlite", state / "scraper" / "comps.sqlite")):
             if not src.is_file():
-                if required:
-                    print(f"ERROR: missing required file {src}", file=sys.stderr)
-                    return 1
                 print(f"[stage-state] optional file absent, skipping: {name}", flush=True)
                 continue
-            dst = STAGE_DIR / name
-            info = backup_sqlite_ro(src, dst)
-            files[name] = info
-            print(
-                f"[stage-state] staged {name}: {info['bytes']} bytes, "
-                f"{len(info['tables'])} tables, sha256={info['sha256'][:12]}...",
-                flush=True,
-            )
+            files[name] = backup_sqlite_ro(src, STAGE_DIR / name)
+        for name in sorted(files):
+            if "/" not in name:
+                info = files[name]
+                print(f"[stage-state] staged {name}: {info['bytes']} bytes, sha256={info['sha256'][:12]}...", flush=True)
 
         current_link = DATA_DIR / "snapshots" / "current"
         snapshot_target = None
@@ -169,37 +365,70 @@ data:
             snapshot_target = os.readlink(current_link)
         elif current_link.exists():
             snapshot_target = str(current_link.resolve())
-
-        snap_manifest = current_link / "manifest.json"
-        if snap_manifest.is_file():
-            dst_snap = STAGE_DIR / "snapshot-manifest.json"
-            shutil.copyfile(snap_manifest, dst_snap)
-            files["snapshot-manifest.json"] = {
-                "bytes": dst_snap.stat().st_size,
-                "sha256": sha256_file(dst_snap),
-            }
+        if (current_link / "manifest.json").is_file():
+            files["snapshot-manifest.json"] = stage_file(current_link / "manifest.json", "snapshot-manifest.json")
 
         manifest = {
+            "format": 2,
             "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "target_digest": TARGET_DIGEST,
             "snapshot_current": snapshot_target,
+            "layout": layout,
+            "members": owners,
+            "assignment": assignment,
             "files": files,
         }
-        manifest_path = STAGE_DIR / "manifest.json"
-        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        manifest_path.write_bytes(manifest_bytes)
+        (STAGE_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        listed = staged_files(STAGE_DIR)
+        require(set(listed) == set(files) | {"manifest.json"}, "staged files differ from manifest")
+        (STAGE_DIR / "SHA256SUMS").write_text(
+            "".join(f"{sha256_file(STAGE_DIR / rel)}  {rel}\n" for rel in listed), encoding="utf-8")
+        print(f"[stage-state] ready: {len(listed)} files staged for target {TARGET_DIGEST}", flush=True)
+        return 0
 
-        sum_lines = []
-        for rel in sorted(p.name for p in STAGE_DIR.iterdir() if p.is_file() and p.name != "SHA256SUMS"):
-            digest = sha256_file(STAGE_DIR / rel)
-            sum_lines.append(f"{digest}  {rel}")
-        (STAGE_DIR / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
-        print(f"[stage-state] ready: {len(sum_lines)} files staged for target {TARGET_DIGEST}", flush=True)
+
+    def verify(root: pathlib.Path) -> int:
+        """Re-check a restored copy: exact file set, checksums, SQLite integrity and bindings."""
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        require(manifest.get("format") == 2 and manifest["target_digest"] == TARGET_DIGEST, "manifest mismatch")
+        files, owners = manifest["files"], manifest["members"]
+        require(set(staged_files(root)) == set(files) | {"manifest.json", "SHA256SUMS"}, "restored file set mismatch")
+        require(DB in files, "restored state DB missing")
+        for o in owners:
+            require(OWNER_RE.fullmatch(o) and f"members/{o}/{DB}" in files and f"member-index/{o}" in files,
+                    "restored member state incomplete")
+        scoped = {f for f in files if f.startswith(("members/", "member-index/"))}
+        require(len(scoped) == 2 * len(owners), "restored member state does not match manifest")
+        require(check_expected(owners, ARCHIVE in files) == manifest["layout"], "restored layout mismatch")
+        for rel, info in files.items():
+            path = root / rel
+            require(path.stat().st_size == info["bytes"] and sha256_file(path) == info["sha256"], "checksum mismatch")
+            if "tables" in info:
+                with ro(path) as conn:
+                    require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "restored DB damaged")
+                    for t, n in info["tables"].items():
+                        q = '"' + t.replace('"', '""') + '"'
+                        require(conn.execute(f"SELECT COUNT(*) FROM {q}").fetchone()[0] == n, "row count mismatch")
+        require(check_bindings(root, owners) == manifest["assignment"], "restored assignment mismatch")
+        print(f"[verify-restore] restored copy verified: layout={manifest['layout']} members={len(owners)} "
+              f"files={len(files)}", flush=True)
+        receipt = os.environ.get("HESTIA_SNAPSHOT_ID_FILE")
+        if receipt:
+            snapshot = pathlib.Path(receipt).read_text().strip()
+            require(re.fullmatch(r"[0-9a-f]{8,64}", snapshot), "invalid snapshot id")
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(f"{now} Hestia pre-deploy backup verified. snapshot={snapshot} target={TARGET_DIGEST}", flush=True)
         return 0
 
 
     if __name__ == "__main__":
-        raise SystemExit(main())
+        try:
+            if len(sys.argv) == 3 and sys.argv[1] == "verify":
+                raise SystemExit(verify(pathlib.Path(sys.argv[2])))
+            raise SystemExit(main())
+        except LayoutError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(1)
   backup-and-verify.sh: |
     #!/bin/sh
     set -eu
@@ -260,11 +489,10 @@ data:
       exit 1
     fi
 
-    (cd "$RESTORED_DIR" && sha256sum -c SHA256SUMS)
+    (cd "$RESTORED_DIR" && sha256sum -c SHA256SUMS >/dev/null)
     cmp -s /scratch/stage/manifest.json "$RESTORED_DIR/manifest.json"
-
-    TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "$TS_UTC Hestia pre-deploy backup verified. snapshot=$SNAPSHOT_ID target=$TARGET_DIGEST"
+    cmp -s /scratch/stage/SHA256SUMS "$RESTORED_DIR/SHA256SUMS"
+    printf '%s' "$SNAPSHOT_ID" > /scratch/snapshot-id
   # Alpine (restic/restic) has no uid 1000. OpenSSH refuses to start without a
   # passwd entry, and the rootfs is read-only, so mount these over /etc/passwd and /etc/group.
   passwd: |

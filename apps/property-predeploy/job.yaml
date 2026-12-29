@@ -1,7 +1,8 @@
 # Pre-deploy backup and readback gate for Hestia upgrades.
 # Flux reconciles this Kustomization (wait: true) before apps/property.
 # The Job name is rewritten from hestia.mulac/release so each digest bump creates
-# a new Job. No ttlSecondsAfterFinished: a TTL delete would make Flux rerun the Job.
+# a new Job. Change the optional suffix after the digest to force a fresh backup
+# on the same image. No ttlSecondsAfterFinished: a TTL delete would make Flux rerun the Job.
 # Secret property/property-restic is created out-of-band by Calum (see README.md).
 apiVersion: batch/v1
 kind: Job
@@ -9,7 +10,7 @@ metadata:
   name: property-predeploy
   namespace: property
   annotations:
-    hestia.mulac/release: property-predeploy-7a02f8ff0c0a
+    hestia.mulac/release: property-predeploy-7a02f8ff0c0a-oidc
     hestia.mulac/target-digest: sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
     kustomize.toolkit.fluxcd.io/force: enabled
     lab.mulac/accepted: pinned to flint because the local-path property-data RWO PVC lives on flint
@@ -45,6 +46,8 @@ spec:
               value: /scratch/stage
             - name: HESTIA_TARGET_DIGEST
               value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
+            - name: HESTIA_EXPECT_LAYOUT
+              value: any
             - name: HOME
               value: /tmp
             - name: TMPDIR
@@ -72,7 +75,6 @@ spec:
             limits:
               cpu: "1"
               memory: 512Mi
-      containers:
         - name: backup-and-verify
           image: restic/restic:0.18.1@sha256:39d9072fb5651c80d75c7a811612eb60b4c06b32ffe87c2e9f3c7222e1797e76
           imagePullPolicy: IfNotPresent
@@ -115,6 +117,45 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+      containers:
+        - name: verify-restore
+          image: python:3.13.5-slim-bookworm@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/scripts/stage-state.py", "verify", "/scratch/verify/scratch/stage"]
+          env:
+            - name: HESTIA_SNAPSHOT_ID_FILE
+              value: /scratch/snapshot-id
+            - name: HESTIA_STAGE_DIR
+              value: /scratch/stage
+            - name: HESTIA_TARGET_DIGEST
+              value: "sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61"
+            - name: HESTIA_EXPECT_LAYOUT
+              value: any
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -122,7 +163,7 @@ spec:
             readOnly: true
         - name: scratch
           emptyDir:
-            sizeLimit: 1Gi
+            sizeLimit: 2Gi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
