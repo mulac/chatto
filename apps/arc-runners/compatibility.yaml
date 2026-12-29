@@ -1,0 +1,243 @@
+# Temporary compatibility checks only. No repository access or credentials.
+# Retain until pruned by Flux. A TTL would cause periodic recreation.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gvisor-compat
+  namespace: arc-runners
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 420
+  completions: 2
+  parallelism: 2
+  template:
+    metadata:
+      labels:
+        lab.mulac/ci-runner: 'true'
+        lab.mulac/compat: gvisor
+    spec:
+      restartPolicy: Never
+      runtimeClassName: gvisor
+      serviceAccountName: ci-runner
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  lab.mulac/compat: gvisor
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: verify-isolation
+          image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+          env:
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              set -uo pipefail
+              test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+              test ! -e /var/run/docker.sock
+              uname -r | grep -qi gvisor
+              blocked() {
+                local rc=0 msg
+                msg=$(LC_ALL=C timeout 3 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "$1" "$2" 2>&1) || rc=$?
+                if [[ $rc == 124 || ( $rc == 1 && "$msg" == *"Connection refused"* ) ]]; then
+                  return 0
+                fi
+                echo "Private endpoint reachable or isolation check failed" >&2
+                exit 1
+              }
+              test -n "$NODE_IP" && test -n "$KUBERNETES_SERVICE_HOST" || exit 1
+              sleep 5
+              for attempt in 1 2 3; do
+                curl --noproxy '*' -fsS --max-time 5 -o /dev/null https://github.com/
+                blocked "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT_HTTPS"
+                blocked "$NODE_IP" 10250
+                blocked "$NODE_IP" 9100
+                sleep 1
+              done
+              echo "Runner isolation checks passed"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+      containers:
+        - name: docker
+          image: docker.io/library/docker:29.10.2-dind-rootless@sha256:24fc2980cf7bff010d111b5afe9c96a0fc8c0aa8423c4b8f5b0369a0465ad8e3
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+              ephemeral-storage: 512Mi
+            limits:
+              cpu: '1'
+              memory: 1500Mi
+              ephemeral-storage: 2Gi
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              echo "uid=$(id -u) kernel=$(uname -r)"
+              grep -E '^(NoNewPrivs|CapEff|Seccomp):' /proc/self/status
+              test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+              test ! -e /var/run/docker.sock
+              test "$(id -u)" != 0
+              grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+              grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+              uname -r | grep -qi gvisor
+              export XDG_RUNTIME_DIR=/tmp/runtime
+              mkdir -m 700 "$XDG_RUNTIME_DIR"
+
+              docker --version
+              if [ -w /proc/sys/fs/binfmt_misc/register ]; then
+                echo 'binfmt registration appears writable'
+              else
+                echo 'binfmt registration unavailable'
+              fi
+              export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock
+              export DOCKERD_ROOTLESS_ROOTLESSKIT_NET=host
+              dockerd-rootless.sh --host="$DOCKER_HOST" --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --feature containerd-snapshotter=false >/tmp/daemon.log 2>&1 &
+              pid=$!
+              trap 'kill "$pid" 2>/dev/null || true' EXIT
+              for i in $(seq 1 25); do
+                if docker info >/dev/null 2>&1; then
+                  echo 'Docker daemon ready'
+                  mkdir /tmp/context
+                  cd /tmp/context
+                  echo test > marker
+                  printf 'FROM scratch\nCOPY marker /marker\n' >Dockerfile
+                  docker build -t local-test .
+                  docker buildx version
+                  docker run --rm --network=none alpine:3.22 uname -m
+                  echo 'Docker execution passed'
+                  exit 0
+                fi
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 1
+              done
+              tail -25 /tmp/daemon.log
+              echo 'Rootless Docker unavailable'
+              exit 1
+        - name: buildkit
+          image: docker.io/moby/buildkit@sha256:83f3a1e84f8265f38f0713eaabf30c5b1426a47a6a259fa67ef6eda60e6b0f90
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+              ephemeral-storage: 512Mi
+            limits:
+              cpu: '1'
+              memory: 1500Mi
+              ephemeral-storage: 2Gi
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              echo "uid=$(id -u) kernel=$(uname -r)"
+              grep -E '^(NoNewPrivs|CapEff|Seccomp):' /proc/self/status
+              test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+              test ! -e /var/run/docker.sock
+              test "$(id -u)" != 0
+              grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+              grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+              uname -r | grep -qi gvisor
+              export XDG_RUNTIME_DIR=/tmp/runtime
+              mkdir -m 700 "$XDG_RUNTIME_DIR"
+
+              buildkitd --version
+              mkdir /tmp/context
+              cd /tmp/context
+              echo test > marker
+              printf 'FROM scratch\nCOPY marker /marker\n' >Dockerfile
+              export BUILDKITD_FLAGS='--oci-worker-snapshotter=native'
+              timeout 60 buildctl-daemonless.sh build --frontend=dockerfile.v0 --local context=. --local dockerfile=. --opt platform=linux/amd64,linux/arm64 --output type=oci,dest=/tmp/oci.tar
+              test -s /tmp/oci.tar
+              echo 'Rootless BuildKit passed'
+        - name: browser
+          image: mcr.microsoft.com/playwright/python:v1.66.1-noble@sha256:3904b649889b853eb51d148a6d0aa07e6c3146d749ec99ec894d0c265143fb8c
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+              ephemeral-storage: 512Mi
+            limits:
+              cpu: '1'
+              memory: 1500Mi
+              ephemeral-storage: 2Gi
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              echo "uid=$(id -u) kernel=$(uname -r)"
+              grep -E '^(NoNewPrivs|CapEff|Seccomp):' /proc/self/status
+              test ! -e /var/run/secrets/kubernetes.io/serviceaccount
+              test ! -e /var/run/docker.sock
+              test "$(id -u)" != 0
+              grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+              grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+              uname -r | grep -qi gvisor
+              export XDG_RUNTIME_DIR=/tmp/runtime
+              mkdir -m 700 "$XDG_RUNTIME_DIR"
+
+              export HOME=/tmp/home
+              mkdir -p "$HOME"
+              chrome=$(find /ms-playwright -name chrome -type f | head -1)
+              test -x "$chrome"
+              "$chrome" --version
+              cat >/tmp/test.html <<'HTML'
+              <body><script>
+              const gl = document.createElement("canvas").getContext("webgl");
+              if(gl) {
+                gl.clearColor(1,0,0,1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const p=new Uint8Array(4);
+                gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+                if (p.join(",")==="255,0,0,255") document.body.innerText="WEBGL_OK";
+              }
+              </script></body>
+              HTML
+              # Match Playwright's Chromium launch inside the existing gVisor sandbox.
+              timeout 45 "$chrome" --headless --no-sandbox --disable-dev-shm-usage --disable-background-networking --enable-unsafe-swiftshader --dump-dom file:///tmp/test.html >/tmp/page
+              grep -F '<body>WEBGL_OK</body>' /tmp/page
