@@ -50,7 +50,7 @@ authorized lab session run the following from Chatto root with the successful
 Hestia main run number from the **URL** (run ID).
 
     python3 scripts/bump_hestia.py "$RUN_ID"
-    python3 scripts/verify_hestia_pins.py --offline
+    python3 scripts/verify_hestia_pins.py
     git diff --stat
 
 Review and stage apps/property/property.yaml, apps/property-predeploy/job.yaml and
@@ -60,6 +60,13 @@ digests from the publish log. Keep private logs out of Git. Independent review
 must match the generated lock to that trusted run. Chatto CI has package read
 access, not cross-repository access to the private workflow. BuildKit provenance
 alone is not signed proof of workflow identity.
+
+The normal verifier re-fetches the trusted private run using the lab gh session.
+The --offline mode validates local structure only. Public CI uses --registry-only
+and cannot authorize a release. Require both checks on the same lock. Reject
+attestations lacking positive repository and revision evidence, even if the
+builder matches. If an actual minimal build omits them, hold the promotion
+for reviewed publisher changes. Never relax this to builder-only trust.
 
 CI checks the lock against both image architectures, config labels in Env,
 attestation subjects, builder and the exact Flux artifact under both tags.
@@ -78,7 +85,8 @@ existing baseline as in #174.
    before and after export, after encrypted readback and against restored state.
    Comparison cannot prevent new writes after Job completion.
 2. For approved household activation, verify the pre-assignment restore and
-   use the explicit household assignment in Hestia docs/pocket-id.md while
+   use --inventory on that separate verified restore to supply the private
+   sourceSha256 for the explicit household assignment in Hestia docs/pocket-id.md while
    fenced. Do not attribute the household to any individual. Before assignment,
    independently freeze the expected store inventory from the approved plan.
    For later releases reconcile a separately retained known-good inventory with
@@ -104,7 +112,19 @@ existing baseline as in #174.
    Kustomizations are Ready with matching lastAppliedRevision and observed generation,
    and the serving image ID and readiness agree. A prior completed Job, including
    the Restic readback line alone, is insufficient. Return only timestamps, counts,
-   digests and success status.
+   digests and success status. Every modern Job name binds a fresh nonce,
+   exact release lock, desired patches, policy, recovery code and transport.
+   Run the following read-only check in a clean checkout of the applied Chatto
+   main commit, using the actual UTC fence start (ISO timestamp ending in Z)
+   from the private operator record, never a guessed earlier time.
+
+       python3 scripts/check_hestia_cutover.py "$CHATTO_COMMIT" "$FENCED_SINCE"
+
+   This checks trusted private publication again, the exact named Job, UID,
+   completion and start after fencing and both Flux status revisions. It does
+   not establish that writers stayed closed or grant permission to reopen.
+   Retain the receipt and independently verify the fence, Restic snapshot,
+   serving digest and application readiness. Fail closed on missing evidence.
 4. On failure keep writers stopped. Preserve the original volume and reconcile
    evidence privately. Never copy a single database over a member volume or revert
    the image on assigned state. Recover the exact encrypted snapshot into empty

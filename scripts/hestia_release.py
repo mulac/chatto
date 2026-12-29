@@ -114,9 +114,21 @@ def provenance(stmt, lock):
         builder == lock["builder"] and kind == "https://mobyproject.org/buildkit@v1"
     )
 
+    vcs = set()
+
     def walk(obj):
         if isinstance(obj, dict):
             for key, value in obj.items():
+                if key == "configSource" and value:
+                    require(
+                        value["uri"]
+                        .removeprefix("git+")
+                        .split("#")[0]
+                        .removesuffix(".git")
+                        == SOURCE
+                        and value["digest"] == {"sha1": lock["sha"]}
+                    )
+                    vcs.update(("source", "revision"))
                 if key in ("resolvedDependencies", "materials"):
                     for dep in value:
                         uri = dep["uri"]
@@ -130,6 +142,7 @@ def provenance(stmt, lock):
                                 source.removesuffix(".git") == SOURCE
                                 and dep.get("digest") == {"sha1": lock["sha"]}
                             )
+                            vcs.update(("source", "revision"))
                             if "#" in uri:
                                 require(
                                     uri.split("#", 1)[1]
@@ -138,7 +151,16 @@ def provenance(stmt, lock):
                 if key in ("vcs:revision", "build-arg:HESTIA_GIT_SHA"):
                     require(value == lock["sha"])
                 if key == "vcs:source":
-                    require(value == SOURCE)
+                    require(value.removesuffix(".git") == SOURCE)
+                    vcs.add("source")
+                if key == "vcs:revision":
+                    vcs.add("revision")
+                if key == "vcs":
+                    require(
+                        value["source"].removesuffix(".git") == SOURCE
+                        and value["revision"] == lock["sha"]
+                    )
+                    vcs.update(("source", "revision"))
                 if key == "build-arg:HESTIA_VERSION":
                     require(value == lock["version"])
                 walk(value)
@@ -147,6 +169,7 @@ def provenance(stmt, lock):
                 walk(value)
 
     walk(pred)
+    require(vcs == {"source", "revision"})
 
 
 def containers(text):
@@ -172,16 +195,20 @@ def auth(container):
     return values[0] if values else "off"
 
 
-def resources(text, required):
+def resources(text, required, *, local=False):
     docs = list(yaml.safe_load_all(text))
     actual = {(doc["kind"], doc["metadata"]["name"]) for doc in docs}
     require(
         len(docs) == len(required)
         and actual == required
         and all(
-            d["metadata"]["namespace"] == "property"
+            d["metadata"].get("namespace")
+            == (None if d["kind"] == "Namespace" else "property")
             and d["apiVersion"]
             == {
+                "Namespace": "v1",
+                "PersistentVolumeClaim": "v1",
+                "ConfigMap": "v1",
                 "Deployment": "apps/v1",
                 "NetworkPolicy": "networking.k8s.io/v1",
                 "Service": "v1",
@@ -197,7 +224,33 @@ def resources(text, required):
             spec = d["spec"]
             if d["kind"] == "CronJob":
                 spec = spec["jobTemplate"]["spec"]
-            require(not spec["template"]["spec"].get("initContainers"))
+            initial = spec["template"]["spec"].get("initContainers", [])
+            if (
+                initial
+                and local
+                and d["kind"] == "CronJob"
+                and d["metadata"]["name"] == SWEEP
+            ):
+                (sidecar,) = initial
+                require(
+                    sidecar["name"] == "mullvad"
+                    and sidecar["restartPolicy"] == "Always"
+                    and sidecar["image"].startswith("tailscale/tailscale:")
+                )
+            elif not (local and d["kind"] == "Job"):
+                require(not initial)
+
+
+APP_RESOURCES = {
+    ("Service", API),
+    ("Deployment", API),
+    ("Ingress", API),
+    ("CronJob", BACKUP),
+    ("CronJob", SWEEP),
+    ("NetworkPolicy", "property-api-from-tailscale"),
+    ("NetworkPolicy", "property-backup-deny-ingress"),
+    ("NetworkPolicy", "property-listing-sweep-deny-ingress"),
+}
 
 
 def payload(content, lock, backup):
@@ -231,19 +284,7 @@ def payload(content, lock, backup):
     apps = containers(files["app/all.yaml"])
     jobs = containers(files["predeploy/all.yaml"])
     name = "property-predeploy-" + lock["version"].replace(".", "-")
-    resources(
-        files["app/all.yaml"],
-        {
-            ("Service", API),
-            ("Deployment", API),
-            ("Ingress", API),
-            ("CronJob", BACKUP),
-            ("CronJob", SWEEP),
-            ("NetworkPolicy", "property-api-from-tailscale"),
-            ("NetworkPolicy", "property-backup-deny-ingress"),
-            ("NetworkPolicy", "property-listing-sweep-deny-ingress"),
-        },
-    )
+    resources(files["app/all.yaml"], APP_RESOURCES)
     resources(
         files["predeploy/all.yaml"],
         {("Job", name), ("NetworkPolicy", "property-predeploy-deny-ingress")},

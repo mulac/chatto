@@ -1,6 +1,8 @@
 """No provider or registry access. The real encrypted drill is check_hestia_recovery.py."""
 
 import shutil
+import json
+import check_hestia_cutover as cutover
 import sqlite3
 import sys
 import tempfile
@@ -183,6 +185,76 @@ class Promotion(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.resources(yaml.safe_dump_all([doc, doc]), expected)
 
+    def test_local_extras(self):
+        self.promote()
+        for path in [self.prop, self.job.parent / "networkpolicy.yaml"]:
+            prior = path.read_text()
+            path.write_text(
+                prior
+                + "\n---\napiVersion: v1\nkind: Service\nmetadata: {name: unrelated, namespace: property}\n"
+            )
+            with self.assertRaises(ValueError):
+                pins.verify_predeploy_alignment(self.root, LOCK["index"])
+            path.write_text(prior)
+
+    def test_same_mode_policy_change(self):
+        name = self.promote()
+        policy = dict(
+            v7=dict(manifest="a" * 64, files={str(i): "b" * 64 for i in range(9)})
+        )
+        (self.job.parent / "policy.json").write_text(json.dumps(policy))
+        with self.assertRaises(ValueError):
+            pins.verify_predeploy_alignment(self.root, LOCK["index"])
+        self.assertNotEqual(name, self.promote())
+
+    def test_live_receipt(self):
+        name = self.promote()
+        job = yaml.safe_load(self.job.read_text())
+        job["metadata"].update(
+            uid="synthetic", name=name, creationTimestamp="2026-01-01T00:00:01Z"
+        )
+        job["status"] = dict(
+            conditions=[dict(type="Complete", status="True")],
+            succeeded=1,
+            startTime="2026-01-01T00:00:02Z",
+            completionTime="2026-01-01T00:01:00Z",
+        )
+        rev = "main@sha1:" + LOCK["sha"]
+        flux = [
+            dict(
+                metadata=dict(namespace="flux-system", name=n, generation=1),
+                spec={},
+                status=dict(
+                    observedGeneration=1,
+                    lastAppliedRevision=rev,
+                    lastAttemptedRevision=rev,
+                    conditions=[dict(type="Ready", status="True")],
+                ),
+            )
+            for n in ("property", "property-predeploy")
+        ]
+
+        def check(since="2026-01-01T00:00:00Z"):
+            cutover.validate(job, flux, job, since, LOCK["sha"])
+
+        check()
+        with self.assertRaises(ValueError):
+            check("2026-01-01T00:01:12Z")
+        flux[1]["status"]["lastAppliedRevision"] = "old"
+        with self.assertRaises(ValueError):
+            check()
+        flux[1]["status"]["lastAppliedRevision"] = rev
+        job["status"]["conditions"][0]["status"] = "False"
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_trusted_run(self):
+        with patch.object(release, "proof", return_value=LOCK) as proof:
+            pins.trusted_release(LOCK)
+            proof.assert_called_once_with("55")
+            with self.assertRaises(ValueError):
+                pins.trusted_release(LOCK | dict(index="sha256:" + "5" * 64))
+
     def test_trust(self):
         statement = {
             "predicateType": "https://slsa.dev/provenance/v0.2",
@@ -192,7 +264,22 @@ class Promotion(unittest.TestCase):
                 "metadata": {"vcs:revision": LOCK["sha"]},
             },
         }
+        with self.assertRaises(ValueError):
+            release.provenance(statement, LOCK)
+        statement["predicate"]["metadata"].clear()
+        with self.assertRaises(ValueError):
+            release.provenance(statement, LOCK)
+        statement["predicate"]["metadata"].update(
+            {"vcs:revision": LOCK["sha"], "vcs:source": release.SOURCE}
+        )
         release.provenance(statement, LOCK)
+        statement["predicate"]["configSource"] = {
+            "uri": release.SOURCE,
+            "digest": {"sha1": "0" * 40},
+        }
+        with self.assertRaises(ValueError):
+            release.provenance(statement, LOCK)
+        del statement["predicate"]["configSource"]
         for source in ("https://github.com/other/repo", release.SOURCE):
             statement["predicate"]["resolvedDependencies"] = [
                 {"uri": source, "digest": {"sha1": "0" * 40}}

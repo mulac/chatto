@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import sys
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -63,6 +64,36 @@ def parse_property_pins(property_yaml: str) -> tuple[str, str, str]:
     return full_ref, tag, digest
 
 
+def cutover(root, lock, property_text, job_text, nonce):
+    # Bind desired state, independent inventory, transport and verification code.
+    # Normalize only the self-referential name. A retry still needs a fresh nonce.
+    gate = root / "apps/property-predeploy"
+    job = yaml.safe_load(job_text)
+    del job["metadata"]["annotations"]["hestia.mulac/release"]
+    inputs = [
+        lock,
+        nonce,
+        job,
+        property_text,
+        (root / "apps/property/kustomization.yaml").read_text(),
+    ]
+    inputs.extend(
+        p.read_text()
+        for p in sorted((root / "apps/property/oidc-activation").glob("*.yaml"))
+    )
+    inputs.extend(
+        (gate / name).read_text()
+        for name in (
+            "gate.py",
+            "policy.json",
+            "configmap.yaml",
+            "networkpolicy.yaml",
+            "kustomization.yaml",
+        )
+    )
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:13]
+
+
 def check_job(prop, job_text, lock):
     ref, tag, digest = parse_property_pins(prop)
     apps = r.containers(prop)
@@ -94,7 +125,8 @@ def check_job(prop, job_text, lock):
         version = lock["version"]
         r.require(
             re.fullmatch(
-                name + "-" + mode + "-[0-9a-f]{12}", notes["hestia.mulac/release"]
+                name + "-" + mode + "-[0-9a-f]{12}-[0-9a-f]{13}",
+                notes["hestia.mulac/release"],
             )
         )
         r.require(backup["command"] == r.NIGHTLY and not backup.get("args"))
@@ -183,7 +215,8 @@ def verify_predeploy_alignment(root, expected_digest):
             and registered["spec"] == spec(name)
         )
     gate = root / "apps/property-predeploy"
-    parts = list(yaml.safe_load_all(r.render(gate)))
+    recovery_render = r.render(gate)
+    parts = list(yaml.safe_load_all(recovery_render))
     (actual,) = [d for d in parts if d["kind"] == "Job"]
     expected = yaml.safe_load(job)
     release = expected["metadata"]["annotations"]["hestia.mulac/release"]
@@ -196,6 +229,28 @@ def verify_predeploy_alignment(root, expected_digest):
         for v in actual["spec"]["template"]["spec"]["volumes"]
         if v["name"] == "recovery-code"
     ]
+    if lock:
+        _, nonce, fingerprint = release.rsplit("-", 2)
+        r.require(
+            fingerprint
+            == cutover(
+                root,
+                lock,
+                (root / "apps/property/property.yaml").read_text(),
+                job,
+                nonce,
+            )
+        )
+    r.resources(
+        recovery_render,
+        {
+            ("Job", release),
+            ("ConfigMap", code),
+            ("ConfigMap", "property-predeploy-scripts"),
+            ("NetworkPolicy", "property-predeploy-deny-ingress"),
+        },
+        local=True,
+    )
     (mounted,) = [
         d["data"]
         for d in parts
@@ -223,7 +278,18 @@ def verify_predeploy_alignment(root, expected_digest):
                     for d in [v7["manifest"], *v7["files"].values()]
                 )
             )
-    check_job(r.render(root / "apps/property"), yaml.safe_dump(actual), lock)
+    app_render = r.render(root / "apps/property")
+    r.resources(
+        app_render,
+        r.APP_RESOURCES
+        | {
+            ("Namespace", "property"),
+            ("PersistentVolumeClaim", "property-data"),
+            ("ConfigMap", "property-listing-sweep-mullvad"),
+        },
+        local=True,
+    )
+    check_job(app_render, yaml.safe_dump(actual), lock)
     return lock, backup
 
 
@@ -481,11 +547,21 @@ def verify_ghcr_image(
     }
 
 
+def trusted_release(lock):
+    r.validate(lock)
+    r.require(r.proof(lock["builder"].split("/")[-3]) == lock)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path("."))
     parser.add_argument(
         "--offline", action="store_true", help="Skip GHCR network checks"
+    )
+    parser.add_argument(
+        "--registry-only",
+        action="store_true",
+        help="Public CI only. Cannot authorize promotion.",
     )
     args = parser.parse_args(argv)
 
@@ -497,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.offline:
         return 0
 
+    if lock and not args.registry_only:
+        trusted_release(lock)
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GHCR_READ_TOKEN") or ""
     result = verify_ghcr_image(tag, digest, token, lock=lock)
     if lock:
@@ -511,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, KeyError, urllib.error.URLError):
+    except (ValueError, KeyError, urllib.error.URLError, subprocess.CalledProcessError):
         sys.exit("Hestia gate failed: invalid evidence or registry read failed")
     except VerificationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

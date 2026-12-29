@@ -33,7 +33,7 @@ def prepare(root, lock):
     mode = r.auth(apps[r.API])
     r.require(r.auth(apps[r.BACKUP]) == mode)
     short = lock["index"][7:19]
-    release = f"property-predeploy-{short}-{mode}-{secrets.token_hex(6)}"
+    nonce = secrets.token_hex(6)
     data = job.read_text()
 
     def edit(pattern, replacement, count):
@@ -41,7 +41,6 @@ def prepare(root, lock):
         data, n = re.subn(pattern, lambda m: m[1] + replacement, data, flags=re.M)
         r.require(n == count)
 
-    edit(r"^(    hestia.mulac/release: ).+$", release, 1)
     edit(r"^(    hestia.mulac/target-digest: ).+$", lock["index"], 1)
     edit(r"^(          image: )(?:python:|ghcr.io/mulac/hestia:).+$", image, 2)
     for name, value in {
@@ -56,6 +55,8 @@ def prepare(root, lock):
             json.dumps(value, ensure_ascii=True),
             3 if name == "HESTIA_TARGET_DIGEST" else 2,
         )
+    release = f"property-predeploy-{short}-{mode}-{nonce}-{pins.cutover(root, lock, text, data, nonce)}"
+    edit(r"^(    hestia.mulac/release: ).+$", release, 1)
     pins.check_job(rendered, data, lock)
     return {
         prop: text,

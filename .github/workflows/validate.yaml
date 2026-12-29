@@ -85,4 +85,4 @@ jobs:
       - name: Verify Hestia image pins, pre-deploy gate, and GHCR provenance
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/verify_hestia_pins.py
+        run: python3 scripts/verify_hestia_pins.py --registry-only
