@@ -9,7 +9,7 @@ metadata:
   name: property-predeploy
   namespace: property
   annotations:
-    hestia.mulac/release: property-predeploy-7a02f8ff0c0a-off-a0f09f255c07-9b1224c02e936
+    hestia.mulac/release: property-predeploy-7a02f8ff0c0a-off-16b08c559163-d148c46cc5001
     hestia.mulac/target-digest: sha256:7a02f8ff0c0a6c1ed15be62703df62e0f4e203a2d47c5d9fdb5ec271632c7b61
     kustomize.toolkit.fluxcd.io/force: enabled
     lab.mulac/accepted: pinned to flint because the local-path property-data RWO PVC lives on flint
