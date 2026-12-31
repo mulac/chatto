@@ -10,7 +10,6 @@ resources:
   - pocket-id.yaml
   - gitops-broker.yaml
   - llm.yaml
-  - amphionlive.yaml
   - family-agent.yaml
   - openwebui.yaml
   - searxng.yaml
