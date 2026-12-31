@@ -119,6 +119,8 @@ spec:
               value: compute,utility
             - name: PYTORCH_CUDA_ALLOC_CONF
               value: expandable_segments:True
+            - name: TORCH_COMPILE_DISABLE
+              value: "1"
           ports:
             - name: ws
               containerPort: 8765
