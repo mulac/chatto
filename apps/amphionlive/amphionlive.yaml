@@ -88,7 +88,7 @@ spec:
           imagePullPolicy: Never
           args:
             - --checkpoint
-            - /weights/amphionlive-9b
+            - /weights/amphionlive-4b
             - --config
             - /config/model.trial.yaml
             - --host
