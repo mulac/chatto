@@ -84,7 +84,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: amphionlive-server
-          image: docker.io/local/amphionlive-server:trial-1@sha256:6254739f7f6f0a794cb2f943bcc405dc92ec6243d9345dd84d83f2ebb08339a8
+          image: docker.io/local/amphionlive-server:trial-2@sha256:dfd9a18bb13ac44009cb4792e39941984afe31dbc4c8bf037ed312fc18534b15
           imagePullPolicy: Never
           args:
             - --checkpoint
@@ -119,8 +119,6 @@ spec:
               value: compute,utility
             - name: PYTORCH_CUDA_ALLOC_CONF
               value: expandable_segments:True
-            - name: TORCH_COMPILE_DISABLE
-              value: "1"
           ports:
             - name: ws
               containerPort: 8765
@@ -215,6 +213,28 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: init-pi-config
+          image: docker.io/local/amphionlive-pi:trial-1@sha256:ebd53b1cb26d7004fa87dd305a73a2aa6ba2bd894a5332dd669bbc0cfbc2124d
+          imagePullPolicy: Never
+          command: ["sh", "-c", "mkdir -p /workspace/.pi/agent && cp /etc/pi-config/models.json /etc/pi-config/settings.json /workspace/.pi/agent/"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: pi-config
+              mountPath: /etc/pi-config
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
       containers:
         - name: pi
           image: docker.io/local/amphionlive-pi:trial-1@sha256:ebd53b1cb26d7004fa87dd305a73a2aa6ba2bd894a5332dd669bbc0cfbc2124d
@@ -236,14 +256,6 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
-            - name: pi-config
-              mountPath: /workspace/.pi/agent/models.json
-              subPath: models.json
-              readOnly: true
-            - name: pi-config
-              mountPath: /workspace/.pi/agent/settings.json
-              subPath: settings.json
-              readOnly: true
             - name: tmp
               mountPath: /tmp
           readinessProbe:
