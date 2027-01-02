@@ -114,6 +114,9 @@ spec:
             - ""
             - --ode-steps
             - "4"
+            - --vocoder-bf16
+            - --talker-llm-quantization
+            - nf4
           env:
             - name: NVIDIA_VISIBLE_DEVICES
               value: all
