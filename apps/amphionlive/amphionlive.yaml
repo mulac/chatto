@@ -113,7 +113,7 @@ spec:
             - --record-dir
             - ""
             - --ode-steps
-            - "3"
+            - "2"
             - --vocoder-bf16
           env:
             - name: NVIDIA_VISIBLE_DEVICES
