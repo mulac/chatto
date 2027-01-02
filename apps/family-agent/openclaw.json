@@ -85,9 +85,9 @@
         },
         "models": [
           {
-            "id": "qwen3.8-flash-next",
-            "name": "Qwen3.8 Flash Next",
-            "reasoning": false,
+            "id": "muse-glimmer-1.5",
+            "name": "Muse Glimmer 1.5",
+            "reasoning": true,
             "input": ["text"],
             "cost": {
               "input": 0,
@@ -96,7 +96,7 @@
               "cacheWrite": 0
             },
             "contextWindow": 32768,
-            "maxTokens": 2048
+            "maxTokens": 4096
           }
         ]
       }
@@ -109,14 +109,14 @@
       "timeoutSeconds": 170,
       "utilityModel": "",
       "model": {
-        "primary": "family-proxy/qwen3.8-flash-next",
+        "primary": "family-proxy/muse-glimmer-1.5",
         "fallbacks": []
       },
       "modelPolicy": {
-        "allow": ["family-proxy/qwen3.8-flash-next"]
+        "allow": ["family-proxy/muse-glimmer-1.5"]
       },
       "models": {
-        "family-proxy/qwen3.8-flash-next": {}
+        "family-proxy/muse-glimmer-1.5": {}
       }
     },
     "entries": {

@@ -55,73 +55,36 @@ spec:
       # explicitly so a later image change cannot silently alter the argv.
       containers:
         - name: vllm
-          image: vllm/vllm-openai:v0.34.0-aarch64@sha256:e40eb98263fa13418dda684147d73e8ec4a2b0e056a37e955dc189cd1b11dd16
+          image: vllm/vllm-openai:muse-glimmer-15@sha256:7c2f42c2f79cecbca77046bd57f0c61c43295b1d7d48cf63148d7b190f49940f
           imagePullPolicy: IfNotPresent
           command: ["vllm", "serve"]
           args:
-            # Official model id: https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4
-            - nvidia/Qwen3.8-Flash-Next-NVFP4
-            # Official card uses --tensor-parallel-size 8 (eight GPUs). Thor has one GPU.
-            - --tensor-parallel-size
-            - "1"
-            - --quantization
-            - modelopt
-            # Official sample uses 262144. The earlier 32768 OOM was under
-            # profiling-based budgeting at --gpu-memory-utilization 0.63
-            # (model loaded 73.74Gi, profiled KV -1.54Gi). The KV pool is now
-            # fixed by --kv-cache-memory-bytes, so that profile no longer
-            # sizes the cache.
+            - meta-models/Muse-Glimmer-1.5-30B-NVFP4
             - --max-model-len
             - "32768"
             - --max-num-seqs
-            - "2"
-            # Ignored for the KV pool while --kv-cache-memory-bytes is set
-            # (vLLM 0.34: a set kv_cache_memory_bytes ignores
-            # gpu_memory_utilization). 0.75 * ~122.8Gi ≈ 92.1Gi is only the
-            # old profiling budget. Pod limit stays 102Gi so weights + the
-            # fixed KV pool + 8Gi shm + process overhead still leave >=20Gi
-            # on the node for Kafka, ClickHouse and the OS (measured ~12Gi today).
+            - "4"
             - --gpu-memory-utilization
-            - "0.75"
-            # Sets a fixed KV pool. --gpu-memory-utilization is ignored when this
-            # is set. 6G gives ~2.5x concurrency at 32k. 5G is the fallback
-            # minimum for 2x32k with --max-num-seqs 2. A profiled ~15Gi pool
-            # at utilization 0.75 previously failed on Thor unified memory
-            # with NV_ERR_NO_MEMORY (fragmented free pages).
+            - "0.30"
             - --kv-cache-memory-bytes
             - "6G"
-            # Text-only for now: this checkpoint has a vision encoder, and the
-            # default multimodal profile (up to 999 images/videos plus a 4Gi
-            # processor cache) would steal KV budget. Re-enable vision later if
-            # headroom allows.
-            - --language-model-only
-            - --mm-processor-cache-gb
-            - "0"
-            # Required on unified memory: PLE n-gram tables stay in the checkpoint
-            # on NVMe instead of pinned host RAM. Official vLLM Engram docs:
-            # https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/engram.md
-            # Landed in vLLM #59958 (30 Oct 2026); present in v0.34.0, not in v0.33.0
-            # and not in ghcr.io/nvidia-ai-iot/vllm:latest-jetson-thor (still v0.19.0).
-            - --engram-config
-            - '{"disk_offload": true}'
+            - --generation-config
+            - auto
+            - --kernel-config
+            - '{"linear_backend_per_quant": {"nvfp4_w4a16": "humming"}}'
             - --speculative-config
-            - '{"method":"mtp","num_speculative_tokens":3}'
-            - --reasoning-parser
-            - qwen3
-            # Tool calling (Open WebUI sends tool_choice "auto"). The model's chat template
-            # emits Qwen3 XML calls (<tool_call><function=...><parameter=...>), which vLLM
-            # v0.34.0 parses with qwen3_coder (alias qwen3_xml); hermes expects JSON and fails.
+            - '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "num_speculative_tokens": 15}'
             - --enable-auto-tool-choice
             - --tool-call-parser
-            - qwen3_coder
-            - --trust-remote-code
-            - --enable-prefix-caching
+            - muse_glimmer
+            - --reasoning-parser
+            - muse_glimmer
             - --host
             - "0.0.0.0"
             - --port
             - "8000"
             - --served-model-name
-            - qwen3.8-flash-next
+            - muse-glimmer-1.5
           env:
             - name: HF_HOME
               value: /data/hf

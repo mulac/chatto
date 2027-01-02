@@ -127,7 +127,7 @@ spec:
               valueFrom:
                 secretKeyRef: { name: openwebui-chatto-web, key: forward-jwt-secret }
             - name: DEFAULT_MODELS
-              value: qwen3.8-flash-next
+              value: muse-glimmer-1.5
             - name: ENABLE_OLLAMA_API
               value: "false"
             # Sign-in: Pocket ID only.
