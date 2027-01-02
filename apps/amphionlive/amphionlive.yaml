@@ -102,7 +102,7 @@ spec:
             - --talker-procs
             - "1"
             - --talker-mode
-            - thread
+            - process
             - --batched-dots
             - --batched-dit
             - --dit-rows
