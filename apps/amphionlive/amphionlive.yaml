@@ -157,7 +157,7 @@ spec:
               cpu: "2"
               memory: 24Gi
             limits:
-              memory: 38Gi
+              memory: 52Gi
       volumes:
         - name: weights
           hostPath:
