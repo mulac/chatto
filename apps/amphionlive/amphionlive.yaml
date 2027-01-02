@@ -102,7 +102,7 @@ spec:
             - --talker-procs
             - "1"
             - --talker-mode
-            - process
+            - thread
             - --batched-dots
             - --batched-dit
             - --dit-rows
@@ -113,7 +113,7 @@ spec:
             - --record-dir
             - ""
             - --ode-steps
-            - "6"
+            - "4"
           env:
             - name: NVIDIA_VISIBLE_DEVICES
               value: all
