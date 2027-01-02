@@ -1,0 +1,478 @@
+# Temporary trial: AmphionLive-1.0-9B full-duplex voice server + web client + sandboxed Pi on thor.
+# Tailnet-only HTTPS (https://voice.tail1bf2c0.ts.net). Call recording is disabled.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: amphionlive
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amphionlive-config
+  namespace: amphionlive
+data:
+  model.trial.yaml: |
+    encoder_path: /weights/nemotron-3.5-asr-streaming-0.6b/nemotron-3.5-asr-streaming-0.6b.nemo
+    dots_path: /weights/amphionlive-1.0-talker
+    talker_bridge: false
+
+    encoder_prime_frames: 76
+    att_context_size: [56, 1]
+    fusion_dim: 1024
+    fusion_window_frames: 38
+    header_frames: null
+    talker_number_words: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amphionlive-pi-config
+  namespace: amphionlive
+data:
+  models.json: |
+    {
+      "providers": {
+        "local-muse": {
+          "baseUrl": "http://vllm-muse.llm.svc.cluster.local:80/v1",
+          "api": "openai-completions",
+          "apiKey": "trial-local",
+          "models": [
+            {
+              "id": "muse-glimmer-1.5",
+              "name": "Muse Glimmer 1.5 (local)",
+              "reasoning": true,
+              "input": ["text"],
+              "contextWindow": 32768,
+              "maxTokens": 8192
+            }
+          ]
+        }
+      }
+    }
+  settings.json: |
+    {
+      "defaultProvider": "local-muse",
+      "defaultModel": "muse-glimmer-1.5"
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amphionlive-server
+  namespace: amphionlive
+  labels:
+    app: amphionlive-server
+  annotations:
+    lab.mulac/accepted: pinned to thor for GPU trial; local trial image imported into thor containerd
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: amphionlive-server
+  template:
+    metadata:
+      labels:
+        app: amphionlive-server
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: thor
+        nvidia.com/gpu.present: "true"
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: amphionlive-server
+          image: docker.io/local/amphionlive-server:trial-3@sha256:d68e16499a519d3bb2cc48d0ec6b97814382c92e999fca30c37b09340286251f
+          imagePullPolicy: Never
+          args:
+            - --checkpoint
+            - /weights/amphionlive-4b
+            - --config
+            - /config/model.trial.yaml
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8765"
+            - --max-sessions
+            - "1"
+            - --max-slots
+            - "8192"
+            - --talker-procs
+            - "1"
+            - --talker-mode
+            - thread
+            - --batched-dots
+            - --batched-dit
+            - --dit-rows
+            - "1"
+            - --dit-patches
+            - "64"
+            - --no-user-asr
+            - --record-dir
+            - ""
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+          ports:
+            - name: ws
+              containerPort: 8765
+          volumeMounts:
+            - name: weights
+              mountPath: /weights
+              readOnly: true
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "2"
+              memory: 24Gi
+            limits:
+              memory: 38Gi
+      volumes:
+        - name: weights
+          hostPath:
+            path: /var/lib/amphion-trial/weights
+            type: Directory
+        - name: config
+          configMap:
+            name: amphionlive-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: amphionlive-server
+  namespace: amphionlive
+spec:
+  selector:
+    app: amphionlive-server
+  ports:
+    - name: ws
+      port: 8765
+      targetPort: ws
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amphionlive-pi
+  namespace: amphionlive
+  labels:
+    app: amphionlive-pi
+  annotations:
+    lab.mulac/accepted: pinned to thor; local trial image imported into thor containerd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: amphionlive-pi
+  template:
+    metadata:
+      labels:
+        app: amphionlive-pi
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-pi-config
+          image: docker.io/local/amphionlive-pi:trial-1@sha256:ebd53b1cb26d7004fa87dd305a73a2aa6ba2bd894a5332dd669bbc0cfbc2124d
+          imagePullPolicy: Never
+          command: ["sh", "-c", "mkdir -p /workspace/.pi/agent && cp /etc/pi-config/models.json /etc/pi-config/settings.json /workspace/.pi/agent/"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: pi-config
+              mountPath: /etc/pi-config
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      containers:
+        - name: pi
+          image: docker.io/local/amphionlive-pi:trial-1@sha256:ebd53b1cb26d7004fa87dd305a73a2aa6ba2bd894a5332dd669bbc0cfbc2124d
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: HOME
+              value: /workspace
+            - name: WORKSPACE_DIR
+              value: /workspace
+            - name: PORT
+              value: "8791"
+          ports:
+            - name: http
+              containerPort: 8791
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: pi-config
+          configMap:
+            name: amphionlive-pi-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: amphionlive-pi
+  namespace: amphionlive
+spec:
+  selector:
+    app: amphionlive-pi
+  ports:
+    - name: http
+      port: 8791
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amphionlive-web
+  namespace: amphionlive
+  labels:
+    app: amphionlive-web
+  annotations:
+    lab.mulac/accepted: pinned to thor; local trial image imported into thor containerd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: amphionlive-web
+  template:
+    metadata:
+      labels:
+        app: amphionlive-web
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: thor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: docker.io/local/amphionlive-web:trial-1@sha256:d5e77e611fd4b78c8449db8ce10c73cb580735d4846af4cb117b30ef6879fd5a
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PORT
+              value: "8790"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: AMPHION_MODEL_URL
+              value: ws://amphionlive-server.amphionlive.svc.cluster.local:8765
+            - name: PI_AGENT_URL
+              value: http://amphionlive-pi.amphionlive.svc.cluster.local:8791
+            - name: ALLOWED_HOST
+              value: voice.tail1bf2c0.ts.net
+          ports:
+            - name: http
+              containerPort: 8790
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: amphionlive-web
+  namespace: amphionlive
+spec:
+  selector:
+    app: amphionlive-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# https://voice.tail1bf2c0.ts.net — tailnet only. Do not enable Funnel.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voice
+  namespace: amphionlive
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: amphionlive-web
+      port:
+        name: http
+  tls:
+    - hosts:
+        - voice
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: amphionlive-pi-policy
+  namespace: amphionlive
+spec:
+  podSelector:
+    matchLabels:
+      app: amphionlive-pi
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: amphionlive-web
+      ports:
+        - protocol: TCP
+          port: 8791
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm
+          podSelector:
+            matchLabels:
+              app: vllm-muse
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: amphionlive-server-ingress
+  namespace: amphionlive
+spec:
+  podSelector:
+    matchLabels:
+      app: amphionlive-server
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: amphionlive-web
+      ports:
+        - protocol: TCP
+          port: 8765
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: amphionlive-web-ingress
+  namespace: amphionlive
+spec:
+  podSelector:
+    matchLabels:
+      app: amphionlive-web
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - protocol: TCP
+          port: 8790

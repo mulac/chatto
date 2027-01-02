@@ -31,7 +31,7 @@ metadata:
   labels:
     app: vllm
 spec:
-  replicas: 1
+  replicas: 0 # temporarily paused for AmphionLive + Muse Glimmer 1.5 trial
   strategy:
     type: Recreate # one GPU, one large unified-memory footprint
   selector:
