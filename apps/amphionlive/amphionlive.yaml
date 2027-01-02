@@ -112,6 +112,8 @@ spec:
             - --no-user-asr
             - --record-dir
             - ""
+            - --ode-steps
+            - "6"
           env:
             - name: NVIDIA_VISIBLE_DEVICES
               value: all
