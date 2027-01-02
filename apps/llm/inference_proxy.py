@@ -19,8 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 UPSTREAM_HOST = "vllm.llm.svc.cluster.local"
 UPSTREAM_PORT = 80
 UPSTREAM_PATH = "/v1/chat/completions"
-MODEL = "qwen3.8-flash-next"
-MAX_TOKENS = 2048
+MODEL = "muse-glimmer-1.5"
+MAX_TOKENS = 4096
 MAX_BODY = 1_048_576
 CONNECT_TIMEOUT = 10
 IDLE_TIMEOUT = 30
