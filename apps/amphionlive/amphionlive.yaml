@@ -65,7 +65,7 @@ metadata:
   annotations:
     lab.mulac/accepted: pinned to thor for GPU trial; local trial image imported into thor containerd
 spec:
-  replicas: 1
+  replicas: 0
   strategy:
     type: Recreate
   selector:

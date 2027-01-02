@@ -1,0 +1,150 @@
+# Temporary trial: Meta Muse Glimmer 1.5 30B NVFP4 + DFlash-2 on thor alongside AmphionLive 9B.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-muse
+  namespace: llm
+  labels:
+    app: vllm-muse
+  annotations:
+    lab.mulac/accepted: pinned to thor for temporary Muse Glimmer 1.5 + AmphionLive GPU trial
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vllm-muse
+  template:
+    metadata:
+      labels:
+        app: vllm-muse
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: thor
+        nvidia.com/gpu.present: "true"
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: vllm-muse
+          image: vllm/vllm-openai:muse-glimmer-15@sha256:7c2f42c2f79cecbca77046bd57f0c61c43295b1d7d48cf63148d7b190f49940f
+          imagePullPolicy: IfNotPresent
+          command: ["vllm", "serve"]
+          args:
+            - meta-models/Muse-Glimmer-1.5-30B-NVFP4
+            - --max-model-len
+            - "32768"
+            - --max-num-seqs
+            - "4"
+            - --gpu-memory-utilization
+            - "0.30"
+            - --kv-cache-memory-bytes
+            - "6G"
+            - --generation-config
+            - auto
+            - --kernel-config
+            - '{"linear_backend_per_quant": {"nvfp4_w4a16": "humming"}}'
+            - --speculative-config
+            - '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "num_speculative_tokens": 15}'
+            - --enable-auto-tool-choice
+            - --tool-call-parser
+            - muse_glimmer
+            - --reasoning-parser
+            - muse_glimmer
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+            - --served-model-name
+            - muse-glimmer-1.5
+          env:
+            - name: HF_HOME
+              value: /data/hf
+            - name: HF_HUB_OFFLINE
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /data/hf
+            - name: shm
+              mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "2"
+              memory: 24Gi
+              nvidia.com/gpu: "1"
+            limits:
+              memory: 34Gi
+              nvidia.com/gpu: "1"
+      volumes:
+        - name: hf-cache
+          persistentVolumeClaim:
+            claimName: vllm-hf-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-muse
+  namespace: llm
+spec:
+  selector:
+    app: vllm-muse
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vllm-muse-from-amphionlive
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: vllm-muse
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: amphionlive
+          podSelector:
+            matchLabels:
+              app: amphionlive-pi
+      ports:
+        - protocol: TCP
+          port: 8000
